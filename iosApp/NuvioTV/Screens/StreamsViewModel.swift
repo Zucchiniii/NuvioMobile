@@ -171,6 +171,10 @@ final class StreamsViewModel: ObservableObject {
     private var requestStreamToken: String?
     private var requestIsReload = false
     private var requestManual = true
+    /// Review r1 #3: the last raw emission arrived after the current request's load was issued (it is
+    /// that load's own value). False from a request's start and from each re-settle until then, so
+    /// the rows a re-settle rejected, and the rows a new request inherits, never count as its own.
+    private var rawIsCurrentLoad = false
     #if DEBUG
     /// Tests only: the settle wait of the current request, to await its landing.
     var requestTaskForTesting: Task<Void, Never>? { requestTask }
@@ -374,6 +378,7 @@ final class StreamsViewModel: ObservableObject {
     /// request's completion point runs the check first, so its outcome is applied with it.
     func receive(_ state: StreamsUiState) {
         lastRawState = state
+        if request.phase == .loading { rawIsCurrentLoad = true }
         evaluateCompletion(state)
         republish()
     }
@@ -385,6 +390,7 @@ final class StreamsViewModel: ObservableObject {
         requestTask = nil
         requestIsReload = reload
         requestManual = forceManual
+        rawIsCurrentLoad = false
         requestStreamToken = loadSeams.requestToken(type, videoId, season, episode, forceManual)
         let id = request.begin(token: requestSeams.currentToken())
         StreamProbe.log("request begin id=\(id.uuidString.prefix(8)) reload=\(reload)")
@@ -419,12 +425,15 @@ final class StreamsViewModel: ObservableObject {
             return
         case .awaitSettle:
             StreamProbe.log("request changed id=\(id.uuidString.prefix(8)) — re-settling for one reload")
+            rawIsCurrentLoad = false
             awaitSettle(id)
         case let .load(retry):
+            rawIsCurrentLoad = false
             loadSeams.load(retry || requestIsReload, type, videoId, parentMetaId, season, episode, requestManual)
             // A deduplicated request publishes nothing new: judge the value the load left.
             if let now = loadSeams.currentState() {
                 lastRawState = now
+                rawIsCurrentLoad = true
                 evaluateCompletion(now)
             }
         case let .check(generation, revision):
@@ -447,6 +456,46 @@ final class StreamsViewModel: ObservableObject {
         let token: String? = state.requestToken
         return token == requestToken && !state.isAnyLoading
             && (!state.groups.isEmpty || state.emptyStateReason != nil)
+    }
+
+    /// Review r1 #3: whether a row press may act now. Rows shown while the request settles or
+    /// re-settles (the ones its check just rejected, or the ones a new request inherits), while its
+    /// check is out, or from another request's emission are not the current request's own: a press
+    /// on them does nothing. The current request's own load (its emissions since the load was
+    /// issued, while add-ons still answer) and a finished, checked result act as before. Pure.
+    nonisolated static func rowsSelectable(phase: StreamRequestPhase?, rawToken: String?, requestToken: String?,
+                                           rawIsCurrentLoad: Bool) -> Bool {
+        switch phase {
+        case nil, .finished(.loaded)?:
+            return true
+        case .loading?:
+            return rawIsCurrentLoad && rawToken == requestToken
+        case .settling?, .checking?, .finished(.silent)?, .finished(.failed)?:
+            return false
+        }
+    }
+
+    /// Review r1 #3: rows may be pressed (see `rowsSelectable`). Not published: the rows look and
+    /// focus as they do; only what a press does changes.
+    var canSelectRows: Bool {
+        let rawToken: String? = lastRawState?.requestToken
+        return Self.rowsSelectable(phase: request.phase, rawToken: rawToken, requestToken: requestStreamToken,
+                                   rawIsCurrentLoad: rawIsCurrentLoad)
+    }
+
+    /// The stream listed under `key` for a press (nil if the list changed under the press, or, review
+    /// r1 #3, while the rows are not the current request's own: the press does nothing).
+    func selectableStream(forRowKey key: String) -> StreamItem? {
+        guard canSelectRows else {
+            StreamProbe.log("row press ignored: the request has not passed its check")
+            return nil
+        }
+        for group in groups {
+            if let index = group.rowKeys.firstIndex(of: key), index < group.streams.count {
+                return group.streams[index]
+            }
+        }
+        return nil
     }
 
     /// Re-applies the last emission as the current request presents it.

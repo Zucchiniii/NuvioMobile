@@ -395,6 +395,60 @@ final class StreamsViewModelRequestTests: XCTestCase {
         XCTAssertFalse(vm.isLoading)
     }
 
+    // MARK: - Review r1 #3: rows are pressable only once they are the current request's own
+
+    private func firstKey(_ vm: StreamsViewModel) -> String? { vm.groups.first?.rowKeys.first }
+
+    /// A press during the re-settle after a Changed check: the rejected rows stay on screen (with the
+    /// loading state) but a press does nothing; the reload's own rows, checked, act. Break: drop the
+    /// `canSelectRows` guard in `selectableStream(forRowKey:)` → the rejected row is returned (played).
+    func testSelectionDuringReSettleDoesNothing() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.generation = 2
+        vm.receive(state(streams: ["A"]))                 // completion → Changed → re-settle
+        XCTAssertEqual(streamNames(vm), ["A"], "the rejected rows stay visible")
+        XCTAssertTrue(vm.isLoading)
+        let rejected = try? XCTUnwrap(firstKey(vm))
+        XCTAssertNil(vm.selectableStream(forRowKey: rejected ?? ""), "a press on a rejected row does nothing")
+        await settle(vm)                                  // (2, 0): the one reload is issued
+        XCTAssertNil(vm.selectableStream(forRowKey: rejected ?? ""), "still the rejected emission")
+        vm.receive(state(streams: ["B"], loading: true))  // the reload's own first emission
+        XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "B", "its own rows act while loading")
+        vm.receive(state(streams: ["B"]))
+        XCTAssertEqual(owner.checks.count, 2)
+        XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "B")
+    }
+
+    /// A new request (the refresh chip) inherits the previous result's rows: a press on them does
+    /// nothing while it settles and until its own load's first emission.
+    func testRetainedRowsDuringANewRequestDoNothing() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        vm.receive(state(streams: ["A"]))
+        let key = firstKey(vm) ?? ""
+        XCTAssertEqual(vm.selectableStream(forRowKey: key)?.name, "A", "a checked result acts")
+        vm.reload()
+        XCTAssertEqual(streamNames(vm), ["A"], "retained while the new request settles")
+        XCTAssertNil(vm.selectableStream(forRowKey: key))
+        await settle(vm)
+        XCTAssertNil(vm.selectableStream(forRowKey: key), "loading, but not yet its own emission")
+        vm.receive(state(streams: ["A"], loading: true))
+        XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "A")
+    }
+
+    /// The normal case is unchanged: the request's own rows act while add-ons still answer.
+    func testOwnRowsActWhileLoading() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        vm.receive(state(streams: ["A"], loading: true))
+        XCTAssertTrue(vm.canSelectRows)
+        XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "A")
+    }
+
     /// A deduplicated request publishes nothing new: the value the load left is judged at once.
     func testDeduplicatedLoadIsJudgedFromTheCurrentValue() async {
         let vm = makeViewModel()

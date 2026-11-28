@@ -1236,14 +1236,10 @@ struct StreamPickerView: View {
         scheduleInitialFocusVerify()
     }
 
-    /// The stream currently listed under `key` (nil if the list changed under the press).
+    /// The stream currently listed under `key` (nil if the list changed under the press, or while the
+    /// rows are not the current request's own; scope identity W3a review r1 #3).
     private func liveStream(forRowKey key: String) -> StreamItem? {
-        for group in model.groups {
-            if let index = group.rowKeys.firstIndex(of: key), index < group.streams.count {
-                return group.streams[index]
-            }
-        }
-        return nil
+        model.selectableStream(forRowKey: key)
     }
 
     /// Select on a row: the viewer's default player (`play`).
