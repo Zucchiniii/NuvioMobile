@@ -8,6 +8,9 @@ import com.nuvio.app.core.identity.AccountToken
 import com.nuvio.app.core.identity.BarrierProfileIdentityRouter
 import com.nuvio.app.core.identity.BarrierRouterPorts
 import com.nuvio.app.core.identity.BarrierState
+import com.nuvio.app.core.identity.DefaultProfileIdentityRouter
+import com.nuvio.app.core.identity.ProfileIdentityRouterProvider
+import com.nuvio.app.core.identity.resetProfilesForTest
 import com.nuvio.app.core.identity.CommitKind
 import com.nuvio.app.core.identity.CommitResult
 import com.nuvio.app.core.identity.EventLog
@@ -30,6 +33,10 @@ import com.nuvio.app.core.identity.eventually
 import com.nuvio.app.core.identity.installDriverFakes
 import com.nuvio.app.core.identity.resetIdentityForTest
 import com.nuvio.app.core.identity.spinUntil
+import com.nuvio.app.features.profiles.NuvioProfile
+import com.nuvio.app.features.profiles.ProfileAddonContext
+import com.nuvio.app.features.profiles.ProfileRepository
+import com.nuvio.app.features.profiles.ProfileState
 import com.nuvio.app.features.streams.StreamSearchEnvironment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -78,21 +85,19 @@ internal class FakeAddonContext : AddonProfileContext {
     @Volatile var slotOf: () -> Int = { 3 }
     @Volatile var indexOf: () -> Int? = { slotOf() }
     @Volatile var sharing = false
-    @Volatile var rowId: String? = "row-r"
     @Volatile var onRead: () -> Unit = {}
     override val activeProfileId: Int get() = slotOf().also { onRead() }
     override val activeProfileIndex: Int? get() = indexOf()
     override val usesPrimaryAddons: Boolean get() = sharing
-    override val activeProfileRowId: String? get() = rowId
 }
 
 internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
     override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val ctx = FakeAddonContext()
+    /** The publication tests' profile-list fixture (9.2.10): replaces [ctx] when set. */
+    @Volatile var contextImpl: (() -> AddonProfileContext)? = null
     private val lock = kotlinx.atomicfu.locks.SynchronizedObject()
     private val storage = mutableMapOf<Int, List<AddonEntry>>()
-    /** Review r1 #1: the row stamp per slot, as `AddonStorage.loadListOwnerRow` keeps it. */
-    private val stamps = mutableMapOf<Int, String>()
     @Volatile var storageReads = 0
     @Volatile var persists = 0
     @Volatile var fetches = 0
@@ -101,42 +106,23 @@ internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
     @Volatile var postImpl: suspend (Int, List<AddonPushItem>) -> PushOutcome = { _, _ -> PushOutcome.Delivered(200) }
     @Volatile var tokenImpl: () -> IdentityToken? = { IdentityGate.currentToken() }
 
-    /** A list written before the stamp existed (legacy storage): no stamp. */
+    /** A slot's stored list (per slot, as `AddonStorage`). */
     fun store(slot: Int, vararg entries: AddonEntry) = kotlinx.atomicfu.locks.synchronized(lock) {
         storage[slot] = entries.toList()
-        stamps.remove(slot)
     }
     fun stored(slot: Int): List<AddonEntry> = kotlinx.atomicfu.locks.synchronized(lock) { storage[slot].orEmpty() }
-    fun stamp(slot: Int): String? = kotlinx.atomicfu.locks.synchronized(lock) { stamps[slot] }
 
     override fun currentToken(): IdentityToken? = tokenImpl()
-    override fun context(): AddonProfileContext = ctx
-    /** As the real port (AddonRepository.Ports): the stamp decides, an unstamped list is adopted. */
-    override fun loadStored(slot: Int, rowId: String?): List<AddonEntry> {
+    override fun context(): AddonProfileContext = contextImpl?.invoke() ?: ctx
+    override fun loadStored(slot: Int): List<AddonEntry> {
         storageReads++
         log.add("read $slot")
-        return kotlinx.atomicfu.locks.synchronized(lock) {
-            when (AddonSlotStamp.read(stamps[slot], rowId)) {
-                AddonSlotStamp.Read.Foreign -> emptyList()
-                AddonSlotStamp.Read.Adopt -> { stamps[slot] = rowId!!; storage[slot].orEmpty() }
-                AddonSlotStamp.Read.Own -> storage[slot].orEmpty()
-            }
-        }
+        return kotlinx.atomicfu.locks.synchronized(lock) { storage[slot].orEmpty() }
     }
-    override fun persist(slot: Int, list: List<AddonEntry>, rowId: String?) {
+    override fun persist(slot: Int, list: List<AddonEntry>) {
         persists++
         log.add("persist $slot ${list.map { it.manifestUrl }}")
-        kotlinx.atomicfu.locks.synchronized(lock) {
-            storage[slot] = list
-            rowId?.let { stamps[slot] = it }
-        }
-    }
-    override fun eraseStored(slot: Int) {
-        log.add("erase $slot")
-        kotlinx.atomicfu.locks.synchronized(lock) {
-            storage.remove(slot)
-            stamps.remove(slot)
-        }
+        kotlinx.atomicfu.locks.synchronized(lock) { storage[slot] = list }
     }
     override suspend fun fetch(slot: Int): PullData {
         fetches++
@@ -165,23 +151,20 @@ internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
             as? CommitResult.Committed)?.value
 }
 
-/** Router ports whose add-on hooks reach the test's owner. */
+/** Router ports whose add-on hook reaches the test's owner. */
 internal class OwnerRouterPorts(private val owner: AddonListOwner, private val log: EventLog, var active: () -> Int) : BarrierRouterPorts {
-    var hook = true
     override fun launchSelect(slot: Int) = Unit
-    override fun requestSlotRemoved(slot: Int, token: AccountToken) = Unit
-    override suspend fun deleteActiveProfile(slot: Int, token: AccountToken): TransitionResult = error("not used")
+    override fun requestSlotRemoved(slot: Int, token: AccountToken) { log.add("slot removed $slot") }
+    override suspend fun deleteActiveProfile(slot: Int, token: AccountToken): TransitionResult {
+        log.add("delete transition $slot")
+        return TransitionResult.Done(com.nuvio.app.core.identity.IdentityRuntime.state.value)
+    }
     override fun activeSlot(): Int = active()
-    override fun removeTrackers(slot: Int) = Unit
+    override fun removeTrackers(slot: Int) { log.add("trackers $slot") }
     override fun onProfilesPublished() {
-        if (hook) owner.serve()
+        log.add("hook")
+        owner.serve()
     }
-    override suspend fun fencePushes(slot: Int): AddonPushFence? = owner.fencePushes(slot).also { log.add("fenced $slot ${it != null}") }
-    override fun releaseFence(fence: AddonPushFence, afterDelete: Boolean) {
-        log.add("release ${fence.slot} afterDelete=$afterDelete")
-        owner.release(fence, afterDelete)
-    }
-    override fun eraseAddonSlot(slot: Int) = owner.eraseStored(slot)
 }
 
 class AddonListOwnerWiringTest {
@@ -204,6 +187,10 @@ class AddonListOwnerWiringTest {
     @AfterTest
     fun tearDown() {
         ports.scope.cancel()
+        ProfileRepository.isGuestForTest = null
+        ProfileRepository.localUserIdForTest = null
+        ProfileRepository.deleteRpcForTest = null
+        resetProfilesForTest()
         IdentityGate.afterFollowUpAdmitted = {}
         if (!allowSlow) assertEquals(0, owner.slowSections, "[AddonOwner] slow section logged")
         resetIdentityForTest()
@@ -366,20 +353,234 @@ class AddonListOwnerWiringTest {
         assertEquals(3L, IdentityGate.state.value.epoch.value)
     }
 
-    /** Router post-commit hook after a row change: the published list resets the owner at once (P20f). */
+    // ---- 9.2.10 (revision 27): publications through a real BarrierProfileIdentityRouter ---------------
+
+    private lateinit var router: BarrierProfileIdentityRouter
+
+    private fun row(slot: Int, id: String, sharing: Boolean = false) =
+        NuvioProfile(id = id, profileIndex = slot, name = "P$slot", usesPrimaryAddons = sharing)
+
+    /**
+     * The profile-list fixture: [profiles] in the real ProfileRepository with [slot] selected, the
+     * real barrier router installed (its add-on hook reaches this test's owner), and the owner's
+     * context computed from the repository exactly as tvOS computes it (`ProfileAddonContext`,
+     * which `TvOsAddonProfileContext` reads).
+     */
+    private fun profileFixture(token: AccountToken, slot: Int, profiles: List<NuvioProfile>) {
+        ProfileIdentityRouterProvider.router = DefaultProfileIdentityRouter
+        ProfileRepository.clearInMemory()
+        ProfileRepository.setStateForTest(ProfileState(profiles = profiles.sortedBy { it.profileIndex }, isLoaded = true, listToken = token))
+        ProfileRepository.writeSelection(slot)
+        router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { ProfileRepository.activeProfileId })
+        ProfileIdentityRouterProvider.router = router
+        ports.contextImpl = { ProfileAddonContext(ProfileRepository.activeProfileId, ProfileRepository.state.value.activeProfile) }
+    }
+
+    /** A pulled list published through the router, with ProfileRepository.pullProfiles' own block. */
+    private fun publish(token: AccountToken, vararg profiles: NuvioProfile) {
+        val list = profiles.toList()
+        router.publishPulledProfiles(list, token) {
+            val active = ProfileRepository.activeProfileId
+            val missing = active.takeIf { slot -> list.none { it.profileIndex == slot } }
+            ProfileRepository.setStateForTest(ProfileRepository.state.value.copy(
+                profiles = list.sortedBy { it.profileIndex },
+                isLoaded = true,
+                activeProfile = list.find { it.profileIndex == active } ?: router.onActiveSlotMissing(active, list, token),
+                listToken = token,
+            ))
+            missing
+        }
+    }
+
+    private fun hooks() = log.all().count { it == "hook" }
+
+    /** Router post-commit hook after a sharing change: the published list resets the owner at once (P20f, AQ's sharing half). */
     @Test
-    fun routerHookResetsAfterARowChange() = real {
+    fun routerHookResetsAfterASharingChange() = real {
         val guest = AccountKey.Guest("g")
         openAs(guest, 3, 1)
+        val token = AccountToken(guest, 1)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3")))
         ports.store(3, AddonEntry(A))
+        ports.store(1, AddonEntry(B))
         owner.serve()
-        assertEquals("row-r", st().key?.id?.rowId)
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        ports.ctx.rowId = "row-r2"
-        ports.store(3, AddonEntry(B))
-        router.publishPulledProfiles(emptyList(), AccountToken(guest, 1)) { null }
-        assertEquals("row-r2", st().key?.id?.rowId)
+        assertEquals(3, st().key?.id?.slot)
+        publish(token, row(1, "p"), row(3, "r3", sharing = true))
+        assertEquals(1, hooks())
+        assertEquals(1, st().key?.id?.slot, "the hook's Serve reset onto the primary's slot")
         assertEquals(listOf(AddonEntry(B)), st().list)
+    }
+
+    /** Decision AU: a replaced row in the same slot (same sharing flag) is not a drift; the edit's push goes to slot 3. */
+    @Test
+    fun rowChangeIsNotADrift() = real {
+        val token = AccountToken(accountA, 1)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "row-3")))
+        toServerApplied(AddonEntry(A))
+        val generation = st().generation
+        val reads = ports.storageReads
+        val fetches = ports.fetches
+        publish(token, row(1, "p"), row(3, "row-3-replaced"))
+        assertEquals(1, hooks(), "the publication served the owner")
+        assertEquals("row-3-replaced", ProfileRepository.state.value.activeProfile?.id)
+        assertEquals(generation, st().generation, "no reset")
+        assertEquals(listOf(AddonEntry(A)), st().list)
+        assertEquals(reads, ports.storageReads, "no re-bootstrap")
+        assertEquals(0, owner.driftsLogged)
+        assertEquals(ListResult.Applied, owner.edit(toggle(A, false)))
+        eventually { log.all().contains("sent 3 [$A=false]") }
+        assertEquals(fetches, ports.fetches, "no new pull")
+    }
+
+    /**
+     * A missing active row: (a) not sharing → nothing changes; (b) a sharing secondary moves to its
+     * own slot (drift reset, V2 reads slot 3's stored list), and the migration carry keeps its empty
+     * pull from migrating (P5b, H7).
+     */
+    @Test
+    fun nullRowIsNotADriftUnlessSharing() = real {
+        val token = AccountToken(accountA, 1)
+        // (a)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3")))
+        toServerApplied(AddonEntry(A))
+        assertEquals(PullOutcome.Applied, st().lastPull)
+        val generation = st().generation
+        val reads = ports.storageReads
+        val fetches = ports.fetches
+        publish(token, row(1, "p"))
+        assertEquals(1, hooks())
+        assertNull(ProfileRepository.state.value.activeProfile, "the row is gone")
+        assertEquals(generation, st().generation, "(a) no reset")
+        assertEquals(reads, ports.storageReads, "(a) no storage read")
+        delay(300)
+        assertEquals(fetches, ports.fetches, "(a) no new pull")
+
+        // (b)
+        ports.scope.cancel()
+        log = EventLog()
+        ports = FakeOwnerPorts(log)
+        owner = AddonListOwner(ports, AddonRefreshBook(), ui)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3", sharing = true)))
+        ports.store(1, AddonEntry(B))
+        ports.store(3, AddonEntry(A))
+        ports.fetchImpl = { slot -> if (slot == 1) PullData.Rows(listOf(AddonEntry(B))) else PullData.Empty }
+        owner.serve()
+        eventually { st().hydration == Hydration.ServerApplied }
+        assertEquals(1, st().key?.id?.slot)
+        assertEquals(PullOutcome.Applied, st().lastPull, "slot 1's pull applied")
+        publish(token, row(1, "p"))
+        assertEquals(3, st().key?.id?.slot, "(b) the effective slot is the profile's own")
+        assertEquals(1, owner.driftsLogged)
+        eventually { st().lastPull != null }
+        assertEquals(listOf(AddonEntry(A)), st().list, "(b) slot 3's stored list")
+        assertEquals(Hydration.ServerApplied, st().hydration, "(b) P5b")
+        assertEquals(PullOutcome.Empty, st().lastPull)
+        assertTrue(log.all().contains("fetch 3"), "(b) the bootstrap pulled slot 3: ${log.all()}")
+        delay(800)
+        assertTrue(log.all().none { it.startsWith("post start") }, "(b) no migration send: ${log.all()}")
+    }
+
+    /** P20t: an older response with another sharing flag between two newer ones: each followed, never a migration. */
+    @Test
+    fun olderPullWithAnotherSharingFlag() = real {
+        val token = AccountToken(accountA, 1)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3", sharing = true)))
+        ports.store(1, AddonEntry(B))
+        ports.store(3, AddonEntry(A))
+        ports.fetchImpl = { PullData.Empty }
+        owner.serve()
+        eventually { st().lastPull != null }
+        assertEquals(1, st().key?.id?.slot)
+        val newer = arrayOf(row(1, "p"), row(3, "r3", sharing = true))
+        val older = arrayOf(row(1, "p"), row(3, "r3", sharing = false))
+        publish(token, *newer) // the newer response: nothing changes
+        assertEquals(0, owner.driftsLogged)
+        publish(token, *older)
+        assertEquals(3, st().key?.id?.slot)
+        assertEquals(listOf(AddonEntry(A)), st().list)
+        eventually { st().lastPull != null }
+        publish(token, *newer)
+        assertEquals(1, st().key?.id?.slot, "the final state follows the last publication")
+        assertEquals(listOf(AddonEntry(B)), st().list)
+        eventually { st().lastPull != null }
+        assertEquals(2, owner.driftsLogged, "two drift resets, each logged")
+        assertEquals(listOf("read 1", "read 3", "read 1"), log.all().filter { it.startsWith("read ") })
+        delay(800)
+        assertTrue(log.all().none { it.startsWith("post start") }, "never a migration send: ${log.all()}")
+    }
+
+    /** A sharing change is a drift in both directions; edits are ReadOnly while sharing and allowed after. */
+    @Test
+    fun sharingChangeIsADrift() = real {
+        val token = AccountToken(accountA, 1)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3")))
+        ports.store(1, AddonEntry(B))
+        toServerApplied(AddonEntry(A))
+        ports.fetchImpl = { slot -> if (slot == 1) PullData.Rows(listOf(AddonEntry(B))) else PullData.Empty }
+        publish(token, row(1, "p"), row(3, "r3", sharing = true)) // 3 → 1
+        assertEquals(1, st().key?.id?.slot)
+        assertEquals(listOf(AddonEntry(B)), st().list)
+        eventually { st().hydration == Hydration.ServerApplied }
+        assertEquals(ListResult.ReadOnly, owner.edit(append(C)))
+        publish(token, row(1, "p"), row(3, "r3")) // 1 → 3
+        assertEquals(3, st().key?.id?.slot)
+        assertEquals(listOf(AddonEntry(A)), st().list)
+        eventually { st().lastPull != null }
+        assertEquals(Hydration.ServerApplied, st().hydration, "P5b: no migration after the first applied pull")
+        assertEquals(2, owner.driftsLogged)
+        assertEquals(ListResult.Applied, owner.edit(append(C)))
+        eventually { log.all().contains("sent 3 [$A=true, $C=true]") }
+        assertEquals(1, log.all().count { it.startsWith("sent ") }, "only the edit's push: ${log.all()}")
+    }
+
+    /** Revision 27: the guest path's local publication (pushProfilesBuilt) serves after its commit; a sharing toggle resets. */
+    @Test
+    fun guestLocalPublicationServes() = real {
+        val guest = AccountKey.Guest("g")
+        openAs(guest, 3, 1)
+        val token = AccountToken(guest, 1)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3")))
+        ProfileRepository.isGuestForTest = true
+        ProfileRepository.localUserIdForTest = "g"
+        ports.store(3, AddonEntry(A))
+        ports.store(1, AddonEntry(B))
+        owner.serve()
+        assertEquals(3, st().key?.id?.slot)
+        ProfileRepository.updateProfile(3, "P3", "#1E88E5", usesPrimaryAddons = true)
+        assertEquals(true, ProfileRepository.state.value.activeProfile?.usesPrimaryAddons, "the local publication committed")
+        assertEquals(1, hooks(), "afterLocalProfilesPublished served the owner")
+        assertEquals(1, st().key?.id?.slot, "drift reset onto the primary's slot")
+        assertEquals(listOf(AddonEntry(B)), st().list)
+    }
+
+    /**
+     * Decision AU: a profile delete is base. ProfileRepository sends it with no add-on wrapper; a
+     * pending push finishes (the transition's drain would let it, or cut it); a failed delete leaves
+     * it to send as usual; the delete writes no add-on storage.
+     */
+    @Test
+    fun deleteIsBase() = real {
+        val token = AccountToken(accountA, 1)
+        profileFixture(token, 3, listOf(row(1, "p"), row(3, "r3")))
+        ProfileRepository.isGuestForTest = false
+        toServerApplied(AddonEntry(A))
+        for (fails in listOf(false, true)) {
+            val sentBefore = log.all().count { it.startsWith("sent 3") }
+            ProfileRepository.deleteRpcForTest = { slot ->
+                log.add("delete request $slot")
+                if (fails) error("delete failed")
+            }
+            assertEquals(ListResult.Applied, owner.edit(toggle(A, fails)))
+            val persists = ports.persists
+            ProfileRepository.deleteProfile(3)
+            assertTrue(log.all().contains("delete request 3"), "the request was sent: ${log.all()}")
+            assertEquals(persists, ports.persists, "the delete writes no add-on storage")
+            assertEquals(listOf(AddonEntry(A, enabled = fails)), ports.stored(3))
+            eventually { log.all().count { it.startsWith("sent 3") } == sentBefore + 1 }
+            assertTrue(log.all().contains("sent 3 [$A=$fails]"), "the pending push was sent (failed=$fails): ${log.all()}")
+            assertTrue(log.all().none { it.startsWith("push cancelled") || it.startsWith("post cancelled") })
+        }
+        assertEquals(1, log.all().count { it == "delete transition 3" }, "only the successful delete moved the active profile")
     }
 
     /** composeApp: a selection's Reset posts one Serve, which bootstraps the new slot with the default router. */
@@ -462,199 +663,6 @@ class AddonListOwnerWiringTest {
         assertTrue(all.indexOf("sent 1 [$A=true]") in 0 until all.indexOf("apply 2"), "migration sent inside the drain: $all")
     }
 
-    // ---- 9.2.10: the delete fence (9.2.7) -------------------------------------------------------------
-
-    /** Delete fence: a push held in the transport is cancelled and joined before the delete request. */
-    @Test
-    fun deleteFenceCancelsAndJoinsBeforeTheRequest() = real {
-        toServerApplied(AddonEntry(A))
-        ports.postImpl = { _, _ -> delay(1_500); PushOutcome.Delivered(200) }
-        owner.edit(toggle(A, false))
-        eventually { log.all().contains("post start 3") }
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        assertTrue(router.aroundProfileDelete(3) { log.add("delete request"); true })
-        val all = log.all()
-        assertTrue(all.indexOf("post cancelled 3") in 0 until all.indexOf("delete request"), "$all")
-        assertNotNull(st().fence, "the active slot's closure stays until the transition's Reset")
-        owner.reset()
-        assertNull(st().fence)
-        ports.ctx.rowId = "row-new"
-        ports.store(3)
-        owner.serve()
-        delay(1_800)
-        assertTrue(log.all().none { it.startsWith("sent 3") }, "nothing from the old push: ${log.all()}")
-    }
-
-    /** A push that ignores cancellation for 2 s: logged, and the delete proceeds. */
-    @Test
-    fun deleteFenceJoinIsBoundedAtTwoSeconds() = real {
-        toServerApplied(AddonEntry(A))
-        ports.postImpl = { _, _ -> withContext(NonCancellable) { delay(2_600) }; PushOutcome.Delivered(200) }
-        owner.edit(toggle(A, false))
-        eventually { log.all().contains("post start 3") }
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        val start = TimeSource.Monotonic.markNow()
-        assertTrue(router.aroundProfileDelete(3) { log.add("delete request"); true })
-        val ms = start.elapsedNow().inWholeMilliseconds
-        assertTrue(ms in 1_900..2_500, "bounded join: $ms ms")
-        assertTrue(log.all().contains("delete request"))
-    }
-
-    /**
-     * Fence-to-request interval (revision 22): after fencePushes and before the request, an edit
-     * (E3) and a migration completion (M2) apply locally and admit nothing; the delete then fails →
-     * admission reopens and exactly one push of the current list is sent.
-     */
-    @Test
-    fun fenceToRequestIntervalAdmitsNothingThenOneOwedPush() = real {
-        ports.store(3, AddonEntry(A))
-        ports.fetchImpl = { PullData.Empty }
-        val hold = CompletableDeferred<Unit>()
-        ports.captureImpl = { t -> withContext(NonCancellable) { hold.await() }; ports.gatedCapture(t) }
-        owner.serve()
-        eventually { st().hydration is Hydration.Migrating }
-        val migrating = st()
-        val migrationTicket = OwnerTicket(IdentityGate.currentToken(), ListTicket(migrating.key!!, (migrating.hydration as Hydration.Migrating).id))
-        assertEquals(ListResult.Applied, owner.edit(append(B))) // E4 during the migration
-        delay(600) // the migration job is in its capture
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        val ok = router.aroundProfileDelete(3) {
-            // Between fencePushes and the request.
-            owner.migrationDone(migrationTicket, MigrationOutcome.Ok(migrating.revision)) // M2 (revision moved)
-            assertEquals(Hydration.ServerApplied, st().hydration)
-            assertEquals(ListResult.Applied, owner.edit(append(C))) // E3
-            assertEquals(true, st().fence?.pushOwed)
-            hold.complete(Unit)
-            delay(800)
-            assertTrue(log.all().none { it.startsWith("post start") }, "nothing admitted or sent while closed: ${log.all()}")
-            log.add("delete request failed")
-            false
-        }
-        assertFalse(ok)
-        eventually { log.all().any { it.startsWith("sent 3") } }
-        delay(700)
-        val sends = log.all().filter { it.startsWith("sent 3") }
-        assertEquals(listOf("sent 3 [$A=true, $B=true, $C=true]"), sends)
-        assertTrue(log.all().indexOf(sends.single()) > log.all().indexOf("delete request failed"))
-    }
-
-    // ---- review r1 #1: a reused slot never inherits a deleted profile's add-ons ----------------------
-
-    /** The stamp decision: null reader = no check (composeApp, read-only); unstamped = adopt; another row = empty. */
-    @Test
-    fun slotStampDecision() {
-        assertEquals(AddonSlotStamp.Read.Own, AddonSlotStamp.read("row-a", null))
-        assertEquals(AddonSlotStamp.Read.Own, AddonSlotStamp.read(null, null))
-        assertEquals(AddonSlotStamp.Read.Adopt, AddonSlotStamp.read(null, "row-a"))
-        assertEquals(AddonSlotStamp.Read.Own, AddonSlotStamp.read("row-a", "row-a"))
-        assertEquals(AddonSlotStamp.Read.Foreign, AddonSlotStamp.read("row-a", "row-b"))
-        val id = ListId(accountA, 1, "row-secondary")
-        assertNull(AddonSlotStamp.rowFor(id, readOnly = true), "a sharing secondary never stamps or checks the primary's slot")
-        assertEquals("row-secondary", AddonSlotStamp.rowFor(id, readOnly = false))
-    }
-
-    /** A legacy (unstamped) list is adopted by the current row once and stamped. */
-    @Test
-    fun legacyListIsAdoptedAndStamped() = real {
-        ports.store(3, AddonEntry(A))
-        ports.fetchImpl = { PullData.Rows(listOf(AddonEntry(A))) }
-        owner.serve()
-        eventually { st().hydration == Hydration.ServerApplied }
-        assertEquals(listOf(AddonEntry(A)), st().list)
-        assertEquals("row-r", ports.stamp(3))
-    }
-
-    /**
-     * Delete and recreate in the same slot: the successful delete erases the slot's stored list
-     * inside its fence (before any release); the profile created next in the slot starts empty, its
-     * empty server list settles (P3) and nothing is migrated or sent. Break: no erase in
-     * `aroundProfileDelete` → the slot keeps the deleted profile's list.
-     */
-    @Test
-    fun deleteThenRecreateInTheSameSlotStartsEmpty() = real {
-        toServerApplied(AddonEntry(A))
-        assertEquals("row-r", ports.stamp(3))
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        assertTrue(router.aroundProfileDelete(3) { log.add("delete request"); true })
-        val all = log.all()
-        assertTrue(all.indexOf("erase 3") > all.indexOf("delete request"), "erased after the successful request: $all")
-        assertEquals(emptyList(), ports.stored(3))
-        assertNull(ports.stamp(3))
-        assertNotNull(st().fence, "erased inside the fence: the closure stays until the transition's Reset")
-        ports.ctx.rowId = "row-new" // the next profile created in slot 3
-        ports.fetchImpl = { PullData.Empty }
-        owner.reset() // the delete's transition; its posted Serve bootstraps the new row
-        owner.serve()
-        eventually { owner.serverPullSettled.value }
-        assertEquals(emptyList(), st().list)
-        assertEquals(Hydration.ServerApplied, st().hydration, "P3")
-        delay(700)
-        assertTrue(log.all().none { it.startsWith("post start") }, "${log.all()}")
-    }
-
-    /** A failed delete erases nothing. */
-    @Test
-    fun failedDeleteKeepsTheStoredList() = real {
-        toServerApplied(AddonEntry(A))
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        assertFalse(router.aroundProfileDelete(3) { false })
-        assertEquals(listOf(AddonEntry(A)), ports.stored(3))
-        assertTrue(log.all().none { it.startsWith("erase") })
-    }
-
-    /**
-     * A changed row id seen on a profile pull (the profile was deleted and recreated in slot 3 on
-     * another device, so this one never erased it): the drift resets, the new row reads the old
-     * row's stamped list as empty, and the new profile's empty server list is not filled with the
-     * old profile's add-ons. Break: ignore the stamp in `loadStored` → the old list is shown and
-     * migrated to the new profile.
-     */
-    @Test
-    fun rowChangeOnAProfilePullNeverShowsOrMigratesTheOldRowsList() = real {
-        toServerApplied(AddonEntry(A))
-        assertEquals("row-r", ports.stamp(3))
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        ports.fetchImpl = { PullData.Empty }
-        ports.ctx.rowId = "row-r2"
-        router.publishPulledProfiles(emptyList(), AccountToken(accountA, 1)) { null }
-        assertEquals("row-r2", st().key?.id?.rowId)
-        assertEquals(emptyList(), st().list)
-        eventually { owner.serverPullSettled.value }
-        assertEquals(Hydration.ServerApplied, st().hydration, "P3, not a migration")
-        delay(700)
-        assertTrue(log.all().none { it.startsWith("post start") }, "${log.all()}")
-        owner.edit(append(B))
-        assertEquals("row-r2", ports.stamp(3), "the new row's first persist stamps the slot")
-    }
-
-    /** A delete of another slot leaves the active slot's pending push alone. */
-    @Test
-    fun deleteOfADifferentSlotKeepsTheActivePush() = real {
-        toServerApplied(AddonEntry(A))
-        owner.edit(toggle(A, false))
-        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
-        assertTrue(router.aroundProfileDelete(5) { log.add("delete request"); true })
-        eventually { log.all().contains("sent 3 [$A=false]") }
-        assertNull(st().fence)
-    }
-
-    /** 9.2.11: a migration the fence cancels completes (M3): Local, lastPull Failed, within the join. */
-    @Test
-    fun fenceCancelledMigrationSettles() = real {
-        ports.store(3, AddonEntry(A))
-        ports.fetchImpl = { PullData.Empty }
-        ports.captureImpl = { delay(10_000); null }
-        owner.serve()
-        eventually { st().hydration is Hydration.Migrating }
-        delay(600) // in the capture
-        val start = TimeSource.Monotonic.markNow()
-        assertNotNull(owner.fencePushes(3))
-        assertTrue(start.elapsedNow().inWholeMilliseconds < 1_500)
-        assertEquals(Hydration.Local, st().hydration)
-        assertEquals(PullOutcome.Failed, st().lastPull)
-        assertTrue(owner.serverPullSettled.value)
-    }
-
     // ---- 9.2.10: sharing, streams, composition ---------------------------------------------------------
 
     /** Sharing secondary (composeApp's context shape): every edit path is ReadOnly; nothing persisted or sent (P20j). */
@@ -663,7 +671,6 @@ class AddonListOwnerWiringTest {
         ports.ctx.slotOf = { 3 }
         ports.ctx.indexOf = { 3 }
         ports.ctx.sharing = true
-        ports.ctx.rowId = null
         toServerApplied(AddonEntry(A))
         assertEquals(1, st().key?.id?.slot, "the effective slot")
         val persists = ports.persists
@@ -821,9 +828,11 @@ class AddonListOwnerWiringTest {
         case("capture refused", { ports.captureImpl = { null } })
         case("dispatch dropped", { ports.captureImpl = { t -> ports.gatedCapture(t).also { staleAfterCapture() } } })
         case("send failed", { ports.postImpl = { _, _ -> PushOutcome.Failed(PushFailure.Status(503, 0)) } })
+        // Revision 27: the cancellation arm; the job is cancelled as a reset or a drain cut would
+        // cancel it (the test seam cancels it without touching owner state).
         case("cancelled", { ports.captureImpl = { delay(10_000); null } }) {
-            delay(600)
-            owner.fencePushes(3)
+            delay(600) // in the capture
+            owner.cancelPushJobsForTest(slot = 3)
         }
     }
 

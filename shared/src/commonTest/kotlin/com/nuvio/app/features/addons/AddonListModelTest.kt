@@ -1,6 +1,8 @@
 package com.nuvio.app.features.addons
 
 import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.features.profiles.NuvioProfile
+import com.nuvio.app.features.profiles.ProfileAddonContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -36,8 +38,9 @@ class AddonListModelTest {
     private val toB = ListOp { listB }
 
     private class World(val account: AccountKey, val readOnly: Boolean) {
-        val i = ListId(account, 3, "r")
-        val i2 = ListId(account, 3, "r2")
+        val i = ListId(account, 3)
+        /** I′: the effective slot after a sharing change (9.2.4, revision 26). */
+        val i2 = ListId(account, 1)
         val k = ListKey(i, 5)
         override fun toString() = "World(${account::class.simpleName}, readOnly=$readOnly)"
     }
@@ -47,15 +50,15 @@ class AddonListModelTest {
     }
 
     private fun abstractStates(w: World): List<ListState> {
-        val out = ArrayList<ListState>(1728)
+        val out = ArrayList<ListState>(1152)
         for (key in listOf(null, w.k))
             for (h in listOf(Hydration.None, Hydration.Local, Hydration.ServerApplied, Hydration.Migrating(7)))
                 for (list in listOf(empty, listA, listB))
                     for (server in listOf(null, Reservation(7, 10), Reservation(7, 9)))
                         for (lastPull in listOf(null, PullOutcome.Applied, PullOutcome.Empty, PullOutcome.Failed))
                             for (owed in listOf(false, true))
-                                for (fence in listOf(null, Fence(3, false), Fence(3, true)))
-                                    out += ListState(key, 5, h, list, 10, server, owed, lastPull, 8, fence)
+                                for (carry in listOf(false, true))
+                                    out += ListState(key, 5, h, list, 10, server, owed, lastPull, 8, carry)
         return out
     }
 
@@ -97,26 +100,22 @@ class AddonListModelTest {
         return out
     }
 
-    /** Events this file adds beyond the 198: reads, the settle check, the delete fence. */
+    /** Events this file adds beyond the 198: reads and the settle check (9 events). */
     private fun extraEvents(w: World): List<Pair<ListAdmission?, ListEvent>> {
         val refused = ListAdmission.Refused
         val admits = listOf(ListAdmission.Admitted(w.i, w.readOnly), ListAdmission.Admitted(w.i2, w.readOnly), refused)
         return buildList<Pair<ListAdmission?, ListEvent>> {
             admits.forEach { add(it to ListEvent.Read) }
             for (a in listOf(admits[0], refused)) for ((g, r) in listOf(5L to 10L, 5L to 9L, 4L to 10L)) add(a to ListEvent.CheckSettled(g, r))
-            add(null to ListEvent.FencePushes(3))
-            add(null to ListEvent.FencePushes(1))
-            for (a in admits) for (after in listOf(false, true)) add(a to ListEvent.ReleaseFence(after))
         }
     }
 
-    private enum class Category { Refusal, DriftThenRow, StaleDrop, ClosedAdmission, Row }
+    private enum class Category { Refusal, DriftThenRow, StaleDrop, Row }
 
     private fun category(d: ListDecision): Category = when {
         d.outcome is ListOutcome.Refused || (d.outcome as? ListOutcome.Row)?.row == ListRow.V1 -> Category.Refusal
         d.drifted -> Category.DriftThenRow
         d.outcome == ListOutcome.Stale -> Category.StaleDrop
-        d.outcome is ListOutcome.Closed -> Category.ClosedAdmission
         else -> Category.Row
     }
 
@@ -145,14 +144,14 @@ class AddonListModelTest {
                 if (expected != actual) fail("$w: reduce differs from the table for $ev / $adm on $s\n table:  $expected\n reduce: $actual")
                 categories[category(actual.decision)] = (categories[category(actual.decision)] ?: 0) + 1
                 (actual.decision.outcome as? ListOutcome.Row)?.let { rowsHit += it.row }
-                (actual.decision.outcome as? ListOutcome.Closed)?.let { rowsHit += it.row }
             }
         }
-        assertEquals(6_912, states)
+        assertEquals(4_608, states)
         assertEquals(198, events)
-        assertEquals(1_368_576L, pairs)
+        assertEquals(912_384L, pairs)
+        assertEquals(26, ListRow.TableRows.size)
         assertEquals(Category.entries.toSet(), categories.keys, "every outcome category occurs")
-        assertEquals(ListRow.TableRows.toSet(), rowsHit.intersect(ListRow.TableRows.toSet()), "all 25 rows are reached")
+        assertEquals(ListRow.TableRows.toSet(), rowsHit.intersect(ListRow.TableRows.toSet()), "all 26 rows are reached")
     }
 
     @Test
@@ -166,7 +165,8 @@ class AddonListModelTest {
             if (expected != actual) fail("$w: reduce differs from the table for $ev / $adm on $s\n table:  $expected\n reduce: $actual")
             (actual.decision.outcome as? ListOutcome.Row)?.let { rowsHit += it.row }
         }
-        assertEquals(setOf(ListRow.Q1, ListRow.Q2, ListRow.C1, ListRow.C2, ListRow.F1, ListRow.F2, ListRow.L1, ListRow.L2), rowsHit - ListRow.TableRows.toSet())
+        assertEquals(9, extraEvents(worlds.first()).size)
+        assertEquals(setOf(ListRow.Q1, ListRow.Q2, ListRow.C1, ListRow.C2), rowsHit - ListRow.TableRows.toSet())
     }
 
     // -----------------------------------------------------------------------------------------
@@ -221,16 +221,17 @@ class AddonListModelTest {
                 add(a to ListEvent.CheckSettled(g, s.revision))
                 add(a to ListEvent.CheckSettled(g, s.revision - 1))
             }
-            add(null to ListEvent.FencePushes(3))
-            add(null to ListEvent.FencePushes(1))
-            for (a in admits) for (after in listOf(false, true)) add(a to ListEvent.ReleaseFence(after))
         }
     }
 
-    private val h1Rows = setOf(ListRow.R1, ListRow.V2, ListRow.P1, ListRow.P3, ListRow.P4, ListRow.M1, ListRow.M2, ListRow.M3, ListRow.E3, ListRow.E4)
-    private val h5Rows = setOf(ListRow.R1, ListRow.P1, ListRow.P3, ListRow.P5, ListRow.P6, ListRow.M1, ListRow.M2, ListRow.M3)
+    // P5b (revision 27) moves Local → ServerApplied and sets lastPull, so it joins H1's and H5's lists.
+    private val h1Rows = setOf(ListRow.R1, ListRow.V2, ListRow.P1, ListRow.P3, ListRow.P4, ListRow.P5b, ListRow.M1, ListRow.M2, ListRow.M3, ListRow.E3, ListRow.E4)
+    private val h5Rows = setOf(ListRow.R1, ListRow.P1, ListRow.P3, ListRow.P5, ListRow.P5b, ListRow.P6, ListRow.M1, ListRow.M2, ListRow.M3)
+    private val carrySetRows = setOf(ListRow.P1, ListRow.P3, ListRow.P5, ListRow.P5b, ListRow.M1, ListRow.M2)
 
-    private fun resetOf(s: ListState) = AddonListModel.reduce(s, null, ListEvent.Reset).state
+    /** Step 4's drift reset: R1 keeping the migration carry (H7). */
+    private fun resetOf(s: ListState) =
+        AddonListModel.reduce(s, null, ListEvent.Reset).state.copy(pullAppliedSinceSelection = s.pullAppliedSinceSelection)
 
     private fun ticketsOf(fx: List<ListEffect>): List<ListTicket> = fx.mapNotNull {
         when (it) {
@@ -266,7 +267,6 @@ class AddonListModelTest {
         if (out is ListOutcome.Refused || out == ListOutcome.Stale || row == ListRow.V1) {
             var cmp = post.copy(server = base.server, owedInit = base.owedInit)
             if (m3Exception) cmp = cmp.copy(hydration = base.hydration, lastPull = base.lastPull)
-            if (ev is ListEvent.ReleaseFence) cmp = cmp.copy(fence = base.fence)
             assertEquals(base, cmp, "H1: a refused or stale event changed more than its reservation and owedInit: $ctx")
             assertTrue(post.server == base.server || post.server == null, "H1: a refused or stale event created a reservation: $ctx")
             val rowEffects = if (d.drifted) st.effects.drop(3) else st.effects // the drift's own R1 effects come first
@@ -306,6 +306,15 @@ class AddonListModelTest {
         }
         (post.hydration as? Hydration.Migrating)?.let { assertTrue(it.id < post.nextId, "H6: a Migrating id not below nextId: $ctx") }
         assertTrue(post.nextId >= pre.nextId, "H6: nextId went backwards: $ctx")
+        // H7 (revision 27): a migration starts only when no pull has applied since the last Reset,
+        // and only the Reset event clears the carry (a drift reset keeps it).
+        if (row == ListRow.P4) assertFalse(base.pullAppliedSinceSelection, "H7: a migration after a pull applied: $ctx")
+        if (pre.pullAppliedSinceSelection && !post.pullAppliedSinceSelection) {
+            assertEquals(ListEvent.Reset, ev, "H7: the carry cleared by something other than the Reset event: $ctx")
+        }
+        if (!base.pullAppliedSinceSelection && post.pullAppliedSinceSelection) {
+            assertTrue(row in carrySetRows, "H7: the carry set outside P1, P3, P5, P5b, M1, M2: $ctx")
+        }
     }
 
     @Test
@@ -343,8 +352,10 @@ class AddonListModelTest {
     // -----------------------------------------------------------------------------------------
 
     private val acct = AccountKey.Account("a")
-    private val idA = ListId(acct, 3, "row-a")
-    private val idNewRow = ListId(acct, 4, "row-b")
+    private val idA = ListId(acct, 3)
+    private val idNewRow = ListId(acct, 4)
+    /** The effective slot of a sharing secondary (it reads the primary's slot 1). */
+    private val idShared = ListId(acct, 1)
 
     /** Executes effects the way the owner would, with an in-memory storage and server per slot. */
     private class Sim(var cur: ListId, var readOnly: Boolean = false) {
@@ -365,7 +376,7 @@ class AddonListModelTest {
         fun admission(): ListAdmission = if (admitted) ListAdmission.Admitted(cur, readOnly) else ListAdmission.Refused
 
         fun apply(ev: ListEvent, adm: ListAdmission? = admission()): ListStep {
-            val noAdm = ev == ListEvent.Reset || ev is ListEvent.FencePushes
+            val noAdm = ev == ListEvent.Reset
             val st = AddonListModel.reduce(state, if (noAdm) null else adm, ev)
             state = st.state
             log += st
@@ -458,20 +469,101 @@ class AddonListModelTest {
         assertTrue(sim.sent.isEmpty() && sim.migrations.isEmpty() && sim.pushesScheduled.isEmpty())
     }
 
+    /** Revision 26: a sharing change (effective slot 3 → 1) is a drift; the pending dispatch is dropped. */
     @Test
-    fun scenarioActiveRowChangeResetsAndDropsThePendingDispatch() {
+    fun scenarioSharingChangeResetsAndDropsThePendingDispatch() {
         val sim = Sim(idA).hydrated(listA)
-        sim.storage[4] = listB
-        sim.apply(ListEvent.Edit(sim.ticket(), toB))
+        sim.storage[1] = listB
+        sim.apply(ListEvent.Edit(sim.ticket(), ListOp { listA + entryB }))
         val push = sim.pending.getValue(3)
-        sim.cur = idNewRow // a profile pull replaced the active row (the router's hook runs Serve)
+        sim.cur = idShared // slot 3 starts using the primary's add-ons (the router's hook runs Serve)
+        sim.readOnly = true
         val st = sim.serve()
         assertTrue(st.decision.drifted)
         assertTrue(sim.pending.isEmpty())
-        assertEquals(idNewRow, sim.state.key?.id)
-        assertEquals(listB, sim.state.list, "Serve reads the new identity's slot")
+        assertEquals(idShared, sim.state.key?.id)
+        assertEquals(listB, sim.state.list, "Serve reads slot 1")
         assertEquals(ListResult.Drop, sim.flushPush(push))
-        assertTrue(sim.sent.isEmpty(), "nothing sent for the old row")
+        assertTrue(sim.sent.isEmpty(), "nothing sent for slot 3")
+    }
+
+    /** Revision 26 (decision AU): a replaced or dropped row in the same slot is no drift; the pending push is sent. */
+    @Test
+    fun scenarioRowChangeInTheSameSlotIsNotADrift() {
+        val sim = Sim(idA).hydrated(listA)
+        sim.apply(ListEvent.Edit(sim.ticket(), toB))
+        val push = sim.pending.getValue(3)
+        val generation = sim.state.generation
+        val st = sim.serve() // the hook's Serve after a publication that replaced slot 3's row: cur is unchanged
+        assertFalse(st.decision.drifted)
+        assertEquals(ListOutcome.Row(ListRow.V3), outcome(st))
+        assertEquals(generation, sim.state.generation)
+        assertEquals(ListResult.Send(listB, null), sim.flushPush(push))
+        assertEquals(listOf(3 to listB), sim.sent)
+    }
+
+    /**
+     * Revision 27 (the migration carry, H7/P20r): a sharing secondary whose row is dropped moves to
+     * its own slot after a pull had applied: the drift reset keeps the carry, so the empty pull of
+     * slot 3 is P5b (its stored list kept, ServerApplied), never a migration.
+     */
+    @Test
+    fun scenarioDriftAfterAnAppliedPullNeverMigrates() {
+        val sim = Sim(idShared, readOnly = true).hydrated(listB)
+        assertTrue(sim.state.pullAppliedSinceSelection)
+        sim.storage[3] = listA
+        sim.cur = idA // the row is gone: the effective slot is the profile's own
+        sim.readOnly = false
+        val st = sim.serve()
+        assertTrue(st.decision.drifted)
+        assertTrue(sim.state.pullAppliedSinceSelection, "the drift reset keeps the carry")
+        assertEquals(listA, sim.state.list)
+        assertEquals(ListOutcome.Row(ListRow.P5b), outcome(sim.completePull()))
+        assertEquals(Hydration.ServerApplied, sim.state.hydration)
+        assertEquals(PullOutcome.Empty, sim.state.lastPull)
+        assertEquals(listA, sim.state.list)
+        assertTrue(sim.migrations.isEmpty() && sim.sent.isEmpty(), "no migration")
+        // Only a selection's Reset clears it: the next bootstrap migrates again.
+        sim.apply(ListEvent.Reset)
+        assertFalse(sim.state.pullAppliedSinceSelection)
+        sim.serve()
+        assertEquals(ListOutcome.Row(ListRow.P4), outcome(sim.completePull()))
+    }
+
+    /**
+     * 9.2.10 `identityProjection` (pure): the profile contexts tvOS publishes, projected to the
+     * list's identity. Row id, name and avatar never matter; account, slot and (for a secondary)
+     * the sharing flag do.
+     */
+    @Test
+    fun identityProjection() {
+        val a = AccountKey.Account("a")
+        fun project(account: AccountKey, slot: Int, row: NuvioProfile?) = AddonListOwner.identity(account, ProfileAddonContext(slot, row))
+        val base = NuvioProfile(id = "row-1", profileIndex = 3, name = "Kid", avatarColorHex = "#111111")
+        val sameIdentity = listOf(
+            base.copy(id = "row-2"),
+            base.copy(name = "Renamed"),
+            base.copy(avatarColorHex = "#222222", avatarId = "fox", avatarUrl = "https://x.invalid/a.png"),
+            base.copy(id = "row-3", name = "Other", avatarId = "owl"),
+        )
+        val baseId = project(a, 3, base)
+        assertEquals(ListId(a, 3), baseId)
+        sameIdentity.forEach { assertEquals(baseId, project(a, 3, it), "$it") }
+        val shared = base.copy(usesPrimaryAddons = true)
+        assertEquals(ListId(a, 1), project(a, 3, shared))
+        sameIdentity.forEach { assertEquals(ListId(a, 1), project(a, 3, it.copy(usesPrimaryAddons = true)), "$it sharing") }
+        // A missing row (deleted elsewhere) projects to the slot itself, like an unshared row.
+        assertEquals(baseId, project(a, 3, null))
+        val different = listOf(
+            project(AccountKey.Account("b"), 3, base),
+            project(AccountKey.Guest("g"), 3, base),
+            project(a, 4, base.copy(profileIndex = 4)),
+            project(a, 3, shared),
+        )
+        different.forEach { assertTrue(it != baseId, "$it differs from $baseId") }
+        // The primary's own flag never moves it (only a secondary reads the primary's slot).
+        val primary = NuvioProfile(id = "p", profileIndex = 1)
+        assertEquals(project(a, 1, primary), project(a, 1, primary.copy(usesPrimaryAddons = true)))
     }
 
     @Test
@@ -661,7 +753,8 @@ class AddonListModelTest {
         val sim = Sim(idA).hydrated(listA)
         sim.apply(ListEvent.Edit(sim.ticket(), toB))
         val push = sim.pending.getValue(3)
-        sim.cur = ListId(acct, 3, "row-replaced")
+        sim.cur = idShared // a sharing change: the effective slot moves 3 → 1
+        sim.readOnly = true
         sim.apply(ListEvent.BeginPull) // any apply sees the drift
         assertTrue(sim.pending.isEmpty())
         assertEquals(ListResult.Drop, sim.flushPush(push))
@@ -670,7 +763,7 @@ class AddonListModelTest {
 
     @Test
     fun scenarioSharingSecondaryEveryEditPathIsReadOnly() {
-        val sim = Sim(ListId(acct, 1, "secondary"), readOnly = true)
+        val sim = Sim(idShared, readOnly = true)
         sim.storage[1] = listA
         sim.server[1] = listA
         sim.serve()
@@ -693,7 +786,7 @@ class AddonListModelTest {
      */
     @Test
     fun scenarioSharingSecondaryEmptyPullSettlesWithoutAMigration() {
-        val sim = Sim(ListId(acct, 1, "secondary"), readOnly = true)
+        val sim = Sim(idShared, readOnly = true)
         sim.storage[1] = listA
         sim.serve()
         assertEquals(Hydration.Local, sim.state.hydration)
@@ -763,7 +856,7 @@ class AddonListModelTest {
 
     @Test
     fun scenarioSharedPrimarySettleAdmitsSlotOne() {
-        val sim = Sim(ListId(acct, 1, "secondary"), readOnly = true)
+        val sim = Sim(idShared, readOnly = true)
         sim.storage[1] = listA
         sim.server[1] = listA
         sim.serve()
@@ -774,21 +867,6 @@ class AddonListModelTest {
             ListResult.Settle(SettledCheck.Ready),
             sim.apply(ListEvent.CheckSettled(read.key.generation, read.revision)).result,
         )
-    }
-
-    // Revision 22's delete fence (P20m), beyond the scenario table.
-    @Test
-    fun fenceWithholdsPushesAndAFailedDeletePushesOnce() {
-        val sim = Sim(idA).hydrated(listA)
-        assertEquals(ListResult.Fenced(true), sim.apply(ListEvent.FencePushes(3)).result)
-        assertEquals(ListResult.Fenced(false), sim.apply(ListEvent.FencePushes(5)).result)
-        sim.apply(ListEvent.Edit(sim.ticket(), toB))
-        assertTrue(sim.pushesScheduled.isEmpty())
-        assertEquals(listB, sim.storage[3], "E3 still persists locally")
-        assertEquals(ListOutcome.Closed(ListRow.B2), outcome(sim.apply(ListEvent.BeginPull)))
-        sim.apply(ListEvent.ReleaseFence(afterDelete = false))
-        assertNull(sim.state.fence)
-        assertEquals(listOf(listB), sim.pushesScheduled.map { it.snapshot })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -813,7 +891,7 @@ class AddonListModelTest {
     @Test
     fun anonymousGuestNeverPullsAndNeverPushes() {
         // Changed on purpose (9.2.2 g10): today an anonymous session's push was allowed.
-        val sim = Sim(ListId(AccountKey.Guest("anon"), 1, null))
+        val sim = Sim(ListId(AccountKey.Guest("anon"), 1))
         sim.storage[1] = listA
         sim.serve()
         assertTrue(sim.fetches.isEmpty())
