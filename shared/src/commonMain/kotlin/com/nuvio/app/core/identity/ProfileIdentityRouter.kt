@@ -3,6 +3,7 @@ package com.nuvio.app.core.identity
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import com.nuvio.app.core.profile.ActiveProfileProvider
+import com.nuvio.app.features.addons.AddonPushFence
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.profiles.NuvioProfile
 import com.nuvio.app.features.profiles.ProfileLifecycleProvider
@@ -37,6 +38,13 @@ interface ProfileIdentityRouter {
 
     /** A changing write of ProfileRepository.activeProfileIndex; false refuses it. */
     fun onSlotWrite(old: Int, new: Int): Boolean
+
+    /**
+     * W3a (9.2.7): wraps a signed-in profile delete's server request. [delete] returns false when it
+     * was refused and not sent. Default: [delete] alone (today's behaviour). The barrier router
+     * fences the deleted slot's add-on pushes around it.
+     */
+    suspend fun aroundProfileDelete(slot: Int, delete: suspend () -> Boolean): Boolean = delete()
 }
 
 object ProfileIdentityRouterProvider {
@@ -111,6 +119,14 @@ internal interface BarrierRouterPorts {
     suspend fun deleteActiveProfile(slot: Int, token: AccountToken): TransitionResult
     fun activeSlot(): Int
     fun removeTrackers(slot: Int)
+
+    /** W3a (9.2.3): the post-commit hook of a published profile list. */
+    fun onProfilesPublished() = AddonRepository.onProfilesPublished()
+
+    /** W3a (9.2.7): close the slot's add-on push admission and cancel and join its pushes (2 s). */
+    suspend fun fencePushes(slot: Int): AddonPushFence? = AddonRepository.fencePushes(slot)
+
+    fun releaseFence(fence: AddonPushFence, afterDelete: Boolean) = AddonRepository.release(fence, afterDelete)
 }
 
 internal object RealBarrierRouterPorts : BarrierRouterPorts {
@@ -147,9 +163,37 @@ internal class BarrierProfileIdentityRouter(
     override fun publishPulledProfiles(profiles: List<NuvioProfile>, token: AccountToken?, publish: () -> Int?) {
         when (val result = IdentityGate.commitAccount(token, "pullProfiles") { publish() }) {
             // 8.0.1: never inside the commit block (no barrier call there, 5.11); rule E keeps it.
-            is CommitResult.Committed -> result.value?.let { missing -> token?.let { ports.requestSlotRemoved(missing, it) } }
+            is CommitResult.Committed -> {
+                // W3a (9.2.3): after the commit section, the add-on owner serves; its drift check
+                // resets when the active row or its sharing changed (decision AQ).
+                ports.onProfilesPublished()
+                result.value?.let { missing -> token?.let { ports.requestSlotRemoved(missing, it) } }
+            }
             is CommitResult.Rejected -> log.i { "[Identity] pulled profiles refused ${result.reason}" }
         }
+    }
+
+    /**
+     * W3a (9.2.7): the delete fence. The deleted slot's push admission closes and its pushes are
+     * cancelled and joined before the request; a refused or failed request reopens it (one owed
+     * push); after a successful delete the closure stays through [afterProfileDeleted]'s transition
+     * (its Reset clears it) when the slot is the active profile's, and is released at once with no
+     * push otherwise (the shared-primary case: that slot's server list is gone).
+     */
+    override suspend fun aroundProfileDelete(slot: Int, delete: suspend () -> Boolean): Boolean {
+        val fence = ports.fencePushes(slot)
+        val ok = try {
+            delete()
+        } catch (error: Throwable) {
+            fence?.let { ports.releaseFence(it, afterDelete = false) }
+            throw error
+        }
+        if (!ok) {
+            fence?.let { ports.releaseFence(it, afterDelete = false) }
+            return false
+        }
+        if (fence != null && ports.activeSlot() != slot) ports.releaseFence(fence, afterDelete = true)
+        return true
     }
 
     /** Pure on tvOS: reached from inside commit blocks; the slot does not move here (decision L). */

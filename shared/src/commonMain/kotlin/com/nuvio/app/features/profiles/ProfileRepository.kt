@@ -457,17 +457,21 @@ object ProfileRepository {
         }
         val ticket = AuthRepository.sessionTicket()
         try {
-            val sent = AuthRepository.dispatchUnderSession(token, "deleteProfile") {
-                // Review r7: the row rule with the lane and the account check held, before the RPC.
-                if (displayed != null && rowRejection(displayed, token) != null) return@dispatchUnderSession false
-                val params = buildJsonObject {
-                    put("p_profile_id", profileIndex)
-                    putSyncOriginClientId()
-                }
-                deleteRpcForTest?.invoke(profileIndex) ?: SupabaseProvider.client.postgrest.rpc("sync_delete_profile_data", params)
-                true
+            // Fork (W3a, 9.2.7): the router fences the deleted slot's add-on pushes around the
+            // request (tvOS); the default router just sends it.
+            val sent = router.aroundProfileDelete(profileIndex) {
+                AuthRepository.dispatchUnderSession(token, "deleteProfile") {
+                    // Review r7: the row rule with the lane and the account check held, before the RPC.
+                    if (displayed != null && rowRejection(displayed, token) != null) return@dispatchUnderSession false
+                    val params = buildJsonObject {
+                        put("p_profile_id", profileIndex)
+                        putSyncOriginClientId()
+                    }
+                    deleteRpcForTest?.invoke(profileIndex) ?: SupabaseProvider.client.postgrest.rpc("sync_delete_profile_data", params)
+                    true
+                } == true
             }
-            if (sent != true) {
+            if (!sent) {
                 log.w { "Profile delete $profileIndex refused: the account changed before the request" }
                 return
             }

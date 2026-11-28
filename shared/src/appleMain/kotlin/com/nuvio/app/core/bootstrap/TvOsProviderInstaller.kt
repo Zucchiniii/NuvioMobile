@@ -255,7 +255,8 @@ private fun installIdentityBarrier() {
     IdentityImmediate.onAccountPublished = IdentityAccountHooks::accountPublished
     // Audit #3: every settle under a new account token re-stamps the displayed list (one place).
     IdentityImmediate.onAccountTokenSettled = { ProfileRepository.stampListIfCurrent(it) }
-    IdentityImmediate.afterAccountOpen = { AddonRepository.initialize() }
+    // W3a (9.2.2): no afterAccountOpen hook for add-ons any more; the add-on owner serves on every
+    // Open emission of the gate itself (AddonListOwner.start).
     // Swift installs the revoker in NuvioTVApp.init; without one a profile transition fails closed.
     IdentityRevocation.required = true
     if (AppBuildConfig.IS_DEBUG_BUILD) {
@@ -619,4 +620,8 @@ private object TvOsAddonProfileContext : AddonProfileContext {
 
     override val usesPrimaryAddons: Boolean
         get() = ProfileRepository.state.value.activeProfile?.usesPrimaryAddons == true
+
+    // W3a (9.2.3): the active row's server id, so a replaced row resets the add-on list.
+    override val activeProfileRowId: String?
+        get() = ProfileRepository.state.value.activeProfile?.id?.takeIf { it.isNotEmpty() }
 }
