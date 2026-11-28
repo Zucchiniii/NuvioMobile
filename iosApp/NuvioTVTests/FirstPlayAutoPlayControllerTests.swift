@@ -1133,7 +1133,9 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
         controller.ingest(handed)
         await waitUntil { harness.played.count == 1 }
         XCTAssertEqual(harness.played.map(\.name), ["T3"])
-        XCTAssertEqual(harness.pickAsks.count, 3, "one ask per pick")
+        // Review r6 #1: and one per resolved result, asked again when it lands.
+        XCTAssertEqual(harness.pickAsks.count, 6, "one ask per pick and one per resolved result")
+        XCTAssertEqual(harness.pickAsks.filter { $0.what.hasPrefix("resolved") }.count, 3)
         XCTAssertTrue(harness.pickAsks.allSatisfy { $0.stamp == Self.stamp })
         XCTAssertEqual(controller.walkStamp, Self.stamp)
     }
@@ -1263,5 +1265,83 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
         }
         XCTAssertEqual(P.giveUpReason(for: .listChanged), .listChanged)
         XCTAssertEqual(P.giveUpReason(for: .identityChanged), .identityChanged)
+    }
+
+    // MARK: - Review r6 #1/#3/#5
+
+    /// The pick stood when its resolve started; the list changed while the resolve was out: the
+    /// resolved link is never played, the walk ends `.listChanged` (nothing remembered). Break:
+    /// accept a result on its generation alone (`acceptResolved` without the recheck) → T1 plays.
+    func testAResolvedResultIsDroppedWhenTheListChangedDuringTheResolve() async {
+        let harness = Harness()
+        harness.plans = ["T1": .hang]
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("T1"), stream("T2")]))
+        await waitUntil { harness.resolveCalls == ["T1"] }
+        harness.pickVerdict = .dropped(.listChanged)        // a sharing change while T1 resolves
+        harness.releaseHung()
+        await waitUntil { !harness.gaveUp.isEmpty }
+        XCTAssertTrue(harness.played.isEmpty, "the old list's link played")
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.listChanged])
+        XCTAssertEqual(harness.resolveCalls, ["T1"], "nothing else resolves")
+        XCTAssertTrue(harness.rejectedByTitle.isEmpty)
+        XCTAssertEqual(harness.pickAsks.last?.what.hasPrefix("resolved"), true)
+    }
+
+    /// The same with an identity change: the walk gives up `.identityChanged` (silent), nothing plays.
+    /// Break: as above → T1 plays.
+    func testAResolvedResultAfterAnIdentityChangeGivesUpSilently() async {
+        let harness = Harness()
+        harness.plans = ["T1": .hang]
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("T1")]))
+        await waitUntil { harness.resolveCalls == ["T1"] }
+        harness.pickVerdict = .dropped(.identityChanged)
+        harness.releaseHung()
+        await waitUntil { !harness.gaveUp.isEmpty }
+        XCTAssertTrue(harness.played.isEmpty)
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.identityChanged])
+        XCTAssertTrue(FirstPlayAutoPlayController.Policy.givingUpIsSilent(.identityChanged))
+    }
+
+    /// Review r6 #5: the picker's request ends before any load gave its state a token (the settle
+    /// timed out: `.failed`; the identity changed: `.silent`): the search ends at once (no 40 s
+    /// cover), failed as `.listFailed` (the list shows its failure, no toast), silent as
+    /// `.identityChanged`. Break: ignore `requestEnded` in `Policy.verdict` → still searching.
+    func testARequestThatEndsWithoutAResultEndsTheSearchAtOnce() async {
+        for (ended, reason) in [(StreamRequestOutcome.failed, FirstPlayAutoPlayController.GiveUpReason.listFailed),
+                                (.silent, .identityChanged)] {
+            let harness = Harness()
+            let controller = harness.makeController()
+            controller.arm()
+            var terminal = feed(token: nil, flow: false, loading: false, outcome: false)
+            terminal.requestEnded = ended
+            controller.ingest(terminal)
+            XCTAssertEqual(controller.phase, .exhausted, "\(ended)")
+            XCTAssertFalse(controller.isOverlayVisible, "\(ended): the cover lifts at once")
+            XCTAssertEqual(harness.gaveUp.map(\.0), [reason], "\(ended)")
+            XCTAssertFalse(FirstPlayAutoPlayController.Policy.givingUpShowsToast(reason, duringFailover: false,
+                                                                                 listHasRows: true), "\(ended)")
+        }
+    }
+
+    /// Review r6 #3: a pick dropped because the request the candidates came from ended failed (its
+    /// list changed again after its one reload) gives up `.listFailed`: the failure, never a list
+    /// change (a fresh request) and never a toast. Break: map `.failed` to `.listChanged` in
+    /// `Policy.giveUpReason` → `.listChanged`.
+    func testAPickOfAFailedRequestGivesUpAsTheFailure() async {
+        let harness = Harness()
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("A1", direct: true), stream("B1", direct: true)]))
+        harness.pickVerdict = .dropped(.failed)
+        XCTAssertTrue(controller.failover(afterFailureOf: stream("A1", direct: true).playbackStreamKey, addonId: nil))
+        XCTAssertEqual(harness.played.map(\.name), ["A1"])
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.listFailed])
+        XCTAssertFalse(FirstPlayAutoPlayController.Policy.givingUpShowsToast(.listFailed, duringFailover: true,
+                                                                             listHasRows: true))
+        XCTAssertFalse(FirstPlayAutoPlayController.Policy.givingUpIsSilent(.listFailed))
     }
 }

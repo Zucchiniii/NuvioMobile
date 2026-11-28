@@ -28,13 +28,18 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         recorder = Recorder()
     }
 
-    private func makeEngine(controlledDeadline: Bool = false) -> NextEpisodeEngine {
+    private func makeEngine(controlledDeadline: Bool = false,
+                            resolveDebrid: (@MainActor (StreamItem, KotlinInt?, KotlinInt?) async throws -> DirectDebridPlayableResult)? = nil)
+        -> NextEpisodeEngine {
         let recorder = recorder!
         var hooks = NextEpisodeEngine.Hooks(loadStreams: { _, videoId, _, _ in recorder.loads.append(videoId) },
                                             networkSatisfied: { true },
                                             clearStreams: { recorder.clears += 1 },
                                             watchStreams: { callback in recorder.callbacks.append(callback); return nil })
         hooks.addonRequest = owner.seams
+        if let resolveDebrid { hooks.resolveDebrid = resolveDebrid }
+        hooks.rememberFailedLink = { _, _, _, _ in }
+        hooks.furtherSources = { _ in 3 }
         hooks.prefetchSubtitles = { _, _ in }
         if controlledDeadline {
             hooks.sourceListDeadline = { await withCheckedContinuation { recorder.deadlines.append($0) } }
@@ -389,9 +394,10 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
     }
 
     /// The search picked a source and counts down (search started at the threshold, so no jump).
-    private func countingDown() async -> NextEpisodeEngine {
+    private func countingDown(resolveDebrid: (@MainActor (StreamItem, KotlinInt?, KotlinInt?) async throws -> DirectDebridPlayableResult)? = nil)
+        async -> NextEpisodeEngine {
         NextEpisodeEngine.consecutiveAutoPlays = 0
-        let engine = makeEngine()
+        let engine = makeEngine(resolveDebrid: resolveDebrid)
         engine.onProgress(positionSec: 2399, durationSec: 2400)
         XCTAssertEqual(engine.phase, .searching)
         await settleSearch(engine)
@@ -520,6 +526,82 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         XCTAssertEqual(engine.phase, .hidden)
         XCTAssertEqual(recorder.abandoned, recorder.choices, "the Play Next choice is reported abandoned")
         XCTAssertEqual(owner.pendingSettles, 0)
+        engine.stop()
+    }
+
+    // MARK: - Review r6 #1/#4: the auto-advance's resolve
+
+    /// A debrid source (no link of its own: it resolves).
+    private func debridRow(_ hash: String) -> StreamItem {
+        StreamItem(
+            name: hash, title: nil, description: nil, url: nil, infoHash: hash, fileIdx: nil,
+            externalUrl: nil, ytId: nil, sources: [], sourceName: nil, addonName: "Add-on", addonId: "addon:x",
+            addonLogo: nil, streamType: nil,
+            behaviorHints: StreamBehaviorHints(bingeGroup: nil, notWebReady: false, videoHash: nil, videoSize: nil,
+                                               filename: nil, proxyHeaders: nil, audioDelayMs: nil),
+            clientResolve: nil, debridCacheStatus: nil, externalSubtitles: [], badges: [], debridResolved: false)
+    }
+
+    /// The advance passed its action point; the sharing setting changes while its source resolves:
+    /// the resolved link never plays and the search runs its one reload ("Finding source…").
+    /// Break: drop `acceptResolved` in the walk (hand off on the generation check alone) → it plays.
+    func testAResolvedAdvanceAfterASharingChangeReloadsTheSearch() async {
+        let engine = await countingDown(resolveDebrid: { [self] _, _, _ in
+            self.owner.generation = 2                       // the list changes while it resolves
+            return DirectDebridPlayableResult.Success(stream: self.row("R"))
+        })
+        engine.playForTesting(debridRow("aaaa"), nextCandidate: { _, _, _ in nil })
+        await engine.resolveTaskForTesting?.value
+        XCTAssertTrue(recorder.played.isEmpty, "the old list's resolved link played")
+        XCTAssertEqual(engine.phase, .searching, "back to Finding source…")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1, "the search's one reload")
+        engine.stop()
+    }
+
+    /// The same with an identity change: nothing plays, the search ends silently (no card, no
+    /// reload). Break: as above → it plays.
+    func testAResolvedAdvanceAfterAnIdentityChangeIsSilent() async {
+        let engine = await countingDown(resolveDebrid: { [self] _, _, _ in
+            self.owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+            return DirectDebridPlayableResult.Success(stream: self.row("R"))
+        })
+        engine.playForTesting(debridRow("aaaa"), nextCandidate: { _, _, _ in nil })
+        await engine.resolveTaskForTesting?.value
+        XCTAssertTrue(recorder.played.isEmpty)
+        XCTAssertEqual(engine.phase, .hidden)
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 0)
+        engine.stop()
+    }
+
+    /// Review r6 #4: an unattended advance whose first source fails to resolve while the list
+    /// changes: the further source's check drops the walk and the search reloads; the episode never
+    /// played, so the run of unattended plays does not count it. Break: increment
+    /// `consecutiveAutoPlays` before the walk (at the first check) → 1.
+    func testAnUnattendedAdvanceDroppedBeforeItHandsOffIsNotCounted() async {
+        let engine = await countingDown(resolveDebrid: { [self] _, _, _ in
+            self.owner.generation = 2
+            return DirectDebridPlayableResult.NotCached.shared
+        })
+        engine.playForTesting(debridRow("aaaa"), unattended: true, nextCandidate: { [self] _, _, _ in self.debridRow("bbbb") })
+        await engine.resolveTaskForTesting?.value
+        XCTAssertTrue(recorder.played.isEmpty)
+        XCTAssertEqual(NextEpisodeEngine.consecutiveAutoPlays, 0, "an advance that never handed off is not counted")
+        XCTAssertEqual(engine.phase, .searching)
+        engine.stop()
+    }
+
+    /// The normal case: an unattended advance that resolves hands off and counts once.
+    func testAnUnattendedAdvanceCountsWhenItHandsOff() async {
+        let engine = await countingDown(resolveDebrid: { [self] _, _, _ in
+            DirectDebridPlayableResult.Success(stream: self.row("R"))
+        })
+        engine.playForTesting(debridRow("aaaa"), unattended: true, nextCandidate: { _, _, _ in nil })
+        await engine.resolveTaskForTesting?.value
+        XCTAssertEqual(recorder.played.count, 1)
+        XCTAssertEqual(NextEpisodeEngine.consecutiveAutoPlays, 1)
+        NextEpisodeEngine.consecutiveAutoPlays = 0
         engine.stop()
     }
 }

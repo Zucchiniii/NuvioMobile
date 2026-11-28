@@ -20,6 +20,11 @@ struct FirstPlayAutoPlayFeed: Equatable {
     /// Scope identity W3a review r4 #1: the request and list the candidates came from (nil with no
     /// candidate, or no request to check); the walk checks every pick against it.
     var requestStamp: StreamRequestStamp<IdentityToken?>? = nil
+    /// Review r6 #5: the picker's request ended without a result (`.failed`: the settle timed out
+    /// or the list changed again after its one reload; `.silent`: the identity changed). Delivered
+    /// whatever token the shown state carries (a request can end before any load gave it one), so
+    /// the controller ends its search at once instead of waiting for its deadline. nil otherwise.
+    var requestEnded: StreamRequestOutcome? = nil
 
     static var empty: FirstPlayAutoPlayFeed {
         FirstPlayAutoPlayFeed(
@@ -95,6 +100,11 @@ final class FirstPlayAutoPlayController: ObservableObject {
         /// Review r5 #1: the action point dropped a pick because the identity changed (the screens
         /// are being replaced): the owner reports nothing and opens nothing (`Policy.givingUpIsSilent`).
         case identityChanged
+        /// Review r6 #3/#5: the request the candidates came from (or would have come from) ended
+        /// failed: its list changed again after the one reload, or its settle timed out before a
+        /// candidate settled. The list shows the request's own failure ("Stream lookup failed.");
+        /// no fresh request starts and no toast is added.
+        case listFailed
     }
 
     enum Event {
@@ -260,6 +270,12 @@ final class FirstPlayAutoPlayController: ObservableObject {
         switch Policy.verdict(feed: feed, expectedToken: expected, sawDirectFlow: sawDirectFlow) {
         case .ignore, .wait:
             return
+        case .requestFailed:
+            autoPlayLog("[AutoPlay] the picker's request ended failed before a candidate settled — showing the list")
+            giveUp(.listFailed)
+        case .standDown:
+            autoPlayLog("[AutoPlay] the picker's request ended silently (identity changed) — standing down")
+            giveUp(.identityChanged)
         case .showList:
             autoPlayLog("[AutoPlay] repository settled no candidate — showing the list")
             giveUp(.noCandidates)
@@ -502,6 +518,33 @@ final class FirstPlayAutoPlayController: ObservableObject {
         }
     }
 
+    /// Review r6 #1: the controller's ONE acceptance of a resolve's (or a refresh's) result, made
+    /// before anything about the result is acted on, remembered or reported. A result from an
+    /// older attempt (the deadline moved on, a cancel, an abandoned failover) is ignored; one whose
+    /// list no longer stands (the walk's action point, asked again now: a change or an identity
+    /// change during the resolve) ends the walk with the verdict's reason, nothing played or
+    /// remembered. Returns whether the result may be acted on.
+    private func acceptResolved(_ ticket: StreamResolveTicket<IdentityToken?>, _ what: String) -> Bool {
+        let resolving: Bool = { if case .resolving = phase { return true }; return false }()
+        let pickStands = deps.pickStands
+        let stamp = walkStamp
+        switch ticket.acceptance(ownerGeneration: generation, ownerHere: resolving,
+                                 recheck: { _ in pickStands(stamp, what).asActionDecision }) {
+        case .accept:
+            return true
+        case .gone, .left:
+            return false
+        case let .dropped(decision):
+            generation += 1
+            resolveTimeout?.cancel()
+            inFlightPick = nil
+            guard case let .dropped(reason) = decision.pickVerdict(phaseAfter: nil) else { return false }
+            autoPlayLog("[AutoPlay] \(what) dropped: the add-on list the candidates came from no longer stands (\(reason))")
+            endWalk(Policy.giveUpReason(for: reason))
+            return false
+        }
+    }
+
     /// " res=… hdr=… cached=… size=…" for a pick line, or nothing when no rank facts are wired.
     private func rankSuffix(_ candidate: Candidate) -> String {
         let facts = deps.rankSummary(candidate.stream)
@@ -510,7 +553,9 @@ final class FirstPlayAutoPlayController: ObservableObject {
 
     private func beginResolve(_ candidate: Candidate) {
         generation += 1
-        let attemptGeneration = generation
+        // Review r6 #1: the pick's ticket: this attempt's generation, rechecked at the result by
+        // the walk's own action point (`pickStands` with `walkStamp`).
+        let ticket = StreamResolveTicket<IdentityToken?>(check: .owner, generation: generation)
         let resolve = deps.resolve
         Task { [weak self] in
             let outcome: ResolveOutcome
@@ -522,7 +567,7 @@ final class FirstPlayAutoPlayController: ObservableObject {
                 outcome = .failed(reason: "resolve threw (\(kind.rawValue)): \(error.localizedDescription)",
                                   rejectsLink: kind.remembersLink)
             }
-            self?.finishResolve(attemptGeneration, candidate, outcome)
+            self?.finishResolve(ticket, candidate, outcome)
         }
         let deadline = deps.resolveDeadline
         resolveTimeout?.cancel()
@@ -530,14 +575,15 @@ final class FirstPlayAutoPlayController: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(max(deadline, 0) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             // BUG-143: a slow resolve is the debrid API or the network, not proof the link is dead.
-            self?.finishResolve(attemptGeneration, candidate, Policy.resolveTimedOut(after: deadline), timedOut: true)
+            self?.finishResolve(ticket, candidate, Policy.resolveTimedOut(after: deadline), timedOut: true)
         }
     }
 
-    private func finishResolve(_ attemptGeneration: Int, _ candidate: Candidate, _ outcome: ResolveOutcome,
-                               timedOut: Bool = false) {
-        // A late result (the deadline already moved on, or the viewer cancelled) is ignored.
-        guard attemptGeneration == generation, case .resolving = phase else { return }
+    private func finishResolve(_ ticket: StreamResolveTicket<IdentityToken?>, _ candidate: Candidate,
+                               _ outcome: ResolveOutcome, timedOut: Bool = false) {
+        // A late result (the deadline already moved on, or the viewer cancelled) is ignored; one
+        // whose list no longer stands ends the walk (review r6 #1).
+        guard acceptResolved(ticket, "resolved key=\(candidate.streamKey)") else { return }
         generation += 1
         resolveTimeout?.cancel()
         let pick = inFlightPick
@@ -585,7 +631,8 @@ final class FirstPlayAutoPlayController: ObservableObject {
         phase = .resolving(attempt: max(attemptsUsed, 1))
         autoPlayLog("[AutoPlay] refreshing key=\(candidate.streamKey) once before moving on")
         generation += 1
-        let attemptGeneration = generation
+        // Review r6 #1: the refresh's ticket, as `beginResolve`'s.
+        let ticket = StreamResolveTicket<IdentityToken?>(check: .owner, generation: generation)
         let resolveFresh = deps.resolveFresh
         Task { [weak self] in
             let outcome: ResolveOutcome
@@ -594,22 +641,22 @@ final class FirstPlayAutoPlayController: ObservableObject {
             } catch {
                 outcome = .failed(reason: "fresh resolve threw: \(error.localizedDescription)", rejectsLink: false)
             }
-            self?.finishRefresh(attemptGeneration, candidate, outcome, failedURL: failedURL)
+            self?.finishRefresh(ticket, candidate, outcome, failedURL: failedURL)
         }
         let deadline = deps.resolveDeadline
         resolveTimeout?.cancel()
         resolveTimeout = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(deadline, 0) * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self?.finishRefresh(attemptGeneration, candidate,
+            self?.finishRefresh(ticket, candidate,
                                 .failed(reason: "fresh resolve timed out after \(Int(deadline)) s", rejectsLink: false),
                                 failedURL: failedURL)
         }
     }
 
-    private func finishRefresh(_ attemptGeneration: Int, _ candidate: Candidate, _ outcome: ResolveOutcome,
-                               failedURL: URL?) {
-        guard attemptGeneration == generation, case .resolving = phase else { return }
+    private func finishRefresh(_ ticket: StreamResolveTicket<IdentityToken?>, _ candidate: Candidate,
+                               _ outcome: ResolveOutcome, failedURL: URL?) {
+        guard acceptResolved(ticket, "refreshed key=\(candidate.streamKey)") else { return }
         generation += 1
         resolveTimeout?.cancel()
         if case let .playable(resolved, url) = outcome, url != failedURL {
@@ -687,13 +734,24 @@ final class FirstPlayAutoPlayController: ObservableObject {
             case walk
             /// The flow ended with no candidate: show the list.
             case showList
+            /// Review r6 #5: the picker's request ended failed: show the list (its failure).
+            case requestFailed
+            /// Review r6 #5: the picker's request ended silently (identity changed): stand down.
+            case standDown
         }
 
         /// Only the auto-play request's own state counts (token match). "Show the list" when the
         /// direct flow is off with no candidate, the request has produced something, and either
         /// nothing is loading or the flow was on before (it settled with nothing while slower
         /// add-ons still fetch). The bare request-start states have no outcome yet and wait.
+        /// Review r6 #5: a request that ended without a result ends the search first, whatever token
+        /// the state carries (its own outcome, never a reason to wait for the deadline).
         static func verdict(feed: FirstPlayAutoPlayFeed, expectedToken: String, sawDirectFlow: Bool) -> Verdict {
+            switch feed.requestEnded {
+            case .failed?: return .requestFailed
+            case .silent?: return .standDown
+            case .loaded?, nil: break
+            }
             guard let token = feed.requestToken, token == expectedToken else { return .ignore }
             if feed.autoPlayStream != nil { return .walk }
             if !feed.isDirectAutoPlayFlow, feed.hasOutcome, !feed.isAnyLoading || sawDirectFlow {
@@ -783,7 +841,8 @@ final class FirstPlayAutoPlayController: ObservableObject {
         /// Never when the action point dropped its pick (`.listChanged`: nothing was tried, and the
         /// list underneath is reloading, failing or clearing on its own outcome).
         static func givingUpShowsToast(_ reason: GiveUpReason, duringFailover: Bool, listHasRows: Bool) -> Bool {
-            reason != .listChanged && !givingUpIsSilent(reason) && (duringFailover || listHasRows)
+            reason != .listChanged && reason != .listFailed && !givingUpIsSilent(reason)
+                && (duringFailover || listHasRows)
         }
 
         /// Review r5 #1: a give-up the owners carry out without a trace (spec 9.2.6, reversible
@@ -798,6 +857,7 @@ final class FirstPlayAutoPlayController: ObservableObject {
             switch reason {
             case .listChanged: return .listChanged
             case .identityChanged: return .identityChanged
+            case .failed: return .listFailed
             }
         }
 

@@ -176,6 +176,10 @@ struct StreamPickerView: View {
     /// The resolve's Task (review r2 P3-3): cancelled with the token, so a superseded or abandoned
     /// resolve stops the extractor instead of running to the 30 s timeout in the background.
     @State private var youTubeResolveTask: Task<Void, Never>?
+    /// Scope identity W3a review r6 #6: the debrid resolve of a manual pick (built-in or external
+    /// player), cancelled when the picker leaves; its result is accepted only through its ticket
+    /// (`StreamsViewModel.acceptResolved`).
+    @State private var debridResolveTask: Task<Void, Never>?
     /// Transient failure message (debrid resolve errors), auto-dismissed after a few seconds.
     @State private var toast: String?
     @FocusState private var focusedRow: String?
@@ -539,15 +543,17 @@ struct StreamPickerView: View {
                 if let retry = alert.retry, let engine = alert.retryEngine {
                     Button(engine == .mpv ? LocalizedStringKey("Try with mpv") : LocalizedStringKey("Try Native Player")) {
                         manualFailureAlert = nil
-                        // The link is being retried on the other engine: it is not dead yet (a retry
-                        // that works but closes before 300 s must not leave it flagged for 8 h).
-                        // Review r4 #1: the same source again, from the list it was admitted from:
-                        // through the action point first (nothing is kept or acted on if it drops).
-                        if let stamp = retry.requestStamp, !model.heldActionStands(stamp, "engine retry") { return }
-                        RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
-                        rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
+                        // Review r4 #1 / r6 #1: the same source again, from the list it was admitted
+                        // from: its ticket is checked when the delay fires (the test stream, no row,
+                        // has nothing to check), and nothing is kept or acted on if it drops.
+                        let ticket = model.resolveTicket(retry.listedStream == nil ? .none : .held(retry.requestStamp))
                         viewerActed("engine retry")
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "engine retry") else { return }
+                            // The link is being retried on the other engine: it is not dead yet (a
+                            // retry that works but closes before 300 s must not leave it flagged for 8 h).
+                            RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
+                            rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
                             selected = retry
                         }
                     }
@@ -555,15 +561,16 @@ struct StreamPickerView: View {
                 if let next = alert.next {
                     Button("Try Next Source") {
                         manualFailureAlert = nil
+                        // Scope identity W3a review r6 #2: the stream and the stamp of the list it was
+                        // snapshotted from travel together (`nextManualStream`); the ticket is checked
+                        // when the delay fires, against THAT list (a nil stamp drops it), never
+                        // against whatever request is current by then.
+                        let ticket = model.resolveTicket(.held(next.stamp))
                         // Let the alert finish dismissing before the player cover presents.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            // Scope identity W3a review r3/r4 #1: a listed stream, so through the
-                            // action point: against the list held at the press, else the live rows.
-                            let stands = next.stamp.map { model.heldActionStands($0, "Try Next Source") }
-                                ?? model.streamActionStands("Try Next Source")
-                            guard stands else { return }
+                            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "Try Next Source") else { return }
                             internalPlay(next.stream, rowKey: Self.failoverRowKey, attempt: alert.attempt,
-                                         stamp: next.stamp ?? model.requestStamp)
+                                         stamp: next.stamp)
                         }
                     }
                 }
@@ -644,6 +651,10 @@ struct StreamPickerView: View {
             .onDisappear {
                 pickerOnScreen = false
                 invalidateYouTubeResolve()
+                // Review r6 #6: a debrid resolve in flight stops with the picker (its result, if it
+                // still lands, is gone: `stop()` moves the ticket generation).
+                debridResolveTask?.cancel()
+                debridResolveTask = nil
                 errorChipTask?.cancel()
                 errorChipTask = nil
                 cancelInitialFocusVerify()
@@ -698,6 +709,8 @@ struct StreamPickerView: View {
                 if playing != nil {
                     coverIsCloseHold = false
                     invalidateYouTubeResolve()
+                    // Review r6 #1: a playback started: every pick still in flight is superseded.
+                    model.supersedeResolves()
                 } else {
                     // BUG-174: the player is closing. Cover the list before its slide-down reveals
                     // it when the picker closes too; drop the cover when the list has to show.
@@ -1347,6 +1360,8 @@ struct StreamPickerView: View {
         if Self.isYouTubeResolved(stream) {
             guard resolvingKey == nil else { return }
             let token = beginYouTubeResolve(rowKey: rowKey)
+            // Review r6 #1: the pick's ticket, checked when the resolve lands.
+            let ticket = model.resolveTicket(.held(stamp))
             youTubeResolveTask = resolveYouTube(stream) { resolved in
                 // Review r1 / r2 P3-2: only the request the token belongs to may act; a playback
                 // the viewer started since (another row, "Try Next Source", an auto-play pick,
@@ -1357,7 +1372,8 @@ struct StreamPickerView: View {
                     return
                 }
                 finishYouTubeResolve()
-                guard selected == nil, pickerOnScreen else { return }
+                guard selected == nil,
+                      model.acceptResolved(ticket, onScreen: pickerOnScreen, "YouTube resolve") else { return }
                 let resolvedUrl: String? = resolved?.playableDirectUrl
                 guard let resolved, let resolvedUrl, !resolvedUrl.isEmpty, let url = URL(string: resolvedUrl) else {
                     showToast(Self.youTubeResolveFailedMessage)
@@ -1379,8 +1395,10 @@ struct StreamPickerView: View {
         resolvingKey = rowKey
         let kotlinSeason = season.map { KotlinInt(int: Int32($0)) }
         let kotlinEpisode = episode.map { KotlinInt(int: Int32($0)) }
+        // Review r6 #1/#6: the pick's ticket; the task is tracked (cancelled when the picker leaves).
+        let ticket = model.resolveTicket(.held(stamp))
         // The `@Throws` twin: a Kotlin exception out of the plain suspend export aborts the process.
-        Task { @MainActor in
+        debridResolveTask = Task { @MainActor in
             let result: DirectDebridPlayableResult?
             do {
                 result = try await DirectDebridPlaybackResolver.shared.resolveToPlayableStreamChecked(
@@ -1391,6 +1409,10 @@ struct StreamPickerView: View {
                 result = nil
             }
             resolvingKey = nil
+            debridResolveTask = nil
+            // Review r6 #1/#6: before any message or reload: a left or superseded pick, or a list
+            // that no longer stands, plays nothing and says nothing.
+            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "debrid resolve") else { return }
             if let success = result as? DirectDebridPlayableResult.Success {
                 let resolvedUrl: String? = success.stream.playableDirectUrl
                 if let resolvedUrl, !resolvedUrl.isEmpty, let url = URL(string: resolvedUrl) {
@@ -1488,7 +1510,8 @@ struct StreamPickerView: View {
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty {
             openExternally(urlString: direct, stream: stream, listed: stream, playerId: playerId,
-                           rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp)
+                           rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp,
+                           ticket: model.resolveTicket(.held(stamp)))
             return
         }
 
@@ -1497,6 +1520,7 @@ struct StreamPickerView: View {
         if Self.isYouTubeResolved(stream) {
             guard resolvingKey == nil else { return }
             let token = beginYouTubeResolve(rowKey: rowKey)
+            let ticket = model.resolveTicket(.held(stamp))
             youTubeResolveTask = resolveYouTube(stream) { resolved in
                 // Review r1 / r2 P3-2: same token guard as `internalPlay` — a Menu press during
                 // the resolve must not launch an external player from a view that is gone.
@@ -1505,14 +1529,16 @@ struct StreamPickerView: View {
                     return
                 }
                 finishYouTubeResolve()
-                guard selected == nil, pickerOnScreen else { return }
+                guard selected == nil,
+                      model.acceptResolved(ticket, onScreen: pickerOnScreen, "YouTube resolve") else { return }
                 let resolvedUrl: String? = resolved?.playableDirectUrl
                 guard let resolved, let resolvedUrl, !resolvedUrl.isEmpty else {
                     showToast(Self.youTubeResolveFailedMessage)
                     return
                 }
                 openExternally(urlString: resolvedUrl, stream: resolved, listed: stream, playerId: playerId,
-                               rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp)
+                               rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp,
+                               ticket: ticket)
             }
             return
         }
@@ -1525,8 +1551,10 @@ struct StreamPickerView: View {
         resolvingKey = rowKey
         let kotlinSeason = season.map { KotlinInt(int: Int32($0)) }
         let kotlinEpisode = episode.map { KotlinInt(int: Int32($0)) }
+        // Review r6 #1/#6: as `internalPlay`'s debrid branch: a ticket and a tracked task.
+        let ticket = model.resolveTicket(.held(stamp))
         // The `@Throws` twin: a Kotlin exception out of the plain suspend export aborts the process.
-        Task { @MainActor in
+        debridResolveTask = Task { @MainActor in
             let result: DirectDebridPlayableResult?
             do {
                 result = try await DirectDebridPlaybackResolver.shared.resolveToPlayableStreamChecked(
@@ -1537,6 +1565,8 @@ struct StreamPickerView: View {
                 result = nil
             }
             resolvingKey = nil
+            debridResolveTask = nil
+            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "debrid resolve (external)") else { return }
             if let success = result as? DirectDebridPlayableResult.Success {
                 let resolvedUrl: String? = success.stream.playableDirectUrl
                 if let resolvedUrl, !resolvedUrl.isEmpty {
@@ -1547,7 +1577,8 @@ struct StreamPickerView: View {
                         playerId: playerId,
                         rowKey: rowKey,
                         fallbackToInternal: fallbackToInternal,
-                        requestStamp: stamp
+                        requestStamp: stamp,
+                        ticket: ticket
                     )
                     return
                 }
@@ -1594,9 +1625,14 @@ struct StreamPickerView: View {
     /// BUG-174 (Steven rc7): a hand-off that opened closes the picker, manual picks included (the
     /// auto path always did), so coming back from the external player lands on the page the viewer
     /// started from.
+    ///
+    /// Scope identity W3a review r6 #1: `ticket` is the pick's (made where the stream was picked);
+    /// the hand-off after the subtitle wait goes through it. A dropped one opens nothing, clears the
+    /// spinner and, for an auto pick, lifts the cover it held onto the list.
     private func openExternally(urlString: String, stream: StreamItem, listed: StreamItem, playerId: String,
                                 rowKey: String? = nil, fallbackToInternal: Bool = false, autoAttempt: Int? = nil,
-                                requestStamp: StreamRequestStamp<IdentityToken?>?) {
+                                requestStamp: StreamRequestStamp<IdentityToken?>?,
+                                ticket: StreamResolveTicket<IdentityToken?>) {
         // Review r1 (P2): one hand-off at a time. The subtitle wait makes this asynchronous, so a
         // second Select during it would otherwise open the external player twice.
         guard !externalHandOffInFlight else { return }
@@ -1614,9 +1650,16 @@ struct StreamPickerView: View {
             }
             externalHandOffInFlight = false
             if resolvingKey == spinnerKey { resolvingKey = nil }
-            // The viewer left the picker, or something else started playing, while it waited.
-            guard pickerOnScreen, selected == nil else {
+            // The viewer left the picker, or something else started playing, while it waited
+            // (review r6 #1: or the list the stream came from no longer stands).
+            guard selected == nil,
+                  model.acceptResolved(ticket, onScreen: pickerOnScreen, "external hand-off") else {
                 print("[StreamPicker] external hand-off dropped: the picker moved on while subtitles loaded")
+                if autoAttempt != nil, pickerOnScreen, selected == nil {
+                    // An auto pick's cover was held for the hand-off: the list shows.
+                    coverHold = false
+                    focusListAfterAutoPlay()
+                }
                 return
             }
             openExternallyNow(urlString: urlString, stream: stream, listed: listed, playerId: playerId,
@@ -1794,7 +1837,8 @@ struct StreamPickerView: View {
                 autoPlayLog("[AutoPlay] attempt #\(attempt) to external player \(playerId) key=\(candidate.streamKey)")
                 openExternally(urlString: url.absoluteString, stream: resolved, listed: candidate.stream,
                                playerId: playerId, fallbackToInternal: true, autoAttempt: attempt,
-                               requestStamp: autoPlay.walkStamp)
+                               requestStamp: autoPlay.walkStamp,
+                               ticket: model.resolveTicket(.held(autoPlay.walkStamp)))
                 return
             }
             // Set straight from the event: during a failover this swaps the open player in place.
@@ -2134,8 +2178,11 @@ struct StreamPickerView: View {
     }
 
     /// Today's `.nextEpisodePicker` response: close the player, open the episode's own picker.
-    private func openEpisodePicker(for ctx: PlaybackContext) {
-        let forceManual = ctx.launchSource == .manual || !Self.firstStreamAutoPlayOn()
+    /// Review r6 #3: `afterRequestFailure`: the walk's request ended failed (its list changed again
+    /// after its one reload, or never settled): the failure is reported by the picker's notice and
+    /// the picker opens for the viewer's own choice, never a new automatic walk with a fresh budget.
+    private func openEpisodePicker(for ctx: PlaybackContext, afterRequestFailure: Bool = false) {
+        let forceManual = afterRequestFailure || ctx.launchSource == .manual || !Self.firstStreamAutoPlayOn()
         pendingFailoverTarget = FailoverTarget(context: ctx, forceManual: forceManual)
         selected = nil
     }
@@ -2266,10 +2313,15 @@ struct StreamPickerView: View {
                 stamp = loadedStamp
             case .failed:
                 // The settle timed out, or the list changed again after the one reload: no
-                // candidates (a real failure opens the episode's own picker below).
+                // candidates. Review r6 #3: reported as the request's failure: a real failure opens
+                // the episode's own picker for the viewer's choice (no new automatic walk); a
+                // start-up limit keeps waiting.
                 autoPlayLog("[AutoPlay] episode walk: the add-on list did not settle or changed again — no candidates")
-                streams = []
-                stamp = nil
+                if load.failure != nil {
+                    closeFailure(ctx, rejectionSettled: false)
+                    openEpisodePicker(for: ctx, afterRequestFailure: true)
+                }
+                return
             case .silent:
                 // The identity changed: nothing is reported (the screens are being replaced).
                 autoPlayLog("[AutoPlay] episode walk: the identity changed — dropped, nothing shown")
@@ -2348,7 +2400,9 @@ struct StreamPickerView: View {
                 return
             }
             closeFailure(current, rejectionSettled: false)
-            openEpisodePicker(for: current)
+            // Review r6 #3: a request that ended failed is reported as that failure, with no
+            // fresh automatic walk (`.listFailed`); a list change opens a fresh, checked list.
+            openEpisodePicker(for: current, afterRequestFailure: reason == .listFailed)
         }
     }
 
@@ -2434,7 +2488,9 @@ struct StreamPickerView: View {
 
     /// The stream "Try Next Source" plays after `ctx`'s: the list as it was when the viewer picked
     /// (falling back to the live list), after the failed one, same add-on first, failed links skipped.
-    /// Review r4 #1: with the list's stamp (nil for the live list: then the current rows' check).
+    /// Review r4 #1 / r6 #2: with the stamp of the list it came from, snapshotted now with the
+    /// stream (the held list's own; for the live list, the shown rows' own, `shownRowsStamp`). A nil
+    /// stamp makes the later press a drop.
     private func nextManualStream(after ctx: PlaybackContext) -> (stream: StreamItem, stamp: StreamRequestStamp<IdentityToken?>?)? {
         let held = !manualFailoverList.isEmpty
         let list = held ? manualFailoverList : model.groups.flatMap(\.streams)
@@ -2444,7 +2500,7 @@ struct StreamPickerView: View {
             failedAddonId: ctx.providerAddonId,
             rejected: RejectedStreamLinks.rejected(for: videoId)
         ) else { return nil }
-        return (list[index], held ? manualFailoverStamp : nil)
+        return (list[index], held ? manualFailoverStamp : model.shownRowsStamp)
     }
 
     /// What the closing player leads to (BUG-174): the queued alert, the queued Up Next failover

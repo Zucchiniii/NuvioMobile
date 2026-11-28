@@ -175,6 +175,11 @@ final class StreamsViewModel: ObservableObject {
     /// that load's own value). False from a request's start and from each re-settle until then, so
     /// the rows a re-settle rejected, and the rows a new request inherits, never count as its own.
     private var rawIsCurrentLoad = false
+    /// Review r6 #1/#2/#6: the generation of the picker's pick-to-player chains. Every resolve
+    /// ticket is made at its pick with the generation then (`resolveTicket`); leaving the picker
+    /// (`stop()`), a newer pick and a playback start (`supersedeResolves`) move it, so a result
+    /// that lands later is dropped silently (`acceptResolved`).
+    private(set) var resolveGeneration = 0
     #if DEBUG
     /// Tests only: the settle wait of the current request, to await its landing.
     var requestTaskForTesting: Task<Void, Never>? { requestTask }
@@ -403,6 +408,8 @@ final class StreamsViewModel: ObservableObject {
         requestTask?.cancel()
         requestTask = nil
         request.cancel()
+        // Review r6 #6: the picker left: every pick still in flight is gone (no message, no reload).
+        resolveGeneration += 1
     }
 
     /// Review r4 #4: the ONE start of the request's one reload (from its completion check or an
@@ -512,6 +519,54 @@ final class StreamsViewModel: ObservableObject {
     /// The request and list the current rows came from, for an action that holds them
     /// (`heldActionStands`); nil while the request has no result to act on.
     var requestStamp: StreamRequestStamp<IdentityToken?>? { request.stamp }
+
+    /// Review r6 #2: the stamp of the rows shown now, for an action that snapshots them for later
+    /// (the failure alert's "Try Next Source" on the live list): the request's stamp only while
+    /// the rows are its own (loading with its own emissions, or a loaded result); nil otherwise,
+    /// which drops the later action.
+    var shownRowsStamp: StreamRequestStamp<IdentityToken?>? {
+        switch request.phase {
+        case .loading?: return rowsAreOwn ? request.stamp : nil
+        case .finished(.loaded)?: return request.stamp
+        default: return nil
+        }
+    }
+
+    // MARK: - Resolve tickets (review r6 #1/#2/#6)
+
+    /// A ticket for a pick about to cross an asynchronous step (a resolve, the subtitle wait, the
+    /// alert's delayed action). Supersedes every earlier chain of this picker.
+    func resolveTicket(_ check: StreamResolveTicket<IdentityToken?>.Check) -> StreamResolveTicket<IdentityToken?> {
+        resolveGeneration += 1
+        return StreamResolveTicket(check: check, generation: resolveGeneration)
+    }
+
+    /// A playback started (or another chain took over): every chain in flight is gone.
+    func supersedeResolves() { resolveGeneration += 1 }
+
+    /// The picker's ONE acceptance of a result that crossed an asynchronous step since its pick
+    /// (`StreamResolveTicket.acceptance`): gone (left or superseded) and left (the screen is off)
+    /// drop it silently, before any message or reload; a held list that no longer stands is
+    /// carried out here (`perform`: the request's one reload, its silent or failed end, or a plain
+    /// drop) and nothing plays. The caller clears its own in-flight state on false (the row
+    /// spinner, the hand-off cover). Returns whether the result may be acted on.
+    func acceptResolved(_ ticket: StreamResolveTicket<IdentityToken?>, onScreen: Bool, _ what: String) -> Bool {
+        let check = requestSeams.check
+        switch request.acceptResolved(ticket, ownerGeneration: resolveGeneration, ownerHere: onScreen,
+                                      check: { check($0, $1, $2) }) {
+        case .accept:
+            return true
+        case .gone:
+            StreamProbe.log("\(what) dropped: the pick was left or superseded")
+            return false
+        case .left:
+            StreamProbe.log("\(what) dropped: the picker is off screen")
+            return false
+        case let .dropped(decision):
+            _ = perform(decision, what)
+            return false
+        }
+    }
 
     private func actionPoint(_ what: String) -> StreamActionDecision {
         let check = requestSeams.check
@@ -805,7 +860,12 @@ final class StreamsViewModel: ObservableObject {
             hasOutcome: !state.groups.isEmpty || state.emptyStateReason != nil,
             // Review r4 #1: the list a candidate handed over here came from; the walk checks every
             // later pick against it.
-            requestStamp: autoStream != nil || !state.autoPlayCandidates.isEmpty ? request.stamp : nil
+            requestStamp: autoStream != nil || !state.autoPlayCandidates.isEmpty ? request.stamp : nil,
+            // Review r6 #5: a request that ended without a result ends the controller's search.
+            requestEnded: { () -> StreamRequestOutcome? in
+                if case let .finished(outcome)? = request.phase, outcome != .loaded { return outcome }
+                return nil
+            }()
         )
         if feed != autoPlayFeed { autoPlayFeed = feed }
     }

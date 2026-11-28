@@ -334,7 +334,8 @@ final class StreamRequestTrackerTests: XCTestCase {
         let phases: [StreamRequestPhase?] = [nil, .settling, .loading, .checking, .finished(.loaded),
                                              .finished(.silent), .finished(.failed)]
         let decisions: [StreamActionDecision] = [.proceed, .ignore, .reload, .finish(.silent), .finish(.failed),
-                                                 .finish(.loaded), .drop(.listChanged), .drop(.identityChanged)]
+                                                 .finish(.loaded), .drop(.listChanged), .drop(.identityChanged),
+                                                 .drop(.failed)]
         for phase in phases {
             for decision in decisions {
                 let expected: StreamPickVerdict
@@ -342,10 +343,88 @@ final class StreamRequestTrackerTests: XCTestCase {
                 case .proceed: expected = .stands
                 case .finish(.silent), .drop(.identityChanged): expected = .dropped(.identityChanged)
                 case .ignore where phase == .finished(.silent): expected = .dropped(.identityChanged)
+                // Review r6 #3: a request that ended failed keeps that reason.
+                case .finish(.failed), .drop(.failed): expected = .dropped(.failed)
+                case .ignore where phase == .finished(.failed): expected = .dropped(.failed)
                 default: expected = .dropped(.listChanged)
                 }
                 XCTAssertEqual(decision.pickVerdict(phaseAfter: phase), expected, "\(decision) \(String(describing: phase))")
             }
         }
+    }
+
+    // MARK: - Review r6 #1/#2/#6: the resolve ticket
+
+    /// Every input of `StreamResolveTicket.acceptance`: the owner's generation (the ticket's, or
+    /// moved: left or superseded) × the owner here or moved on × the ticket's check (none, a held
+    /// nil, a held stamp, the owner's own) × every recheck answer: the acceptance, and whether the
+    /// recheck ran and with which stamp. Breaks: drop the generation check → a left picker's result
+    /// plays; recheck a held nil against the current request → a pick holding no list plays.
+    func testResolveAcceptanceExhaustive() {
+        typealias Ticket = StreamResolveTicket<Int>
+        let held = StreamRequestStamp(requestId: UUID(), token: 1, generation: 2, revision: 1)
+        let checks: [(String, Ticket.Check)] = [("none", .none), ("held nil", .held(nil)), ("held", .held(held)),
+                                                ("owner", .owner)]
+        let answers: [StreamActionDecision] = [.proceed, .ignore, .reload, .finish(.silent), .finish(.failed),
+                                               .drop(.listChanged), .drop(.identityChanged), .drop(.failed)]
+        for sameGeneration in [true, false] {
+            for here in [true, false] {
+                for (name, check) in checks {
+                    for answer in answers {
+                        let ticket = Ticket(check: check, generation: 4)
+                        var asked: [StreamRequestStamp<Int>?] = []
+                        let acceptance = ticket.acceptance(ownerGeneration: sameGeneration ? 4 : 5, ownerHere: here) {
+                            asked.append($0)
+                            return answer
+                        }
+                        let label = "same=\(sameGeneration) here=\(here) \(name) \(answer)"
+                        let expected: StreamResolveAcceptance
+                        var rechecks = false
+                        if !sameGeneration {
+                            expected = .gone
+                        } else if !here {
+                            expected = .left
+                        } else {
+                            switch check {
+                            case .none: expected = .accept
+                            case .held(nil): expected = .dropped(.drop(.listChanged))
+                            case .held, .owner:
+                                rechecks = true
+                                expected = answer == .proceed ? .accept : .dropped(answer)
+                            }
+                        }
+                        XCTAssertEqual(acceptance, expected, label)
+                        XCTAssertEqual(asked.count, rechecks ? 1 : 0, "\(label): rechecked at most once, only when it may act")
+                        if rechecks, case .held = check { XCTAssertEqual(asked.first ?? nil, held, label) }
+                        if rechecks, case .owner = check { XCTAssertNil(asked.first ?? nil, label) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tracker's acceptance carries out the held check on its own current result: a change
+    /// runs the request's one reload (settling), an identity change its silent end; a stamp of a
+    /// request that is no longer current is checked against its own list and moves nothing.
+    /// Break: accept on the generation alone (no recheck) → the changed list's result is accepted.
+    func testTrackerAcceptanceRechecksTheHeldList() {
+        let (fixture, id) = tracker(in: .finished(.loaded))
+        let stamp = StreamRequestStamp(requestId: id, token: 1, generation: 2, revision: 1)
+        let ticket = StreamResolveTicket<Int>(check: .held(stamp), generation: 1)
+        var t = fixture
+        XCTAssertEqual(t.acceptResolved(ticket, ownerGeneration: 1) { _, _, _ in .ready }, .accept)
+        XCTAssertEqual(t.phase, .finished(.loaded))
+        XCTAssertEqual(t.acceptResolved(ticket, ownerGeneration: 1) { _, _, _ in .changed }, .dropped(.reload))
+        XCTAssertEqual(t.phase, .settling, "the request runs its one reload")
+        t = fixture
+        XCTAssertEqual(t.acceptResolved(ticket, ownerGeneration: 1) { _, _, _ in .identityChanged },
+                       .dropped(.finish(.silent)))
+        XCTAssertEqual(t.phase, .finished(.silent))
+        t = Tracker()
+        _ = t.begin(token: 1)
+        XCTAssertEqual(t.acceptResolved(ticket, ownerGeneration: 1) { _, _, _ in .changed }, .dropped(.drop(.listChanged)))
+        XCTAssertEqual(t.phase, .settling, "another request is untouched")
+        XCTAssertEqual(t.acceptResolved(ticket, ownerGeneration: 2) { _, _, _ in
+            XCTFail("a gone ticket is never rechecked"); return .ready }, .gone)
     }
 }

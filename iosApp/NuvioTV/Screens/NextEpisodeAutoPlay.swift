@@ -941,6 +941,106 @@ final class NextEpisodeEngine: ObservableObject {
         }
     }
 
+    /// Review r6 #1: a ticket for the search's pick at `generation` (`.none` without the W3a seams).
+    private func searchTicket(generation: Int) -> StreamResolveTicket<IdentityToken?> {
+        StreamResolveTicket(check: hooks.addonRequest == nil ? .none : .held(searchRequest.stamp),
+                            generation: generation)
+    }
+
+    /// Where a resolved result lands (`acceptResolved`).
+    private enum ResolveSite {
+        /// The auto-advance's resolve walk for `next` (`immediate`: the viewer waits on it).
+        case advance(next: MetaVideo, immediate: Bool)
+        /// The in-player source switch of the episode `videoId`.
+        case sourceSwitch(videoId: String)
+    }
+
+    /// Review r6 #1: the engine's ONE acceptance of a result that crossed a resolve since its pick
+    /// (`StreamResolveTicket.acceptance`), before anything about it is acted on, remembered or
+    /// shown. Gone (the walk or the switch was ended or superseded): nothing. Left (the engine moved
+    /// to another episode, or Up Next was cancelled): the in-flight state the pick put up goes (the
+    /// card, the pick watch, the held list). Dropped: the request's outcome is carried out (the
+    /// search's one reload, its silent end or "nothing found"; the source list's reload or end) and
+    /// the pick's state goes; a source switch also reports the viewer's choice abandoned.
+    private func acceptResolved(_ ticket: StreamResolveTicket<IdentityToken?>, _ site: ResolveSite,
+                                _ what: String) -> Bool {
+        let check = hooks.addonRequest?.check ?? { _, _, _ in .ready }
+        let acceptance: StreamResolveAcceptance
+        switch site {
+        case let .advance(next, _):
+            acceptance = searchRequest.acceptResolved(ticket, ownerGeneration: resolveWalkGeneration,
+                                                      ownerHere: !cancelled && nextVideo?.id == next.id,
+                                                      check: { check($0, $1, $2) })
+        case let .sourceSwitch(videoId):
+            acceptance = sourceListRequest.acceptResolved(ticket, ownerGeneration: sourceSwitchGeneration,
+                                                          ownerHere: videoId == context.videoId,
+                                                          check: { check($0, $1, $2) })
+        }
+        switch (acceptance, site) {
+        case (.accept, _):
+            return true
+        case (.gone, _):
+            print("[UpNext] \(what) landed after the walk or switch ended — dropped")
+            return false
+        case (.left, .advance):
+            print("[UpNext] \(what) landed after the viewer moved on — dropped")
+            dropAdvance()
+            return false
+        case (.left, .sourceSwitch):
+            print("[UpNext] \(what) landed after the viewer moved on — dropped")
+            return false
+        case let (.dropped(decision), .advance(_, immediate)):
+            print("[UpNext] \(what) dropped: the search's list no longer stands (\(decision))")
+            let id = searchRequest.currentId
+            switch decision {
+            case .reload:
+                if let id, let seams = hooks.addonRequest {
+                    beginSearchRetry(id, seams: seams, immediate: immediate)
+                } else {
+                    dropAdvance()
+                }
+            case let .finish(outcome):
+                if let id {
+                    performSearchAction(.finish(outcome == .loaded ? .failed : outcome), id)
+                } else {
+                    dropAdvance()
+                }
+            case .drop(.identityChanged):
+                endSearchSilently()
+            case .proceed, .ignore, .drop:
+                dropAdvance()
+            }
+            return false
+        case let (.dropped(decision), .sourceSwitch):
+            print("[UpNext] \(what) dropped: the source list it came from no longer stands (\(decision))")
+            let id = sourceListRequest.currentId
+            switch decision {
+            case .reload:
+                if let id, sourceListOwnsFlow {
+                    performSourceListAction(.awaitSettle, id, generation: sourceLoadGeneration)
+                } else {
+                    reopenReleasedSourceList()
+                }
+            case let .finish(outcome):
+                if let id { performSourceListAction(.finish(outcome), id, generation: sourceLoadGeneration) }
+            case .proceed, .ignore, .drop:
+                break
+            }
+            abandonViewerChoice("the add-on list changed while the source resolved")
+            return false
+        }
+    }
+
+    /// Review r6 #1: an advance whose resolved result was dropped: the walk ends and the card goes
+    /// down, the pick watch stops and a held source list loads (the existing "moved on" cleanup).
+    private func dropAdvance() {
+        endResolveWalk()
+        endPickWatch()
+        selectedStream = nil
+        if !cancelled { phase = .hidden }
+        releasePickHold(reload: true)
+    }
+
     /// Review r3 #4 / r4 #2: a change found on rows kept after the list released the flow to the
     /// preload: the kept rows go (one place for the flags), and a fresh list loads, or, while the
     /// next-episode preload still owns the flow, the list is held on its busy line exactly as a bar
@@ -1007,6 +1107,7 @@ final class NextEpisodeEngine: ObservableObject {
         // or ending); the panel stays open (false).
         guard actionStands(.sourceList, "source pick") else { return false }
         let stamp = sourceListRequest.stamp
+        // Review r6 #1: the pick's ticket (made below, once the switch supersedes the one before).
         // W4 review r1: the viewer's own pick, told to the host before any resolve starts.
         beginViewerChoice(upNext: false)
         supersedeSourceSwitch()
@@ -1024,6 +1125,8 @@ final class NextEpisodeEngine: ObservableObject {
             releasePickHold(reload: true)
         }
         let generation = sourceSwitchGeneration
+        let ticket = StreamResolveTicket<IdentityToken?>(check: hooks.addonRequest == nil ? .none : .held(stamp),
+                                                         generation: generation)
         let videoId = context.videoId
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty, let url = URL(string: direct) {
@@ -1041,10 +1144,7 @@ final class NextEpisodeEngine: ObservableObject {
             sourceSwitchResolveTask = Task { @MainActor [weak self] in
                 let resolved: StreamItem? = try? await YouTubeStreamResolver.shared.resolve(stream: stream)
                 guard !Task.isCancelled, let self else { return }
-                guard generation == self.sourceSwitchGeneration, videoId == self.context.videoId else {
-                    print("[UpNext] YouTube source switch landed after the viewer moved on — dropped")
-                    return
-                }
+                guard self.acceptResolved(ticket, .sourceSwitch(videoId: videoId), "YouTube source switch") else { return }
                 let resolvedUrl: String? = resolved?.playableDirectUrl
                 guard let resolved, let resolvedUrl, !resolvedUrl.isEmpty, let url = URL(string: resolvedUrl) else {
                     print("[UpNext] YouTube source switch: no playable link")
@@ -1081,10 +1181,7 @@ final class NextEpisodeEngine: ObservableObject {
                 result = nil
             }
             guard let self else { return }
-            guard generation == self.sourceSwitchGeneration, videoId == self.context.videoId else {
-                print("[UpNext] debrid source switch landed after the viewer moved on — dropped")
-                return
-            }
+            guard self.acceptResolved(ticket, .sourceSwitch(videoId: videoId), "debrid source switch") else { return }
             guard let success = result as? DirectDebridPlayableResult.Success else {
                 self.abandonViewerChoice(timedOut ? "the source's debrid resolve timed out"
                                                   : "the source's debrid resolve failed")
@@ -1844,12 +1941,12 @@ final class NextEpisodeEngine: ObservableObject {
     /// Tests only (W3): `play(stream:next:)` on the current next episode with an injected
     /// fallback pick (the live pick needs `settings`).
     /// Like `playNow`, it stops a countdown a `selectForTesting` started.
-    func playForTesting(_ stream: StreamItem,
+    func playForTesting(_ stream: StreamItem, unattended: Bool = false,
                         nextCandidate: @escaping (StreamItem, Set<String>, [AddonStreamGroup]) -> StreamItem?) {
         guard let next = nextVideo else { return }
         countdownTask?.cancel()
         selectedStream = stream
-        play(stream: stream, next: next, candidatePicker: nextCandidate)
+        play(stream: stream, next: next, unattended: unattended, candidatePicker: nextCandidate)
     }
 
     /// Tests only (stage review r5): the search watcher is still feeding the walk after the pick.
@@ -2439,8 +2536,9 @@ final class NextEpisodeEngine: ObservableObject {
         // Scope identity W3a review r3: the auto-advance acts on a row of the search, through the
         // action point (after the countdown, a Play Next press, or at once for a jump).
         guard actionStands(.search(immediate: immediate), "auto-advance") else { return }
-        if unattended { Self.consecutiveAutoPlays += 1 }
         if let url = Self.directURL(stream) {
+            // Review r4 #3 / r6 #4: an unattended advance counts only once it hands off.
+            if unattended { Self.consecutiveAutoPlays += 1 }
             phase = .hidden
             supersedeSourceSwitch()
             // W4: nothing tried before it; the player's own fallback goes on from it (the key is
@@ -2453,6 +2551,9 @@ final class NextEpisodeEngine: ObservableObject {
         resolvingNext = true
         resolveWalkGeneration += 1
         let generation = resolveWalkGeneration
+        // Review r6 #1: the pick's ticket (the search's list at this pick, this walk's generation),
+        // renewed at each further pick; every resolved result is accepted through it.
+        let firstTicket = searchTicket(generation: generation)
         // Without a pick watch (a test seam, or a search that never owned the flow) the results
         // seen at selection are all the walk has.
         let selectionState = latestStreamsState
@@ -2464,6 +2565,7 @@ final class NextEpisodeEngine: ObservableObject {
         print("[UpNext] resolving debrid stream — \(stream.addonName)")
         let resolveDeadline = hooks.resolveDeadline
         resolveTask = Task { @MainActor [weak self] in
+            var ticket = firstTicket
             while true {
                 let candidate = walk.candidate
                 let outcome: FirstPlayAutoPlayController.ResolveOutcome
@@ -2491,25 +2593,16 @@ final class NextEpisodeEngine: ObservableObject {
                     }
                 }
                 guard let self else { return }
-                // The walk was ended while this resolved (cancel, Menu, an episode jump, `stop()`,
-                // the viewer's own source pick): drop the result, touch nothing.
-                guard generation == self.resolveWalkGeneration else {
-                    print("[UpNext] next-episode resolve landed after the walk ended — dropped")
-                    return
-                }
-                // The engine now targets another episode (or was cancelled without a teardown):
-                // drop the result and put the card down.
-                guard !self.cancelled, self.nextVideo?.id == next.id else {
-                    print("[UpNext] next-episode resolve landed after the viewer moved on — dropped")
-                    self.endResolveWalk()
-                    self.endPickWatch()
-                    self.selectedStream = nil
-                    if !self.cancelled { self.phase = .hidden }
-                    self.releasePickHold(reload: true)
-                    return
-                }
+                // Review r6 #1: the walk was ended while this resolved (cancel, Menu, an episode
+                // jump, `stop()`, the viewer's own source pick: gone, touch nothing), the engine
+                // now targets another episode (left: the card goes down), or the search's list no
+                // longer stands (its outcome is carried out): nothing plays, nothing is remembered.
+                guard self.acceptResolved(ticket, .advance(next: next, immediate: immediate),
+                                          "next-episode resolve") else { return }
                 switch outcome {
                 case let .playable(resolved, url):
+                    // Review r6 #4: counted now, as it hands off (never for an advance dropped later).
+                    if unattended { Self.consecutiveAutoPlays += 1 }
                     self.endResolveWalk()
                     self.endPickWatch()
                     self.releasePickHold(reload: false)
@@ -2590,6 +2683,7 @@ final class NextEpisodeEngine: ObservableObject {
                 // Review r3: each further source is a row of the search too, through the action point
                 // (a dropped one ends this walk; the outcome takes over).
                 guard self.actionStands(.search(immediate: false), "auto-advance further source") else { return }
+                ticket = self.searchTicket(generation: generation)
                 print("[UpNext] falling back \(walk.attempts)/\(maxFurther) — \(further.addonName)")
                 if self.phase != .searching { self.phase = .searching }
                 self.sourceName = further.addonName

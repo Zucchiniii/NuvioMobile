@@ -195,6 +195,11 @@ nonisolated enum StreamDropReason: Equatable {
     case listChanged
     /// The identity changed: the screens are being replaced; nothing is reported.
     case identityChanged
+    /// Review r6 #3: the request the rows came from ended failed (its list changed again after
+    /// its one reload): the failure is reported, no fresh request starts. Only from `pickVerdict`
+    /// (`finish(.failed)`, or an `ignore` of a request that already failed); `checkHeldAction`
+    /// never gives it.
+    case failed
 }
 
 /// Review r5 #1: the answer a walk's pick gets at its action point (`FirstPlayAutoPlayController
@@ -214,8 +219,12 @@ extension StreamActionDecision {
     /// | proceed                                    | stands                     |
     /// | finish(silent), drop(identityChanged)      | dropped(identityChanged)   |
     /// | ignore while finished(silent)              | dropped(identityChanged)   |
-    /// | reload, finish(failed), drop(listChanged), | dropped(listChanged)       |
+    /// | finish(failed), drop(failed)               | dropped(failed)            |
+    /// | ignore while finished(failed)              | dropped(failed)            |
+    /// | reload, finish(loaded), drop(listChanged), | dropped(listChanged)       |
     /// |   any other ignore                         |                            |
+    /// Review r6 #3: a request that ended failed keeps its reason too (never a list change, which
+    /// would open a fresh request with a fresh retry budget).
     nonisolated func pickVerdict(phaseAfter: StreamRequestPhase?) -> StreamPickVerdict {
         switch self {
         case .proceed:
@@ -224,9 +233,107 @@ extension StreamActionDecision {
             return .dropped(.identityChanged)
         case .ignore where phaseAfter == .finished(.silent):
             return .dropped(.identityChanged)
+        case .finish(.failed), .drop(.failed):
+            return .dropped(.failed)
+        case .ignore where phaseAfter == .finished(.failed):
+            return .dropped(.failed)
         case .ignore, .reload, .finish, .drop(.listChanged):
             return .dropped(.listChanged)
         }
+    }
+}
+
+extension StreamPickVerdict {
+    /// Review r6 #1: a walk's verdict as the decision a resolve ticket carries (`stands` →
+    /// `proceed`, `dropped(reason)` → `drop(reason)`; `pickVerdict` maps it back unchanged).
+    nonisolated var asActionDecision: StreamActionDecision {
+        switch self {
+        case .stands: return .proceed
+        case let .dropped(reason): return .drop(reason)
+        }
+    }
+}
+
+// MARK: - The resolve ticket (scope identity W3a review r6 #1/#2/#6)
+
+/// What a pick carries across every asynchronous step between it and a player (a debrid or
+/// YouTube resolve, the subtitle wait before an external hand-off, the alert's delayed "Try Next
+/// Source" and engine retry): the request it was checked against, and its owner's generation when
+/// it was made. The owner bumps its generation when it leaves (the picker's `stop()`, the walk's
+/// cancel) or when another pick or playback supersedes this one. Its result is accepted through
+/// the owner's ONE acceptance function, which asks `acceptance` (pure) and carries out its answer.
+nonisolated struct StreamResolveTicket<Token> {
+    enum Check {
+        /// Rechecked against the list the picked row came from (`checkHeldAction`). nil: the pick
+        /// holds no list (its request had no result to act on): the result is dropped, never
+        /// checked against whatever request is current by then.
+        case held(StreamRequestStamp<Token>?)
+        /// Rechecked by the owner's own action point (a walk's `pickStands`, which holds its stamp).
+        case owner
+        /// Nothing to recheck: no row of a request (the DEBUG test stream), or an owner without the
+        /// W3a seams (tests of other features).
+        case none
+    }
+
+    let check: Check
+    let generation: Int
+
+    /// The one decision about a resolved result (pure; `recheck` is called at most once, only
+    /// when the owner still has this pick and the ticket has a list to recheck).
+    ///
+    /// | owner generation | owner here | check        | recheck answers | acceptance      |
+    /// | ≠ ticket's       | -          | -            | not called      | gone            |
+    /// | = ticket's       | no         | -            | not called      | left            |
+    /// | = ticket's       | yes        | none         | not called      | accept          |
+    /// | = ticket's       | yes        | held(nil)    | not called      | dropped(drop(listChanged)) |
+    /// | = ticket's       | yes        | held(s)/owner| proceed         | accept          |
+    /// | = ticket's       | yes        | held(s)/owner| any other d     | dropped(d)      |
+    func acceptance(ownerGeneration: Int, ownerHere: Bool = true,
+                    recheck: (StreamRequestStamp<Token>?) -> StreamActionDecision) -> StreamResolveAcceptance {
+        guard generation == ownerGeneration else { return .gone }
+        guard ownerHere else { return .left }
+        let decision: StreamActionDecision
+        switch check {
+        case .none:
+            return .accept
+        case .held(nil):
+            return .dropped(.drop(.listChanged))
+        case let .held(stamp?):
+            decision = recheck(stamp)
+        case .owner:
+            decision = recheck(nil)
+        }
+        return decision == .proceed ? .accept : .dropped(decision)
+    }
+}
+
+/// What the owner does with a resolved result (`StreamResolveTicket.acceptance`).
+nonisolated enum StreamResolveAcceptance: Equatable {
+    /// The pick still stands: hand the result to the player.
+    case accept
+    /// The owner left, or another pick or playback superseded this one: drop it silently, before
+    /// any message or reload (whoever moved the generation already cleaned up).
+    case gone
+    /// The owner is still current but moved on from this pick (another episode, the screen gone):
+    /// drop it silently and clear the in-flight state the pick put up.
+    case left
+    /// The held request no longer stands: carry out this decision (reload, finish, drop), clear the
+    /// in-flight state, play nothing.
+    case dropped(StreamActionDecision)
+}
+
+extension StreamRequestTracker {
+    /// Review r6 #1: a resolve ticket's acceptance against this tracker: `held` rechecks with
+    /// `checkHeldAction(stamp)`, `owner` with the current rows' own check (`checkAction`).
+    mutating func acceptResolved(_ ticket: StreamResolveTicket<Token>, ownerGeneration: Int, ownerHere: Bool = true,
+                                 check: (Token, Int64, Int64) -> AddonSettledCheckResult) -> StreamResolveAcceptance {
+        var tracker = self
+        let acceptance = ticket.acceptance(ownerGeneration: ownerGeneration, ownerHere: ownerHere) { stamp in
+            if let stamp { return tracker.checkHeldAction(stamp, check: check) }
+            return tracker.checkAction(rowsAreOwn: true, check: check)
+        }
+        self = tracker
+        return acceptance
     }
 }
 

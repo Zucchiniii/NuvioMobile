@@ -254,4 +254,22 @@ final class EpisodeFallbackRequestTests: XCTestCase {
         XCTAssertEqual(stamp?.generation, 2)
         XCTAssertEqual(owner.settleTokens.count, 2, "one settle wait each")
     }
+
+    /// Review r6 #3: the list changed during the candidate load (its one reload used), then again
+    /// before a later pick: the pick's verdict says the request FAILED (never a list change, which
+    /// would open a fresh request with a fresh retry budget), and keeps saying so. Break: map
+    /// `finish(.failed)` to `.listChanged` in `pickVerdict` → `.dropped(.listChanged)`.
+    func testASecondChangeAtALaterPickIsTheRequestsFailure() async {
+        let request = EpisodeFallbackRequest(seams: owner.seams)
+        let outcome = await run(request, settles: [.settled(generation: 1, revision: 0), .settled(generation: 2, revision: 0)]) { count in
+            if count == 1 { self.owner.generation = 2 }
+        }
+        guard case .loaded = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(request.pickStands("pick"), .stands)
+        owner.generation = 3
+        XCTAssertEqual(request.pickStands("pick"), .dropped(.failed))
+        XCTAssertEqual(request.pickStands("pick"), .dropped(.failed), "and stays the failure")
+        XCTAssertEqual(loads, 2, "no further load")
+        XCTAssertEqual(FirstPlayAutoPlayController.Policy.giveUpReason(for: .failed), .listFailed)
+    }
 }

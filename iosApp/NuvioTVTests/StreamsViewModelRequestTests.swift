@@ -701,4 +701,121 @@ final class StreamsViewModelRequestTests: XCTestCase {
         XCTAssertEqual(owner.checks.count, 1)
         XCTAssertEqual(streamNames(vm), ["A"])
     }
+
+    // MARK: - Review r6 #1/#2/#5/#6: resolve tickets and the request's terminal outcome
+
+    /// A manual pick's debrid resolve is out when the picker leaves (`stop()`): its result is gone:
+    /// nothing plays, nothing is checked or reloaded (no "refreshing" for a departed screen).
+    /// Break: drop the generation bump in `endRequest` → the result is accepted (its list stands).
+    func testAResolveThatLandsAfterThePickerLeftIsGone() async {
+        let (vm, stamp) = await handedOver()
+        let ticket = vm.resolveTicket(.held(stamp))
+        let checks = owner.checks.count
+        vm.endRequestForTesting()
+        XCTAssertFalse(vm.acceptResolved(ticket, onScreen: true, "debrid resolve"))
+        XCTAssertEqual(owner.checks.count, checks, "a gone result is never checked")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 0, "no reload")
+        XCTAssertEqual(loads, [false])
+    }
+
+    /// The list changes while the resolve is out: the result is dropped and the request runs its
+    /// one reload (loading, a new settle wait). Break: accept on the generation alone (no recheck
+    /// in `StreamResolveTicket.acceptance`) → the old list's link plays.
+    func testAResolveThatLandsAfterASharingChangeReloads() async {
+        let (vm, stamp) = await handedOver()
+        let ticket = vm.resolveTicket(.held(stamp))
+        XCTAssertTrue(vm.acceptResolved(ticket, onScreen: true, "debrid resolve"), "unchanged: it plays")
+        owner.generation = 2
+        XCTAssertFalse(vm.acceptResolved(ticket, onScreen: true, "debrid resolve"))
+        XCTAssertTrue(vm.isLoading, "the list reloads")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1)
+        await settle(vm)
+        XCTAssertEqual(loads, [false, true], "the request's one reload")
+    }
+
+    /// The identity changes while the resolve is out: dropped, the request ends silently (no
+    /// reload, no failure copy). Break: as above → it plays.
+    func testAResolveThatLandsAfterAnIdentityChangeIsSilent() async {
+        let (vm, stamp) = await handedOver()
+        let ticket = vm.resolveTicket(.held(stamp))
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        XCTAssertFalse(vm.acceptResolved(ticket, onScreen: true, "debrid resolve"))
+        XCTAssertEqual(vm.request.phase, .finished(.silent))
+        XCTAssertNotEqual(vm.emptyReason, Self.fetchFailed)
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 0)
+    }
+
+    /// A newer pick (or a playback start) supersedes a chain in flight; an off-screen picker plays
+    /// nothing; a pick that holds no list (nil stamp) is dropped without any check; the test stream
+    /// (no row) needs none. Break: recheck a held nil against the current request → it plays.
+    func testSupersededOffScreenAndListlessPicksAreDropped() async {
+        let (vm, stamp) = await handedOver()
+        let first = vm.resolveTicket(.held(stamp))
+        let second = vm.resolveTicket(.held(stamp))
+        XCTAssertFalse(vm.acceptResolved(first, onScreen: true, "older pick"), "superseded")
+        XCTAssertTrue(vm.acceptResolved(second, onScreen: true, "newer pick"))
+        XCTAssertFalse(vm.acceptResolved(second, onScreen: false, "off screen"))
+        let playing = vm.resolveTicket(.held(stamp))
+        vm.supersedeResolves()
+        XCTAssertFalse(vm.acceptResolved(playing, onScreen: true, "after a playback start"))
+        let checks = owner.checks.count
+        XCTAssertFalse(vm.acceptResolved(vm.resolveTicket(.held(nil)), onScreen: true, "Try Next Source"))
+        XCTAssertEqual(owner.checks.count, checks, "a pick holding no list is never checked against the current one")
+        owner.generation = 2
+        XCTAssertTrue(vm.acceptResolved(vm.resolveTicket(.none), onScreen: true, "test stream"))
+        XCTAssertEqual(vm.request.phase, .finished(.loaded), "nothing moved")
+    }
+
+    /// Review r6 #2: the stamp the failure alert snapshots with a live-list stream is the SHOWN
+    /// rows' own: none while the request settles over older rows or loads behind another request's
+    /// emission; the request's own once its rows show. Break: `shownRowsStamp` = `requestStamp` →
+    /// rows inherited while loading get the new request's stamp.
+    func testTheShownRowsStampIsOnlyTheRowsOwn() async {
+        let vm = makeViewModel()
+        vm.receive(state(token: "other", streams: ["Old"]))   // rows a previous request left
+        vm.beginRequestForTesting()
+        XCTAssertNil(vm.shownRowsStamp, "settling over older rows")
+        await settle(vm)
+        XCTAssertEqual(vm.request.phase, .loading)
+        XCTAssertNil(vm.shownRowsStamp, "loading, the rows are not this request's yet")
+        vm.receive(state(streams: ["A"], loading: true))
+        XCTAssertEqual(vm.shownRowsStamp?.requestId, vm.request.currentId, "its own rows")
+        vm.receive(state(streams: ["A"]))
+        XCTAssertEqual(vm.request.phase, .finished(.loaded))
+        XCTAssertEqual(vm.shownRowsStamp, vm.requestStamp)
+    }
+
+    /// Review r6 #5: with first-play armed, the settle times out before any load gave the shown
+    /// state a token: the feed carries the request's failure and the controller ends its search
+    /// at once (`.listFailed`); an identity change at the settle ends it silently. Break: never
+    /// set `requestEnded` in `apply` → the controller keeps searching (the cover stays up).
+    func testATerminalOutcomeBeforeAnyLoadEndsTheArmedSearch() async {
+        for (result, reason) in [(AddonSettleResult.timedOut, FirstPlayAutoPlayController.GiveUpReason.listFailed),
+                                 (.identityChanged, .identityChanged)] {
+            owner = AddonRequestTestOwner()
+            let vm = makeViewModel()
+            final class Events { var all: [FirstPlayAutoPlayController.Event] = [] }
+            let recorded = Events()
+            let deps = FirstPlayAutoPlayController.Dependencies(
+                expectedToken: { Self.token }, consumeAutoPlay: {}, cachedOnly: { false },
+                isCachedDebridLink: { _ in false }, rejected: { _ in [] }, reject: { _, _ in }, invalidate: { _ in },
+                directURL: { _ in nil }, canResolve: { _ in false },
+                resolve: { _ in .failed(reason: "none", rejectsLink: false) })
+            let walk = FirstPlayAutoPlayController(titleKey: "tt1:1:2", dependencies: deps)
+            let sink = walk.events.sink { recorded.all.append($0) }
+            walk.arm()
+            vm.beginRequestForTesting(forceManual: false)
+            await settle(vm, result)
+            XCTAssertNil(vm.autoPlayFeed.requestToken, "no load gave the state a token")
+            walk.ingest(vm.autoPlayFeed)
+            XCTAssertEqual(walk.phase, .exhausted, "\(result)")
+            guard case let .gaveUp(got, duringFailover)? = recorded.all.last else { return XCTFail("\(result): no give-up") }
+            XCTAssertEqual(got, reason, "\(result)")
+            XCTAssertFalse(duringFailover)
+            sink.cancel()
+        }
+    }
 }
