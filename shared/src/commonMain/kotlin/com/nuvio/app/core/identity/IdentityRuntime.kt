@@ -35,6 +35,9 @@ internal expect object IdentityThreadDepth {
     /** Inside a synchronous auth-window body (hook, recovery, wipe) on this thread (rule A, source 3). */
     fun inWindowBody(): Int
     fun setInWindowBody(value: Int)
+    /** W3a (9.2.3): inside `AddonListOwner`'s `profileLock` section on this thread. */
+    fun addonOwner(): Int
+    fun setAddonOwner(value: Int)
 }
 
 internal object IdentityLocks {
@@ -82,6 +85,16 @@ internal object IdentityLocks {
             } finally {
                 IdentityThreadDepth.setCommit(IdentityThreadDepth.commit() - 1)
             }
+        }
+    }
+
+    /**
+     * W3a (9.2.3 step 1): DEBUG check that this thread does not hold the commit lock (the
+     * thread-local depth [withCommit] maintains). The add-on owner calls it before any lock.
+     */
+    fun assertCommitNotHeld() {
+        if (strictLockOrder && IdentityThreadDepth.commit() > 0) {
+            error("[Identity] commit lock held on entry to an owner section (lock order, 5.11 / 9.2.3)")
         }
     }
 

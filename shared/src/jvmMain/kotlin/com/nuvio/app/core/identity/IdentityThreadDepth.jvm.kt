@@ -7,6 +7,7 @@ internal actual object IdentityThreadDepth {
     private val registryDepth = ThreadLocal.withInitial { 0 }
     private val handlerDepth = ThreadLocal.withInitial { 0 }
     private val windowBodyDepth = ThreadLocal.withInitial { 0 }
+    private val addonOwnerDepth = ThreadLocal.withInitial { 0 }
 
     actual fun commit(): Int = commitDepth.get()
     actual fun setCommit(value: Int) = commitDepth.set(value)
@@ -18,4 +19,6 @@ internal actual object IdentityThreadDepth {
     actual fun setHandler(value: Int) = handlerDepth.set(value)
     actual fun inWindowBody(): Int = windowBodyDepth.get()
     actual fun setInWindowBody(value: Int) = windowBodyDepth.set(value)
+    actual fun addonOwner(): Int = addonOwnerDepth.get()
+    actual fun setAddonOwner(value: Int) = addonOwnerDepth.set(value)
 }

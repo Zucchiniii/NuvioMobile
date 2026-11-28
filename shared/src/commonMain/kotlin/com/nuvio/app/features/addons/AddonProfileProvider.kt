@@ -23,6 +23,13 @@ interface AddonProfileContext {
 
     /** Whether the active profile is configured to use the primary profile's addons. */
     val usesPrimaryAddons: Boolean
+
+    /**
+     * Fork (scope identity W3a, 9.2.3): the active profile's server row id, part of the add-on
+     * list's identity so a replaced row resets the list. tvOS supplies it; composeApp keeps the
+     * default null (P20d: a same-slot row replacement there keeps today's behaviour).
+     */
+    val activeProfileRowId: String? get() = null
 }
 
 /** Default context: a single primary profile, no secondary-profile addon sharing. */

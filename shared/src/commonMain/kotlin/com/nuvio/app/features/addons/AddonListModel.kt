@@ -182,7 +182,8 @@ internal sealed interface ListEffect {
     data class Log(val text: String) : ListEffect
 }
 
-internal enum class SettledCheck { Ready, Changed, IdentityChanged }
+/** Public (W3a wiring): the Swift request owners read it through `IdentitySettle.checkAddonsSettled`. */
+enum class SettledCheck { Ready, Changed, IdentityChanged }
 
 internal sealed interface ListResult {
     // Edits (E0–E4; a refused or stale edit is NotReady)
