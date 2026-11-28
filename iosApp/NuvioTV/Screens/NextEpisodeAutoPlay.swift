@@ -811,8 +811,14 @@ final class NextEpisodeEngine: ObservableObject {
     /// Every event of the source list's request; the tracker drops one for a request that is not
     /// the current one (left with `cancelSourceLoad`, superseded by a new `loadSources`).
     private func handleSourceListRequest(_ event: StreamRequestEvent, _ id: UUID, generation: Int) {
+        guard hooks.addonRequest != nil else { return }
+        performSourceListAction(sourceListRequest.handle(event, requestId: id), id, generation: generation)
+    }
+
+    /// The source list request's actions (from its events, or from the action point's decision).
+    private func performSourceListAction(_ action: StreamRequestAction, _ id: UUID, generation: Int) {
         guard let seams = hooks.addonRequest else { return }
-        switch sourceListRequest.handle(event, requestId: id) {
+        switch action {
         case .ignore:
             return
         case .awaitSettle:
@@ -859,6 +865,84 @@ final class NextEpisodeEngine: ObservableObject {
         sourceListRequest.cancel()
     }
 
+    // MARK: - The action point (scope identity W3a review r3 #3/#4)
+
+    /// Which of the engine's requests an action acts on. `immediate`: a search pick the viewer is
+    /// waiting on (a jump, Play Next): after a reload its new pick plays at once again.
+    private enum ActionRequest {
+        case sourceList
+        case search(immediate: Bool)
+    }
+
+    /// The engine's ONE action point: every consumer of a stream row goes through it at the moment
+    /// it acts: a pick from the in-player source list (`playSource`, partial rows included), the
+    /// Up Next auto-advance (`play(stream:next:)`: after the countdown, Play Next, a jump), and each
+    /// further source of its walk. It revalidates the captured request synchronously
+    /// (`StreamRequestTracker.checkAction`) and performs the outcome through the request's own
+    /// actions: a changed list runs its one reload, an identity change its silent end, a second
+    /// change its "nothing found". Without the W3a seams (tests of other features) it proceeds.
+    private func actionStands(_ request: ActionRequest, _ what: String) -> Bool {
+        guard let seams = hooks.addonRequest else { return true }
+        let check = seams.check
+        switch request {
+        case .sourceList:
+            let id = sourceListRequest.currentId
+            let decision = sourceListRequest.checkAction(rowsAreOwn: true) { check($0, $1, $2) }
+            switch decision {
+            case .proceed:
+                return true
+            case .ignore:
+                print("[UpNext] \(what) ignored: the source list's request has no result to act on")
+            case .reload:
+                print("[UpNext] \(what) dropped: the add-on list changed — the source list reloads")
+                if let id, sourceListOwnsFlow {
+                    performSourceListAction(.awaitSettle, id, generation: sourceLoadGeneration)
+                } else {
+                    // Rows kept after the list released the flow: a fresh list.
+                    sourceListRequest.cancel()
+                    sources = []
+                    sourceListSettled = false
+                    loadSources()
+                }
+            case let .finish(outcome):
+                print("[UpNext] \(what) dropped: source list ended \(outcome)")
+                if let id { performSourceListAction(.finish(outcome), id, generation: sourceLoadGeneration) }
+            }
+            return false
+        case let .search(immediate):
+            let id = searchRequest.currentId
+            let decision = searchRequest.checkAction(rowsAreOwn: true) { check($0, $1, $2) }
+            switch decision {
+            case .proceed:
+                return true
+            case .ignore:
+                print("[UpNext] \(what) ignored: the search's request has no result to act on")
+            case .reload:
+                print("[UpNext] \(what) dropped: the add-on list changed — the search reloads once")
+                endResolveWalk()
+                countdownTask?.cancel()
+                countdownTask = nil
+                endPickWatch()
+                selectedStream = nil
+                sourceName = nil
+                immediatePlay = immediate
+                takeFlowFromSourceList()
+                phase = .searching
+                if let id { performSearchAction(.awaitSettle, id) }
+            case .finish(.silent):
+                endResolveWalk()
+                endSearchSilently()
+            case .finish(.failed), .finish(.loaded):
+                print("[UpNext] \(what) dropped: the add-on list changed again — nothing found")
+                endResolveWalk()
+                endPickWatch()
+                selectedStream = nil
+                concludeWithoutStream()
+            }
+            return false
+        }
+    }
+
     /// Bumps `sourceSwitchGeneration` (a resolve that lands later is dropped) and cancels the
     /// ytId resolve in flight, if any (review r2 P3-3).
     private func supersedeSourceSwitch() {
@@ -887,7 +971,11 @@ final class NextEpisodeEngine: ObservableObject {
     /// every later emission, so the preload's next-episode streams never land in the list.
     private func releaseIdleSourceList() {
         guard sourceListOwnsFlow else { return }
-        endSourceListRequest()
+        // Review r3 #4: the kept rows are still checked at a press, so a loaded request keeps its
+        // record (its generation and revision); only its settle wait goes.
+        sourceListRequestTask?.cancel()
+        sourceListRequestTask = nil
+        if sourceListRequest.phase != .finished(.loaded) { sourceListRequest.cancel() }
         sourceLoadGeneration += 1
         sourcesWatcher?.cancel()
         sourcesWatcher = nil
@@ -900,6 +988,10 @@ final class NextEpisodeEngine: ObservableObject {
     /// stream resolves asynchronously first (the panel may dismiss; playback switches when the
     /// link lands, ~1s for cached torrents, and a failed resolve leaves playback untouched).
     func playSource(_ stream: StreamItem) -> Bool {
+        // Scope identity W3a review r3 #4: a row of the source list, through the action point. A
+        // dropped press changes nothing on screen but what its outcome shows (the list reloading,
+        // or ending); the panel stays open (false).
+        guard actionStands(.sourceList, "source pick") else { return false }
         // W4 review r1: the viewer's own pick, told to the host before any resolve starts.
         beginViewerChoice(upNext: false)
         supersedeSourceSwitch()
@@ -1317,7 +1409,7 @@ final class NextEpisodeEngine: ObservableObject {
             countdownTask?.cancel()
             Self.consecutiveAutoPlays = 0
             beginViewerChoice(upNext: true)
-            play(stream: stream, next: next)
+            play(stream: stream, next: next, immediate: true)
             return true
         default:
             return false
@@ -1432,8 +1524,14 @@ final class NextEpisodeEngine: ObservableObject {
     /// Every event of the search's request; the tracker drops one for a request that is not the
     /// current one (torn down by cancel, Menu, a jump, `stop()`, or superseded by a new search).
     private func handleSearchRequest(_ event: StreamRequestEvent, _ id: UUID) {
+        guard hooks.addonRequest != nil else { return }
+        performSearchAction(searchRequest.handle(event, requestId: id), id)
+    }
+
+    /// The search request's actions (from its events, or from the action point's decision).
+    private func performSearchAction(_ action: StreamRequestAction, _ id: UUID) {
         guard let seams = hooks.addonRequest else { return }
-        switch searchRequest.handle(event, requestId: id) {
+        switch action {
         case .ignore, .finish(.loaded):
             return
         case .awaitSettle:
@@ -2202,7 +2300,7 @@ final class NextEpisodeEngine: ObservableObject {
         // Still Watching gate (the jump itself is user interaction).
         if immediatePlay {
             immediatePlay = false
-            play(stream: stream, next: next)
+            play(stream: stream, next: next, immediate: true)
             return
         }
 
@@ -2288,10 +2386,13 @@ final class NextEpisodeEngine: ObservableObject {
     /// already had the search's deadlines, and the countdown and the resolves gave stragglers
     /// more time on top. `candidatePicker` is a test seam (the failed source, the tried keys, the
     /// groups the live pick would choose from); nil = `fallbackCandidate`.
-    private func play(stream: StreamItem, next: MetaVideo,
+    private func play(stream: StreamItem, next: MetaVideo, immediate: Bool = false,
                       candidatePicker: ((StreamItem, Set<String>, [AddonStreamGroup]) -> StreamItem?)? = nil) {
         // A walk in flight owns the hand-off: nothing else starts a play until it ends.
         guard !resolvingNext else { return }
+        // Scope identity W3a review r3: the auto-advance acts on a row of the search, through the
+        // action point (after the countdown, a Play Next press, or at once for a jump).
+        guard actionStands(.search(immediate: immediate), "auto-advance") else { return }
         if let url = Self.directURL(stream) {
             phase = .hidden
             supersedeSourceSwitch()
@@ -2439,6 +2540,9 @@ final class NextEpisodeEngine: ObservableObject {
                     self.finishWithoutStream()
                     return
                 }
+                // Review r3: each further source is a row of the search too, through the action point
+                // (a dropped one ends this walk; the outcome takes over).
+                guard self.actionStands(.search(immediate: false), "auto-advance further source") else { return }
                 print("[UpNext] falling back \(walk.attempts)/\(maxFurther) — \(further.addonName)")
                 if self.phase != .searching { self.phase = .searching }
                 self.sourceName = further.addonName

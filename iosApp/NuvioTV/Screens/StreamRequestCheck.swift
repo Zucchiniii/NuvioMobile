@@ -161,6 +161,80 @@ nonisolated struct StreamRequestTracker<Token> {
     }
 }
 
+// MARK: - The action point (scope identity W3a review r3 #3/#4)
+
+/// What one action on a stream row may do at the moment it happens. Every consumer of a stream
+/// row of a request goes through it: a row press, the best-pick card, the alternative pills, the
+/// long-press player choices and "Try Next Source" in the picker; an auto-play candidate handed to
+/// the first-play controller; a pick from Up Next's in-player source list (`playSource`); Up Next's
+/// auto-advance to the next episode. The action is never a completion point: on `.proceed` the
+/// request stays where it is.
+nonisolated enum StreamActionDecision: Equatable {
+    /// The request's list still stands (or there is no request to check): act.
+    case proceed
+    /// The rows are not the current request's own (the request settles or re-settles, its check is
+    /// out, it ended without a result, or what is shown came from another request): do nothing.
+    case ignore
+    /// The list changed under the request: the action is dropped and the request runs its one
+    /// reload (the tracker is back in `.settling`; the owner awaits the settle again).
+    case reload
+    /// The identity changed (`.silent`), or the list changed again after the one reload (`.failed`):
+    /// the action is dropped and the request ends with that outcome (the tracker is finished).
+    case finish(StreamRequestOutcome)
+}
+
+extension StreamRequestTracker {
+    /// The one action-point check (pure; `check` is the owner's synchronous
+    /// `checkAddonsSettled(token, generation, revision)` seam, called at most once and only when
+    /// the request has a result to check). `rowsAreOwn`: what the action acts on came from this
+    /// request's own load (only consulted while loading; a finished, checked result is its own).
+    ///
+    /// | phase              | rows own | check            | decision           | next phase         |
+    /// | (no request)       | -        | not called       | proceed            | -                  |
+    /// | settling, checking | -        | not called       | ignore             | unchanged          |
+    /// | finished(silent),  | -        | not called       | ignore             | unchanged          |
+    /// |   finished(failed) |          |                  |                    |                    |
+    /// | loading            | no       | not called       | ignore             | unchanged          |
+    /// | loading,           | yes / -  | ready            | proceed            | unchanged          |
+    /// |   finished(loaded) |          | identityChanged  | finish(silent)     | finished(silent)   |
+    /// |                    |          | changed, first   | reload             | settling (retried) |
+    /// |                    |          | changed, retried | finish(failed)     | finished(failed)   |
+    mutating func checkAction(rowsAreOwn: Bool,
+                              check: (Token, Int64, Int64) -> AddonSettledCheckResult) -> StreamActionDecision {
+        guard var record = current else { return .proceed }
+        switch record.phase {
+        case .settling, .checking, .finished(.silent), .finished(.failed):
+            return .ignore
+        case .loading:
+            guard rowsAreOwn else { return .ignore }
+        case .finished(.loaded):
+            break
+        }
+        guard let generation = record.generation, let revision = record.revision else { return .ignore }
+        let decision: StreamActionDecision
+        switch check(record.token, generation, revision) {
+        case .ready:
+            return .proceed
+        case .identityChanged:
+            record.phase = .finished(.silent)
+            decision = .finish(.silent)
+        case .changed:
+            if record.retried {
+                record.phase = .finished(.failed)
+                decision = .finish(.failed)
+            } else {
+                record.retried = true
+                record.generation = nil
+                record.revision = nil
+                record.phase = .settling
+                decision = .reload
+            }
+        }
+        current = record
+        return decision
+    }
+}
+
 /// The owners' outside dependencies for the request check. `.live` is SharedCore's
 /// `IdentityGate.currentToken()` and `IdentitySettle`; tests replace every closure.
 struct AddonRequestSeams {

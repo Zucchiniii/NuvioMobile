@@ -49,15 +49,16 @@ final class StreamsViewModelRequestTests: XCTestCase {
     }
 
     private func state(token: String? = StreamsViewModelRequestTests.token, streams: [String] = [],
-                       loading: Bool = false, reason: StreamsEmptyStateReason? = nil) -> StreamsUiState {
+                       loading: Bool = false, reason: StreamsEmptyStateReason? = nil,
+                       auto: String? = nil) -> StreamsUiState {
         let groups = streams.isEmpty ? [] : [AddonStreamGroup(addonName: "Add-on", addonId: "addon:a",
                                                                streams: streams.map(stream), isLoading: loading,
                                                                error: nil)]
         return StreamsUiState(
             requestToken: token, groups: groups, activeAddonIds: [], installedAddonIds: [],
-            selectedFilter: nil, isAnyLoading: loading, emptyStateReason: reason, autoPlayStream: nil,
-            autoPlayCandidates: [], isDirectAutoPlayFlow: false, showDirectAutoPlayOverlay: false,
-            overlayMessage: nil)
+            selectedFilter: nil, isAnyLoading: loading, emptyStateReason: reason,
+            autoPlayStream: auto.map(stream), autoPlayCandidates: auto.map { [stream($0)] } ?? [],
+            isDirectAutoPlayFlow: auto != nil, showDirectAutoPlayOverlay: false, overlayMessage: nil)
     }
 
     private var noAddonsState: StreamsUiState { state(reason: .noaddonsinstalled) }
@@ -395,13 +396,13 @@ final class StreamsViewModelRequestTests: XCTestCase {
         XCTAssertFalse(vm.isLoading)
     }
 
-    // MARK: - Review r1 #3: rows are pressable only once they are the current request's own
+    // MARK: - Review r1 #3 / r3: every press goes through the action point
 
     private func firstKey(_ vm: StreamsViewModel) -> String? { vm.groups.first?.rowKeys.first }
 
     /// A press during the re-settle after a Changed check: the rejected rows stay on screen (with the
-    /// loading state) but a press does nothing; the reload's own rows, checked, act. Break: drop the
-    /// `canSelectRows` guard in `selectableStream(forRowKey:)` → the rejected row is returned (played).
+    /// loading state) but a press does nothing; the reload's own rows act, each press checked. Break:
+    /// drop the action point in `selectableStream(forRowKey:)` → the rejected row is returned (played).
     func testSelectionDuringReSettleDoesNothing() async {
         let vm = makeViewModel()
         vm.beginRequestForTesting()
@@ -414,11 +415,14 @@ final class StreamsViewModelRequestTests: XCTestCase {
         XCTAssertNil(vm.selectableStream(forRowKey: rejected ?? ""), "a press on a rejected row does nothing")
         await settle(vm)                                  // (2, 0): the one reload is issued
         XCTAssertNil(vm.selectableStream(forRowKey: rejected ?? ""), "still the rejected emission")
+        XCTAssertEqual(owner.checks.count, 1, "a press on rows that are not its own asks nothing")
         vm.receive(state(streams: ["B"], loading: true))  // the reload's own first emission
         XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "B", "its own rows act while loading")
+        XCTAssertEqual(owner.checks.count, 2, "the press was checked")
         vm.receive(state(streams: ["B"]))
-        XCTAssertEqual(owner.checks.count, 2)
+        XCTAssertEqual(owner.checks.count, 3)
         XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "B")
+        XCTAssertEqual(owner.checks.count, 4, "a press on a checked result is checked again")
     }
 
     /// A new request (the refresh chip) inherits the previous result's rows: a press on them does
@@ -439,14 +443,109 @@ final class StreamsViewModelRequestTests: XCTestCase {
         XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "A")
     }
 
-    /// The normal case is unchanged: the request's own rows act while add-ons still answer.
+    /// The normal case: the request's own rows act while add-ons still answer (one check per press,
+    /// nothing else moves: still loading, no reload).
     func testOwnRowsActWhileLoading() async {
         let vm = makeViewModel()
         vm.beginRequestForTesting()
         await settle(vm)
         vm.receive(state(streams: ["A"], loading: true))
-        XCTAssertTrue(vm.canSelectRows)
         XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "A")
+        XCTAssertEqual(owner.checks.count, 1)
+        XCTAssertTrue(vm.isLoading)
+        XCTAssertEqual(loads, [false])
+        XCTAssertTrue(vm.streamActionStands("Try Next Source"), "the picker's other consumers ask the same point")
+    }
+
+    // MARK: - Review r3 #3/#4: a change under a press or an auto-play candidate
+
+    /// A sharing change mid-load (the owner's generation moves while add-ons still answer): the press
+    /// does nothing, the request runs its one reload (loading state, rows kept, a new settle wait),
+    /// and the reload's own rows act. Break: drop the action point in `selectableStream(forRowKey:)`
+    /// → the old list's row is returned (played).
+    func testPressAfterASharingChangeMidLoadReloads() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        vm.receive(state(streams: ["A"], loading: true))
+        owner.generation = 2                              // the effective slot moved
+        XCTAssertNil(vm.selectableStream(forRowKey: firstKey(vm) ?? ""), "the press is dropped")
+        XCTAssertTrue(vm.isLoading, "the picker shows its loading state")
+        XCTAssertEqual(streamNames(vm), ["A"], "the rows stay on screen")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1, "re-settling for the one reload")
+        assertNeverNoAddons(vm)
+        await settle(vm)
+        XCTAssertEqual(loads, [false, true])
+        vm.receive(state(streams: ["B"], loading: true))
+        XCTAssertEqual(vm.selectableStream(forRowKey: firstKey(vm) ?? "")?.name, "B")
+    }
+
+    /// An identity change mid-load: the press does nothing and the request ends silently (loading
+    /// cleared, nothing shown, no reload). Break: as above → the row is returned (played).
+    func testPressAfterAnIdentityChangeMidLoadIsSilent() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        vm.receive(state(streams: ["A"], loading: true))
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        XCTAssertNil(vm.selectableStream(forRowKey: firstKey(vm) ?? ""))
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.groups, [])
+        XCTAssertNil(vm.emptyReason)
+        XCTAssertEqual(loads, [false])
+        XCTAssertEqual(owner.pendingSettles, 0)
+    }
+
+    /// An auto-play candidate the repository selects while slower add-ons still load, after a sharing
+    /// change: it never reaches the first-play controller; the request reloads once and the reload's
+    /// own candidate is handed over. Break: skip the action point in `republish()` → the old list's
+    /// candidate is in `autoPlayFeed`.
+    func testAutoPlayCandidateAfterASharingChangeMidLoadReloads() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.generation = 2
+        vm.receive(state(streams: ["A", "B"], loading: true, auto: "A"))
+        XCTAssertNil(vm.autoPlayFeed.autoPlayStream, "the candidate was handed to the controller")
+        XCTAssertTrue(vm.autoPlayFeed.autoPlayCandidates.isEmpty)
+        XCTAssertTrue(vm.isLoading)
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1)
+        await settle(vm)
+        XCTAssertEqual(loads, [false, true])
+        vm.receive(state(streams: ["B"], loading: true, auto: "B"))
+        XCTAssertEqual(vm.autoPlayFeed.autoPlayStream?.name, "B", "the reload's own candidate is handed over")
+    }
+
+    /// An auto-play candidate after an identity change: never handed over; the request ends silently.
+    /// Break: as above → the candidate is in `autoPlayFeed`.
+    func testAutoPlayCandidateAfterAnIdentityChangeIsSilent() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        vm.receive(state(streams: ["A"], loading: true, auto: "A"))
+        XCTAssertNil(vm.autoPlayFeed.autoPlayStream)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.groups, [])
+        XCTAssertEqual(loads, [false])
+    }
+
+    /// Inherited candidates: an emission still loading that carries a candidate, seen while the
+    /// request settles (an earlier request's, or the rejected one's), is never handed over, and the
+    /// state reads as loading so the controller waits. Break: as above → handed over.
+    func testInheritedAutoPlayCandidateIsSuppressedWhileSettling() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        vm.receive(state(streams: ["A"], loading: true, auto: "A"))
+        XCTAssertNil(vm.autoPlayFeed.autoPlayStream)
+        XCTAssertTrue(vm.autoPlayFeed.isAnyLoading)
+        XCTAssertEqual(owner.checks.count, 0, "nothing to check while settling")
+        await settle(vm)
+        vm.receive(state(streams: ["A"], loading: true, auto: "A"))
+        XCTAssertEqual(vm.autoPlayFeed.autoPlayStream?.name, "A", "its own candidate, checked, is handed over")
+        XCTAssertEqual(owner.checks.count, 1)
     }
 
     /// A deduplicated request publishes nothing new: the value the load left is judged at once.

@@ -309,4 +309,128 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         XCTAssertEqual(recorder.loads, [])
         engine.stop()
     }
+
+    // MARK: - Review r3 #3/#4: the action point (playSource, the auto-advance)
+
+    private func row(_ name: String) -> StreamItem {
+        StreamItem(
+            name: name, title: nil, description: "\(name).release", url: "https://cdn.example.com/\(name).mkv",
+            infoHash: nil, fileIdx: nil, externalUrl: nil, ytId: nil, sources: [], sourceName: nil,
+            addonName: "Add-on", addonId: "addon:x", addonLogo: nil, streamType: nil,
+            behaviorHints: StreamBehaviorHints(bingeGroup: nil, notWebReady: false, videoHash: nil, videoSize: nil,
+                                               filename: nil, proxyHeaders: nil, audioDelayMs: nil),
+            clientResolve: nil, debridCacheStatus: nil, externalSubtitles: [], badges: [], debridResolved: false)
+    }
+
+    private func rows(_ names: [String], loading: Bool) -> StreamsUiState {
+        StreamsUiState(
+            requestToken: "t",
+            groups: [AddonStreamGroup(addonName: "Add-on", addonId: "addon:x", streams: names.map(row),
+                                      isLoading: loading, error: nil)],
+            activeAddonIds: [], installedAddonIds: [], selectedFilter: nil, isAnyLoading: loading,
+            emptyStateReason: nil, autoPlayStream: nil, autoPlayCandidates: [], isDirectAutoPlayFlow: false,
+            showDirectAutoPlayOverlay: false, overlayMessage: nil)
+    }
+
+    /// The in-player source list publishes the rows of add-ons that answered while others still
+    /// load. Settled at (1, 0), loading [A].
+    private func loadingSourceList() async -> NextEpisodeEngine {
+        let engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        await settleList(engine)
+        emit(rows(["A"], loading: true))
+        XCTAssertEqual(engine.sources.compactMap { $0.name }, ["A"])
+        XCTAssertTrue(engine.sourcesLoading)
+        return engine
+    }
+
+    /// The normal case: a pick from the partial rows plays (one check, nothing else moves).
+    func testSourcePickFromPartialRowsPlays() async {
+        let engine = await loadingSourceList()
+        XCTAssertTrue(engine.playSource(engine.sources[0]))
+        XCTAssertEqual(recorder.played.count, 1)
+        XCTAssertEqual(owner.checks.count, 1)
+        engine.stop()
+    }
+
+    /// A sharing change while the list still loads: the pick is dropped (false: the panel stays),
+    /// no viewer choice is reported, the list runs its one reload (empty and loading again).
+    /// Break: drop the action point in `playSource` → the old list's row plays.
+    func testSourcePickAfterASharingChangeMidLoadReloads() async {
+        let engine = await loadingSourceList()
+        owner.generation = 2
+        XCTAssertFalse(engine.playSource(engine.sources[0]))
+        XCTAssertTrue(recorder.played.isEmpty, "the old list's row played")
+        XCTAssertTrue(recorder.choices.isEmpty, "a dropped pick is no viewer choice")
+        XCTAssertTrue(engine.sources.isEmpty)
+        XCTAssertTrue(engine.sourcesLoading)
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1)
+        await settleList(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:1", "tt1:1:1"], "one reload")
+        emit(rows(["B"], loading: true))
+        XCTAssertTrue(engine.playSource(engine.sources[0]))
+        XCTAssertEqual(recorder.played.count, 1)
+        engine.stop()
+    }
+
+    /// An identity change while the list loads: the pick is dropped and the list ends silently.
+    /// Break: as above → the row plays.
+    func testSourcePickAfterAnIdentityChangeIsSilent() async {
+        let engine = await loadingSourceList()
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        XCTAssertFalse(engine.playSource(engine.sources[0]))
+        XCTAssertTrue(recorder.played.isEmpty)
+        XCTAssertTrue(engine.sources.isEmpty)
+        XCTAssertFalse(engine.sourcesLoading)
+        XCTAssertEqual(owner.pendingSettles, 0)
+        XCTAssertEqual(recorder.loads, ["tt1:1:1"])
+        engine.stop()
+    }
+
+    /// The search picked a source and counts down (search started at the threshold, so no jump).
+    private func countingDown() async -> NextEpisodeEngine {
+        NextEpisodeEngine.consecutiveAutoPlays = 0
+        let engine = makeEngine()
+        engine.onProgress(positionSec: 2399, durationSec: 2400)
+        XCTAssertEqual(engine.phase, .searching)
+        await settleSearch(engine)
+        engine.selectForTesting(row("A"))                  // the search's pick (its completion point)
+        await drainMainActor()
+        XCTAssertEqual(engine.phase, .counting(3))
+        XCTAssertEqual(owner.checks.count, 1, "the completion check")
+        return engine
+    }
+
+    /// Up Next's auto-advance after a sharing change during the countdown: Play Next does not play
+    /// the old list's pick; the search reloads once ("Finding source…"), and its new pick plays at
+    /// once (the viewer asked). Break: drop the action point in `play(stream:next:)` → it plays.
+    func testAutoAdvanceAfterASharingChangeReloadsTheSearch() async {
+        let engine = await countingDown()
+        owner.generation = 2
+        XCTAssertTrue(engine.playNow())
+        XCTAssertTrue(recorder.played.isEmpty, "the old list's pick played")
+        XCTAssertEqual(engine.phase, .searching, "back to Finding source…")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1)
+        await settleSearch(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:2", "tt1:1:2"], "one reload")
+        engine.selectForTesting(row("B"))
+        await drainMainActor()
+        XCTAssertEqual(recorder.played.count, 1, "the reload's pick plays at once")
+        engine.stop()
+    }
+
+    /// The same after an identity change: its existing abandonment, no card, nothing plays.
+    /// Break: as above → it plays.
+    func testAutoAdvanceAfterAnIdentityChangeIsSilent() async {
+        let engine = await countingDown()
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        XCTAssertTrue(engine.playNow())
+        XCTAssertTrue(recorder.played.isEmpty)
+        XCTAssertEqual(engine.phase, .hidden)
+        XCTAssertEqual(recorder.abandoned, recorder.choices, "the Play Next choice is reported abandoned")
+        XCTAssertEqual(owner.pendingSettles, 0)
+        engine.stop()
+    }
 }

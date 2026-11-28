@@ -534,6 +534,8 @@ struct StreamPickerView: View {
                         manualFailureAlert = nil
                         // Let the alert finish dismissing before the player cover presents.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            // Scope identity W3a review r3: a listed stream, so through the action point.
+                            guard model.streamActionStands("Try Next Source") else { return }
                             internalPlay(next, rowKey: Self.failoverRowKey, attempt: alert.attempt)
                         }
                     }
@@ -1236,8 +1238,9 @@ struct StreamPickerView: View {
         scheduleInitialFocusVerify()
     }
 
-    /// The stream currently listed under `key` (nil if the list changed under the press, or while the
-    /// rows are not the current request's own; scope identity W3a review r1 #3).
+    /// The stream currently listed under `key` (nil if the list changed under the press, or the
+    /// view model's action point dropped the press; scope identity W3a review r3). The one path of
+    /// every row consumer here: a row, the best-pick card, the alternative pills, the long-press menu.
     private func liveStream(forRowKey key: String) -> StreamItem? {
         model.selectableStream(forRowKey: key)
     }

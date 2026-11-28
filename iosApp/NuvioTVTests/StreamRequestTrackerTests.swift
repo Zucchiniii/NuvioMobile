@@ -149,4 +149,83 @@ final class StreamRequestTrackerTests: XCTestCase {
         t.rebase(generation: 1, revision: 0, requestId: id)
         XCTAssertEqual(t.handle(.completed, requestId: id), .check(generation: 1, revision: 0))
     }
+
+    // MARK: - Review r3 #3/#4: the action point
+
+    /// Every phase (and no request) × rows own or not × every check result, first try and after the
+    /// retry: the decision, whether the check was asked (and with what), and the next phase.
+    func testActionPointExhaustive() {
+        let phases: [StreamRequestPhase?] = [nil, .settling, .loading, .checking,
+                                             .finished(.loaded), .finished(.silent), .finished(.failed)]
+        let results: [AddonSettledCheckResult] = [.ready, .changed, .identityChanged]
+        for retried in [false, true] {
+            for phase in phases {
+                if retried, phase == nil { continue }
+                if retried, case .finished(.silent)? = phase { continue }
+                if retried, case .finished(.failed)? = phase { continue }
+                for own in [false, true] {
+                    for result in results {
+                        var t: Tracker
+                        if let phase { t = tracker(in: phase, retried: retried).0 } else { t = Tracker() }
+                        var asked: [(Int, Int64, Int64)] = []
+                        let decision = t.checkAction(rowsAreOwn: own) { token, generation, revision in
+                            asked.append((token, generation, revision))
+                            return result
+                        }
+                        let label = "\(String(describing: phase)) own=\(own) \(result) retried=\(retried)"
+                        let checked: Bool
+                        switch phase {
+                        case nil, .settling?, .checking?, .finished(.silent)?, .finished(.failed)?: checked = false
+                        case .loading?: checked = own
+                        case .finished(.loaded)?: checked = true
+                        }
+                        XCTAssertEqual(asked.count, checked ? 1 : 0, label)
+                        if checked {
+                            // The tracker() fixture settles at (2, 1) with token 1.
+                            XCTAssertEqual(asked.first?.0, 1, label)
+                            XCTAssertEqual(asked.first?.1, 2, label)
+                            XCTAssertEqual(asked.first?.2, 1, label)
+                        }
+                        let expected: StreamActionDecision
+                        let nextPhase: StreamRequestPhase?
+                        if phase == nil {
+                            (expected, nextPhase) = (.proceed, nil)
+                        } else if !checked {
+                            (expected, nextPhase) = (.ignore, phase)
+                        } else {
+                            switch result {
+                            case .ready: (expected, nextPhase) = (.proceed, phase)
+                            case .identityChanged: (expected, nextPhase) = (.finish(.silent), .finished(.silent))
+                            case .changed:
+                                (expected, nextPhase) = retried ? (.finish(.failed), .finished(.failed)) : (.reload, .settling)
+                            }
+                        }
+                        XCTAssertEqual(decision, expected, label)
+                        XCTAssertEqual(t.phase, nextPhase, label)
+                        if decision == .reload {
+                            XCTAssertEqual(t.current?.retried, true, label)
+                            XCTAssertNil(t.current?.generation, "\(label): the stale generation is dropped")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The action point's reload is the request's one reload: the re-settle loads with `retry`, and
+    /// a later Changed (at the completion or at another action) fails; the token never changes.
+    func testActionPointReloadIsTheOneReload() {
+        var t = Tracker()
+        let id = t.begin(token: 4)
+        _ = t.handle(.settle(.settled(generation: 1, revision: 0)), requestId: id)
+        XCTAssertEqual(t.checkAction(rowsAreOwn: true) { _, _, _ in .ready }, .proceed)
+        XCTAssertEqual(t.phase, .loading, "an action is never the completion point")
+        XCTAssertEqual(t.checkAction(rowsAreOwn: true) { _, _, _ in .changed }, .reload)
+        XCTAssertEqual(t.handle(.completed, requestId: id), .ignore, "no completion while re-settling")
+        XCTAssertEqual(t.handle(.settle(.settled(generation: 2, revision: 0)), requestId: id), .load(retry: true))
+        XCTAssertEqual(t.handle(.completed, requestId: id), .check(generation: 2, revision: 0))
+        XCTAssertEqual(t.handle(.check(.ready), requestId: id), .finish(.loaded))
+        XCTAssertEqual(t.checkAction(rowsAreOwn: false) { token, g, _ in XCTAssertEqual(token, 4); XCTAssertEqual(g, 2); return .changed },
+                       .finish(.failed), "a loaded result is checked whatever produced the rows")
+    }
 }

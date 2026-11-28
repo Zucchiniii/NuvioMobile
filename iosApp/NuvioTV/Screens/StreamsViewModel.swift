@@ -458,52 +458,94 @@ final class StreamsViewModel: ObservableObject {
             && (!state.groups.isEmpty || state.emptyStateReason != nil)
     }
 
-    /// Review r1 #3: whether a row press may act now. Rows shown while the request settles or
-    /// re-settles (the ones its check just rejected, or the ones a new request inherits), while its
-    /// check is out, or from another request's emission are not the current request's own: a press
-    /// on them does nothing. The current request's own load (its emissions since the load was
-    /// issued, while add-ons still answer) and a finished, checked result act as before. Pure.
-    nonisolated static func rowsSelectable(phase: StreamRequestPhase?, rawToken: String?, requestToken: String?,
-                                           rawIsCurrentLoad: Bool) -> Bool {
-        switch phase {
-        case nil, .finished(.loaded)?:
-            return true
-        case .loading?:
-            return rawIsCurrentLoad && rawToken == requestToken
-        case .settling?, .checking?, .finished(.silent)?, .finished(.failed)?:
-            return false
-        }
-    }
+    // MARK: - The action point (review r3 #3/#4)
 
-    /// Review r1 #3: rows may be pressed (see `rowsSelectable`). Not published: the rows look and
-    /// focus as they do; only what a press does changes.
-    var canSelectRows: Bool {
+    /// The shown rows came from this request's own load (its emissions since the load was issued).
+    private var rowsAreOwn: Bool {
         let rawToken: String? = lastRawState?.requestToken
-        return Self.rowsSelectable(phase: request.phase, rawToken: rawToken, requestToken: requestStreamToken,
-                                   rawIsCurrentLoad: rawIsCurrentLoad)
+        return rawIsCurrentLoad && rawToken == requestStreamToken
     }
 
-    /// The stream listed under `key` for a press (nil if the list changed under the press, or, review
-    /// r1 #3, while the rows are not the current request's own: the press does nothing).
-    func selectableStream(forRowKey key: String) -> StreamItem? {
-        guard canSelectRows else {
-            StreamProbe.log("row press ignored: the request has not passed its check")
-            return nil
+    /// The picker's ONE action point: every consumer of a stream row goes through it at the moment
+    /// it acts (a row press, the best-pick card, the alternative pills and the long-press player
+    /// choices through `selectableStream(forRowKey:)`, "Try Next Source", and an auto-play candidate
+    /// handed to the first-play controller in `republish()`). It revalidates the captured request
+    /// synchronously (`StreamRequestTracker.checkAction`: token, generation, revision) and performs
+    /// the outcome: a changed list runs the request's one reload, an identity change its silent
+    /// end, a second change its failure. Rows stay visible, focusable and pressable meanwhile; only
+    /// what an action does depends on the check. Returns whether the action may proceed.
+    @discardableResult
+    func streamActionStands(_ what: String) -> Bool { actionPoint(what) == .proceed }
+
+    private func actionPoint(_ what: String) -> StreamActionDecision {
+        let check = requestSeams.check
+        let id = request.currentId
+        let decision = request.checkAction(rowsAreOwn: rowsAreOwn) { token, generation, revision in
+            check(token, generation, revision)
         }
+        switch decision {
+        case .proceed:
+            break
+        case .ignore:
+            StreamProbe.log("\(what) ignored: the rows are not the current request's own")
+        case .reload:
+            StreamProbe.log("\(what) dropped: the add-on list changed — re-settling for one reload")
+            rawIsCurrentLoad = false
+            if let id { awaitSettle(id) }
+            republish()
+        case let .finish(outcome):
+            StreamProbe.log("\(what) dropped: request end outcome=\(outcome)")
+            republish()
+        }
+        return decision
+    }
+
+    /// The stream listed under `key` for a press, through the action point (nil if the list changed
+    /// under the press, or the action point dropped it: the press does nothing).
+    func selectableStream(forRowKey key: String) -> StreamItem? {
+        var found: StreamItem?
         for group in groups {
             if let index = group.rowKeys.firstIndex(of: key), index < group.streams.count {
-                return group.streams[index]
+                found = group.streams[index]
+                break
             }
         }
-        return nil
+        guard let found, streamActionStands("row press") else { return nil }
+        return found
     }
 
-    /// Re-applies the last emission as the current request presents it.
+    /// Re-applies the last emission as the current request presents it. Review r3 #3: a NEW auto-play
+    /// candidate is handed to the first-play controller only through the action point; one it does
+    /// not let through (inherited from an earlier request, or shown while the request settles) is
+    /// stripped and the state reads as still loading, so the controller waits.
     private func republish() {
         guard let raw = lastRawState ?? (request.currentId != nil ? Self.blankState : nil) else { return }
-        let presented = Self.present(raw, phase: request.phase, requestToken: requestStreamToken)
+        var presented = Self.present(raw, phase: request.phase, requestToken: requestStreamToken)
+        if Self.carriesAutoPlayCandidate(presented), !Self.sameCandidate(presented, autoPlayFeed) {
+            switch actionPoint("auto-play candidate") {
+            case .proceed:
+                break
+            case .ignore:
+                presented = Self.loadingView(presented, force: true)
+            case .reload, .finish:
+                return // the action point republished the request's new phase
+            }
+        }
         lastState = presented
         apply(presented)
+    }
+
+    nonisolated static func carriesAutoPlayCandidate(_ state: StreamsUiState) -> Bool {
+        let stream: StreamItem? = state.autoPlayStream
+        return stream != nil || !state.autoPlayCandidates.isEmpty
+    }
+
+    /// The candidate part of `state` is the one the controller was already handed.
+    private nonisolated static func sameCandidate(_ state: StreamsUiState, _ feed: FirstPlayAutoPlayFeed) -> Bool {
+        let token: String? = state.requestToken
+        let stream: StreamItem? = state.autoPlayStream
+        return token == feed.requestToken && stream == feed.autoPlayStream
+            && state.autoPlayCandidates == feed.autoPlayCandidates
     }
 
     private nonisolated static var blankState: StreamsUiState {
@@ -534,8 +576,10 @@ final class StreamsViewModel: ObservableObject {
         }
     }
 
-    private nonisolated static func loadingView(_ raw: StreamsUiState) -> StreamsUiState {
-        if raw.isAnyLoading && raw.emptyStateReason == nil { return raw }
+    /// `force`: strip the auto-play fields even from a state that is already loading (an emission
+    /// that is still loading may carry a candidate the repository selected early).
+    private nonisolated static func loadingView(_ raw: StreamsUiState, force: Bool = false) -> StreamsUiState {
+        if !force && raw.isAnyLoading && raw.emptyStateReason == nil { return raw }
         return StreamsUiState(
             requestToken: raw.requestToken, groups: raw.groups, activeAddonIds: raw.activeAddonIds,
             installedAddonIds: raw.installedAddonIds, selectedFilter: raw.selectedFilter, isAnyLoading: true,
