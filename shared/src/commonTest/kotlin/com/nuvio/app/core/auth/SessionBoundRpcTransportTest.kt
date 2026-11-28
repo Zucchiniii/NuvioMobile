@@ -110,6 +110,11 @@ class SessionBoundRpcTransportTest {
             sessionManager = MemorySessionManager()
             codeVerifierCache = MemoryCodeVerifierCache()
         }
+        // Review r1 #6: the Auth plugin's init launches `initDone` on its own scope, which sets
+        // NotAuthenticated if the status is still Initializing: a check-then-set that, run after the
+        // import below, dropped the session, so the library request went out with the publishable
+        // key as its bearer. Wait for it first; the import then stands.
+        library.auth.awaitInitialization()
         library.auth.importSession(
             UserSession(accessToken = ACCESS, refreshToken = "refresh-fixture", expiresIn = 3_600, tokenType = "bearer", user = null),
             autoRefresh = false,
@@ -169,6 +174,7 @@ class SessionBoundRpcTransportTest {
         assertEquals(PushOutcome.Delivered(204), outcome)
         val lib = libraryRequests.single()
         val raw = rawRequests.single()
+        assertEquals("Bearer $ACCESS", lib.headers["authorization"], "the library request carries the imported session")
         println("[transport] library headers: " + lib.headers.keys.sorted().joinToString())
         println("[transport] library content-type=${lib.headers["content-type"]} accept=${lib.headers["accept"]} prefer=${lib.headers["prefer"]} content-profile=${lib.headers["content-profile"]} platform=${lib.headers["x-supabase-client-platform"]}")
         assertEquals(lib.method, raw.method)
