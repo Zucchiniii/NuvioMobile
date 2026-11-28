@@ -409,6 +409,9 @@ kotlin {
             // inline coordinate upstream uses, so gradle/libs.versions.toml stays byte-identical
             // to upstream's catalog.
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${libs.versions.kotlinx.coroutines.get()}")
+            // Scope identity W3a: SessionBoundRpcTransportTest records the library's own request on a
+            // MockEngine (inline coordinate, as above, so the catalog stays byte-identical to upstream's).
+            implementation("io.ktor:ktor-client-mock:${libs.versions.ktor.get()}")
         }
         // JUnit runner for kotlin-test on the jvm target (jvmMain itself needs no extra deps —
         // its actuals are plain java.* / java.time.* / java.net.*, see src/jvmMain).
