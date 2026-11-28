@@ -73,6 +73,33 @@ internal data class OwnerTicket(val token: IdentityToken?, val list: ListTicket?
 /** The delete fence handle (9.2.7): returned by [AddonListOwner.fencePushes] when the slot was the owner's. */
 internal data class AddonPushFence(val slot: Int, val generation: Long)
 
+/**
+ * Review r1 #1: whose list a slot's stored add-ons are. Profile slots are reused (a deleted profile's
+ * number goes to the next one created), so a stored list is stamped with the profile row id that
+ * wrote it. [rowId] is the reader's row, null when there is none to check (composeApp, P20d; a
+ * sharing secondary reading the primary's slot). Pure.
+ */
+internal object AddonSlotStamp {
+    enum class Read {
+        /** The reader's own list (or nothing to check): use it. */
+        Own,
+        /** Written before the stamp existed: the current row takes it, and stamps it. */
+        Adopt,
+        /** Another row's list (a deleted profile's, or a replaced row): reads as empty. */
+        Foreign,
+    }
+
+    fun read(stamp: String?, rowId: String?): Read = when {
+        rowId == null -> Read.Own
+        stamp == null -> Read.Adopt
+        stamp == rowId -> Read.Own
+        else -> Read.Foreign
+    }
+
+    /** The row a section's storage access is stamped with: none while read-only (the slot is the primary's). */
+    fun rowFor(cur: ListId, readOnly: Boolean): String? = if (readOnly) null else cur.rowId
+}
+
 /** Everything the owner reaches outside itself; real in [AddonRepository], fakes in the wiring tests. */
 internal interface AddonOwnerPorts {
     /** `Dispatchers.Default`, never Unconfined: a started job never runs inline under `profileLock`. */
@@ -80,9 +107,15 @@ internal interface AddonOwnerPorts {
     fun currentToken(): IdentityToken? = IdentityGate.currentToken()
     fun gateState(): IdentityState = IdentityGate.state.value
     fun context(): AddonProfileContext
-    /** The stored list of [slot] (dedupe and enabled flags applied). Called inside the section (V2). */
-    fun loadStored(slot: Int): List<AddonEntry>
-    fun persist(slot: Int, list: List<AddonEntry>)
+    /**
+     * The stored list of [slot] (dedupe and enabled flags applied), read as [AddonSlotStamp.read]
+     * says for [rowId] (an unstamped list is stamped with it). Called inside the section (V2).
+     */
+    fun loadStored(slot: Int, rowId: String?): List<AddonEntry>
+    /** Writes [slot]'s list; a non-null [rowId] stamps it (null leaves the stamp as it is). */
+    fun persist(slot: Int, list: List<AddonEntry>, rowId: String?)
+    /** Review r1 #1: removes [slot]'s stored list and stamp (a deleted profile's slot). */
+    fun eraseStored(slot: Int)
     /** The server's rows for [slot]; a failure is [PullData.Failed]; cancellation propagates. */
     suspend fun fetch(slot: Int): PullData
     suspend fun capture(token: IdentityToken): PushCapture?
@@ -167,9 +200,13 @@ internal class AddonListOwner(
             followUp = false,
             refusedEvent = ListEvent.Serve(emptyList()),
             onRefused = { fx -> serveDebt(fromRetry, fx) },
-        ) { cur, _, s ->
+        ) { cur, readOnly, s ->
             // V2's local read, inside the section, only when V2 can apply (None, or a drift reset).
-            val stored = if (s.hydration == Hydration.None || AddonListRules.drifts(s, cur)) ports.loadStored(cur.slot) else emptyList()
+            val stored = if (s.hydration == Hydration.None || AddonListRules.drifts(s, cur)) {
+                ports.loadStored(cur.slot, AddonSlotStamp.rowFor(cur, readOnly))
+            } else {
+                emptyList()
+            }
             ListEvent.Serve(stored)
         }
     }
@@ -217,7 +254,7 @@ internal class AddonListOwner(
             enterSection()
             try {
                 val step = AddonListModel.reduce(state, null, ListEvent.Reset)
-                applyStep(step, null, fx, seeds = emptyMap())
+                applyStep(step, null, fx, seeds = emptyMap(), stampRow = null)
             } finally {
                 exitSection()
             }
@@ -288,6 +325,26 @@ internal class AddonListOwner(
     fun seedingAllowed(): Boolean = synchronized(profileLock) {
         val account = state.key?.id?.account ?: ports.gateState().scope.account
         AddonListRules.seedingAllowed(state, account)
+    }
+
+    /**
+     * Review r1 #1: after a successful profile delete, inside its fence (before `release`), erase
+     * [slot]'s stored list and stamp in one `profileLock` section, so no Persist interleaves and a
+     * profile created later in the slot starts from nothing. The owner's in-memory list is left to
+     * the delete's own transition (its Reset); an edit made before that persists under the deleted
+     * row's stamp, which the next row reads as empty.
+     */
+    fun eraseStored(slot: Int) {
+        IdentityLocks.assertCommitNotHeld()
+        synchronized(profileLock) {
+            enterSection()
+            try {
+                ports.eraseStored(slot)
+            } finally {
+                exitSection()
+            }
+        }
+        log.i { "[AddonOwner] stored list erased slot=$slot" }
     }
 
     /**
@@ -415,7 +472,7 @@ internal class AddonListOwner(
                     val readOnly = readOnly(ctx)
                     val event = makeEvent(cur, readOnly, state)
                     val reduced = AddonListModel.reduce(state, ListAdmission.Admitted(cur, readOnly), event)
-                    composed = applyStep(reduced, admitted, fx, seeds)
+                    composed = applyStep(reduced, admitted, fx, seeds, AddonSlotStamp.rowFor(cur, readOnly))
                     reduced
                 }
                 // Step 3.
@@ -445,15 +502,22 @@ internal class AddonListOwner(
 
     /**
      * Step 7 (inside the section): the state, the in-block effects, the snapshot, the book and the
-     * composition. Returns the composed list for a ready read. [token] is null for Reset.
+     * composition. Returns the composed list for a ready read. [token] is null for Reset. [stampRow]:
+     * the row a Persist stamps (review r1 #1; null for Reset, composeApp and read-only).
      */
-    private fun applyStep(step: ListStep, token: IdentityToken?, fx: Deferred, seeds: Map<String, AddonManifest>): List<ManagedAddon>? {
+    private fun applyStep(
+        step: ListStep,
+        token: IdentityToken?,
+        fx: Deferred,
+        seeds: Map<String, AddonManifest>,
+        stampRow: String?,
+    ): List<ManagedAddon>? {
         val before = state
         state = step.state
         var clear = false
         for (effect in step.effects) {
             when (effect) {
-                is ListEffect.Persist -> ports.persist(effect.slot, effect.list)
+                is ListEffect.Persist -> ports.persist(effect.slot, effect.list, stampRow)
                 is ListEffect.StartRefreshes -> fx.launches += { startRefreshes(effect.key, effect.list) }
                 is ListEffect.FetchServer -> {
                     val ticket = OwnerTicket(token, effect.ticket)

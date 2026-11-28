@@ -91,6 +91,8 @@ internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
     val ctx = FakeAddonContext()
     private val lock = kotlinx.atomicfu.locks.SynchronizedObject()
     private val storage = mutableMapOf<Int, List<AddonEntry>>()
+    /** Review r1 #1: the row stamp per slot, as `AddonStorage.loadListOwnerRow` keeps it. */
+    private val stamps = mutableMapOf<Int, String>()
     @Volatile var storageReads = 0
     @Volatile var persists = 0
     @Volatile var fetches = 0
@@ -99,20 +101,42 @@ internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
     @Volatile var postImpl: suspend (Int, List<AddonPushItem>) -> PushOutcome = { _, _ -> PushOutcome.Delivered(200) }
     @Volatile var tokenImpl: () -> IdentityToken? = { IdentityGate.currentToken() }
 
-    fun store(slot: Int, vararg entries: AddonEntry) = kotlinx.atomicfu.locks.synchronized(lock) { storage[slot] = entries.toList() }
+    /** A list written before the stamp existed (legacy storage): no stamp. */
+    fun store(slot: Int, vararg entries: AddonEntry) = kotlinx.atomicfu.locks.synchronized(lock) {
+        storage[slot] = entries.toList()
+        stamps.remove(slot)
+    }
     fun stored(slot: Int): List<AddonEntry> = kotlinx.atomicfu.locks.synchronized(lock) { storage[slot].orEmpty() }
+    fun stamp(slot: Int): String? = kotlinx.atomicfu.locks.synchronized(lock) { stamps[slot] }
 
     override fun currentToken(): IdentityToken? = tokenImpl()
     override fun context(): AddonProfileContext = ctx
-    override fun loadStored(slot: Int): List<AddonEntry> {
+    /** As the real port (AddonRepository.Ports): the stamp decides, an unstamped list is adopted. */
+    override fun loadStored(slot: Int, rowId: String?): List<AddonEntry> {
         storageReads++
         log.add("read $slot")
-        return stored(slot)
+        return kotlinx.atomicfu.locks.synchronized(lock) {
+            when (AddonSlotStamp.read(stamps[slot], rowId)) {
+                AddonSlotStamp.Read.Foreign -> emptyList()
+                AddonSlotStamp.Read.Adopt -> { stamps[slot] = rowId!!; storage[slot].orEmpty() }
+                AddonSlotStamp.Read.Own -> storage[slot].orEmpty()
+            }
+        }
     }
-    override fun persist(slot: Int, list: List<AddonEntry>) {
+    override fun persist(slot: Int, list: List<AddonEntry>, rowId: String?) {
         persists++
         log.add("persist $slot ${list.map { it.manifestUrl }}")
-        kotlinx.atomicfu.locks.synchronized(lock) { storage[slot] = list }
+        kotlinx.atomicfu.locks.synchronized(lock) {
+            storage[slot] = list
+            rowId?.let { stamps[slot] = it }
+        }
+    }
+    override fun eraseStored(slot: Int) {
+        log.add("erase $slot")
+        kotlinx.atomicfu.locks.synchronized(lock) {
+            storage.remove(slot)
+            stamps.remove(slot)
+        }
     }
     override suspend fun fetch(slot: Int): PullData {
         fetches++
@@ -157,6 +181,7 @@ internal class OwnerRouterPorts(private val owner: AddonListOwner, private val l
         log.add("release ${fence.slot} afterDelete=$afterDelete")
         owner.release(fence, afterDelete)
     }
+    override fun eraseAddonSlot(slot: Int) = owner.eraseStored(slot)
 }
 
 class AddonListOwnerWiringTest {
@@ -511,6 +536,95 @@ class AddonListOwnerWiringTest {
         val sends = log.all().filter { it.startsWith("sent 3") }
         assertEquals(listOf("sent 3 [$A=true, $B=true, $C=true]"), sends)
         assertTrue(log.all().indexOf(sends.single()) > log.all().indexOf("delete request failed"))
+    }
+
+    // ---- review r1 #1: a reused slot never inherits a deleted profile's add-ons ----------------------
+
+    /** The stamp decision: null reader = no check (composeApp, read-only); unstamped = adopt; another row = empty. */
+    @Test
+    fun slotStampDecision() {
+        assertEquals(AddonSlotStamp.Read.Own, AddonSlotStamp.read("row-a", null))
+        assertEquals(AddonSlotStamp.Read.Own, AddonSlotStamp.read(null, null))
+        assertEquals(AddonSlotStamp.Read.Adopt, AddonSlotStamp.read(null, "row-a"))
+        assertEquals(AddonSlotStamp.Read.Own, AddonSlotStamp.read("row-a", "row-a"))
+        assertEquals(AddonSlotStamp.Read.Foreign, AddonSlotStamp.read("row-a", "row-b"))
+        val id = ListId(accountA, 1, "row-secondary")
+        assertNull(AddonSlotStamp.rowFor(id, readOnly = true), "a sharing secondary never stamps or checks the primary's slot")
+        assertEquals("row-secondary", AddonSlotStamp.rowFor(id, readOnly = false))
+    }
+
+    /** A legacy (unstamped) list is adopted by the current row once and stamped. */
+    @Test
+    fun legacyListIsAdoptedAndStamped() = real {
+        ports.store(3, AddonEntry(A))
+        ports.fetchImpl = { PullData.Rows(listOf(AddonEntry(A))) }
+        owner.serve()
+        eventually { st().hydration == Hydration.ServerApplied }
+        assertEquals(listOf(AddonEntry(A)), st().list)
+        assertEquals("row-r", ports.stamp(3))
+    }
+
+    /**
+     * Delete and recreate in the same slot: the successful delete erases the slot's stored list
+     * inside its fence (before any release); the profile created next in the slot starts empty, its
+     * empty server list settles (P3) and nothing is migrated or sent. Break: no erase in
+     * `aroundProfileDelete` → the slot keeps the deleted profile's list.
+     */
+    @Test
+    fun deleteThenRecreateInTheSameSlotStartsEmpty() = real {
+        toServerApplied(AddonEntry(A))
+        assertEquals("row-r", ports.stamp(3))
+        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
+        assertTrue(router.aroundProfileDelete(3) { log.add("delete request"); true })
+        val all = log.all()
+        assertTrue(all.indexOf("erase 3") > all.indexOf("delete request"), "erased after the successful request: $all")
+        assertEquals(emptyList(), ports.stored(3))
+        assertNull(ports.stamp(3))
+        assertNotNull(st().fence, "erased inside the fence: the closure stays until the transition's Reset")
+        ports.ctx.rowId = "row-new" // the next profile created in slot 3
+        ports.fetchImpl = { PullData.Empty }
+        owner.reset() // the delete's transition; its posted Serve bootstraps the new row
+        owner.serve()
+        eventually { owner.serverPullSettled.value }
+        assertEquals(emptyList(), st().list)
+        assertEquals(Hydration.ServerApplied, st().hydration, "P3")
+        delay(700)
+        assertTrue(log.all().none { it.startsWith("post start") }, "${log.all()}")
+    }
+
+    /** A failed delete erases nothing. */
+    @Test
+    fun failedDeleteKeepsTheStoredList() = real {
+        toServerApplied(AddonEntry(A))
+        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
+        assertFalse(router.aroundProfileDelete(3) { false })
+        assertEquals(listOf(AddonEntry(A)), ports.stored(3))
+        assertTrue(log.all().none { it.startsWith("erase") })
+    }
+
+    /**
+     * A changed row id seen on a profile pull (the profile was deleted and recreated in slot 3 on
+     * another device, so this one never erased it): the drift resets, the new row reads the old
+     * row's stamped list as empty, and the new profile's empty server list is not filled with the
+     * old profile's add-ons. Break: ignore the stamp in `loadStored` → the old list is shown and
+     * migrated to the new profile.
+     */
+    @Test
+    fun rowChangeOnAProfilePullNeverShowsOrMigratesTheOldRowsList() = real {
+        toServerApplied(AddonEntry(A))
+        assertEquals("row-r", ports.stamp(3))
+        val router = BarrierProfileIdentityRouter(OwnerRouterPorts(owner, log) { 3 })
+        ports.fetchImpl = { PullData.Empty }
+        ports.ctx.rowId = "row-r2"
+        router.publishPulledProfiles(emptyList(), AccountToken(accountA, 1)) { null }
+        assertEquals("row-r2", st().key?.id?.rowId)
+        assertEquals(emptyList(), st().list)
+        eventually { owner.serverPullSettled.value }
+        assertEquals(Hydration.ServerApplied, st().hydration, "P3, not a migration")
+        delay(700)
+        assertTrue(log.all().none { it.startsWith("post start") }, "${log.all()}")
+        owner.edit(append(B))
+        assertEquals("row-r2", ports.stamp(3), "the new row's first persist stamps the slot")
     }
 
     /** A delete of another slot leaves the active slot's pending push alone. */

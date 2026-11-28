@@ -23,6 +23,7 @@ actual object AddonStorage {
     private const val preferencesName = "nuvio_addons"
     private const val addonUrlsKey = "installed_manifest_urls"
     private const val addonEnabledStatesKey = "installed_manifest_enabled_states"
+    private const val listOwnerRowKey = "installed_manifest_owner_row"
 
     private val preferences: JvmSharedPreferences? = jvmSharedPreferences(preferencesName)
 
@@ -57,6 +58,22 @@ actual object AddonStorage {
         preferences
             ?.edit()
             ?.putString("${addonEnabledStatesKey}_$profileId", payload)
+            ?.apply()
+    }
+
+    actual fun loadListOwnerRow(profileId: Int): String? =
+        preferences?.getString("${listOwnerRowKey}_$profileId", null)?.takeIf { it.isNotEmpty() }
+
+    actual fun saveListOwnerRow(profileId: Int, rowId: String) {
+        preferences?.edit()?.putString("${listOwnerRowKey}_$profileId", rowId)?.apply()
+    }
+
+    actual fun eraseSlot(profileId: Int) {
+        preferences
+            ?.edit()
+            ?.remove("${addonUrlsKey}_$profileId")
+            ?.remove("${addonEnabledStatesKey}_$profileId")
+            ?.remove("${listOwnerRowKey}_$profileId")
             ?.apply()
     }
 }

@@ -127,6 +127,9 @@ internal interface BarrierRouterPorts {
     suspend fun fencePushes(slot: Int): AddonPushFence? = AddonRepository.fencePushes(slot)
 
     fun releaseFence(fence: AddonPushFence, afterDelete: Boolean) = AddonRepository.release(fence, afterDelete)
+
+    /** W3a review r1 #1: a successful delete erases the deleted slot's stored add-on list and stamp. */
+    fun eraseAddonSlot(slot: Int) = AddonRepository.eraseStoredSlot(slot)
 }
 
 internal object RealBarrierRouterPorts : BarrierRouterPorts {
@@ -192,6 +195,10 @@ internal class BarrierProfileIdentityRouter(
             fence?.let { ports.releaseFence(it, afterDelete = false) }
             return false
         }
+        // Review r1 #1 (overlaps W6's general slot wipe, which need not redo it): the slot number is
+        // reused by the next profile created, so its stored add-on list goes with the profile, inside
+        // the fence (before any release), for every deleted slot, the owner's or not.
+        ports.eraseAddonSlot(slot)
         if (fence != null && ports.activeSlot() != slot) ports.releaseFence(fence, afterDelete = true)
         return true
     }

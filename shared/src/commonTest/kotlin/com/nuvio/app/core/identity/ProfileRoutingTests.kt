@@ -55,6 +55,8 @@ internal class FakeRouterPorts(private val log: EventLog) : BarrierRouterPorts {
     override fun activeSlot(): Int = active
 
     override fun removeTrackers(slot: Int) { log.add("trackers $slot") }
+
+    override fun eraseAddonSlot(slot: Int) { log.add("erase addons $slot") }
 }
 
 class BootRestoreSlotTest {
