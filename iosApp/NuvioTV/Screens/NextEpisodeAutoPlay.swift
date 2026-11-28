@@ -756,7 +756,7 @@ final class NextEpisodeEngine: ObservableObject {
                self.sourceListRequest.phase != .finished(.loaded) { return }
             self.sources = self.listableStreams(state.groups)
             if state.isAnyLoading || !state.groups.isEmpty { self.sourceListSawActivity = true }
-            if self.sourceListSawActivity, !state.isAnyLoading, self.sourcesLoading {
+            if self.sourceListSawActivity, !state.isAnyLoading {
                 // The list's completion point (W3a: its settling).
                 guard self.sourceListResultStands(generation: generation) else { return }
                 self.sourcesLoading = false
