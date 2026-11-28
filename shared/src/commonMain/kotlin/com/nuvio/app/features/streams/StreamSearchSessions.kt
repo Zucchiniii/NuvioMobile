@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import com.nuvio.app.core.i18n.StringKey
 import com.nuvio.app.core.i18n.resourceString
+import com.nuvio.app.core.observability.ConsoleMirrorFilter
 import com.nuvio.app.features.addons.buildAddonResourceUrl
 import com.nuvio.app.features.addons.fetchAddonResponseText
 import com.nuvio.app.features.debrid.DebridServiceCredential
@@ -530,11 +531,13 @@ internal class StreamSearchSessionStore(
 
     /** Queries every add-on and plugin scraper of [targets] in parallel and records each result. */
     private fun CoroutineScope.launchTasks(session: Session, targets: StreamSearchTargets, forceRefresh: Boolean) {
-        targets.streamAddons.forEach { addon ->
+        targets.streamAddons.forEachIndexed { index, addon ->
             launch {
                 // A fetcher that throws instead of returning a failure still yields a failed group.
                 val result = runCatchingUnlessCancelled { fetcher.fetchAddon(addon, targets.type, forceRefresh) }
                     .getOrElse { Result.failure(it) }
+                // W3a review r1 #5: the device console's per-add-on line, with no untrusted text.
+                log.i { ConsoleMirrorFilter.streamSourceLine(index, result.getOrNull()?.size) }
                 val group = addonStreamGroupFromFetch(
                     addonName = addon.addonName,
                     addonId = addon.addonId,
