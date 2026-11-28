@@ -496,21 +496,34 @@ internal class AddonListOwner(
 
     /** Under commit (the factory of `commitWithFollowUp`): the Push or MigrationPush of the row, registered here. */
     private fun followUpFor(step: ListStep, token: IdentityToken, fx: Deferred): FollowUp? {
-        step.effects.firstNotNullOfOrNull { it as? ListEffect.MigrationPush }?.let { mig ->
-            val slot = mig.ticket.key.id.slot
+        var migrationPush: ListEffect.MigrationPush? = null
+        var push: ListEffect.Push? = null
+        for (effect in step.effects) {
+            if (effect is ListEffect.MigrationPush) migrationPush = effect
+            if (effect is ListEffect.Push) push = effect
+        }
+        if (migrationPush != null) {
+            val listTicket: ListTicket = migrationPush.ticket
+            val slot: Int = listTicket.key.id.slot
             synchronized(pushJobsLock) { migration = MigrationEntry(slot, null) }
-            val ticket = OwnerTicket(token, mig.ticket)
+            val ticket = OwnerTicket(token, listTicket)
             return FollowUp("addonMigrationPush", ports.scope) { runMigration(ticket, slot) }
         }
-        step.effects.firstNotNullOfOrNull { it as? ListEffect.Push }?.let { push ->
-            val slot = push.ticket.key.id.slot
-            val seq = synchronized(pushJobsLock) {
-                val seq = ++pushSeq
-                pushJobs.put(slot, PushEntry(seq, null))?.job?.let(fx.cancels::add) // g4: replaces the pending one
-                seq
+        if (push != null) {
+            val listTicket: ListTicket = push.ticket
+            val snapshotList: List<AddonEntry> = push.snapshot
+            val slot: Int = listTicket.key.id.slot
+            var replaced: Job? = null
+            var seq = 0L
+            synchronized(pushJobsLock) {
+                pushSeq += 1
+                seq = pushSeq
+                replaced = pushJobs.put(slot, PushEntry(seq, null))?.job // g4: replaces the pending one
             }
-            val ticket = OwnerTicket(token, push.ticket)
-            return FollowUp("addonPush", ports.scope) { runPush(ticket, push.snapshot, slot, seq) }
+            replaced?.let { fx.cancels.add(it) }
+            val ticket = OwnerTicket(token, listTicket)
+            val mySeq = seq
+            return FollowUp("addonPush", ports.scope) { runPush(ticket, snapshotList, slot, mySeq) }
         }
         return null
     }
