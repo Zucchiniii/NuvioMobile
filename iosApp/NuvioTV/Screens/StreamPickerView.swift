@@ -99,9 +99,6 @@ struct StreamPickerView: View {
     /// BUG-174: the player closed onto something the viewer needs to see on the list (an auto walk
     /// that ended with nothing during a failover). Read once, by `handlePlayerDismissed`.
     @State private var keepListAfterPlayer = false
-    /// Review r1 (P2): an external hand-off is waiting for the add-on subtitles (D5). Focused
-    /// check 2, finding 3: claimed before the pick's ticket is made (`ExternalHandOffSlot`).
-    @State private var externalHandOff = ExternalHandOffSlot()
     /// Up Next failover: the picker for the episode whose source failed, presented once the player
     /// has closed (`pendingFailoverTarget` waits for that).
     @State private var failoverTarget: FailoverTarget?
@@ -162,8 +159,12 @@ struct StreamPickerView: View {
     /// Review r2: true while that runtime fetch is in flight, so an external hand-off that comes
     /// first (auto-play, a fast source) waits for it briefly (`ExternalResumePolicy.awaitRuntime`).
     @State private var runtimeFetchPending = false
-    /// Row key currently mid debrid-resolve (drives the row spinner; one resolve at a time).
-    @State private var resolvingKey: String?
+    /// Focused check 2, finding 3b: the pick in flight (a resolve, or an external hand-off waiting
+    /// for subtitles; review r1 P2: one hand-off at a time). Every press asks it before making a
+    /// ticket and every completion clears only its own pick (`PickFlight`).
+    @State private var pickFlight = PickFlight()
+    /// The row spinner: the pick in flight's row (one resolve at a time).
+    private var resolvingKey: String? { pickFlight.spinnerKey }
     /// False once the picker left the screen (a Menu press during a resolve): a late result must
     /// not hand a link to an external player from a view that is gone (batch D review r1).
     @State private var pickerOnScreen = false
@@ -173,7 +174,7 @@ struct StreamPickerView: View {
     /// a failover dismissed within the 30 s). The token is minted when a resolve starts and
     /// dropped the moment any playback starts (`selected` set, see `onChange`) or the picker
     /// leaves the screen; a completion whose token is no longer current does nothing.
-    @State private var youTubeResolveToken: UUID?
+    @State private var youTubeResolveToken: PickFlight.ID?
     /// The resolve's Task (review r2 P3-3): cancelled with the token, so a superseded or abandoned
     /// resolve stops the extractor instead of running to the 30 s timeout in the background.
     @State private var youTubeResolveTask: Task<Void, Never>?
@@ -555,6 +556,7 @@ struct StreamPickerView: View {
                             // retry that works but closes before 300 s must not leave it flagged for 8 h).
                             RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
                             rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
+                            pickFlight.playNow()
                             selected = retry
                         }
                     }
@@ -652,6 +654,8 @@ struct StreamPickerView: View {
             .onDisappear {
                 pickerOnScreen = false
                 invalidateYouTubeResolve()
+                // Focused check 2, finding 3b: every pick in flight is superseded with the picker.
+                pickFlight.supersedeAll()
                 // Review r6 #6: a debrid resolve in flight stops with the picker (its result, if it
                 // still lands, is gone: `stop()` moves the ticket generation).
                 debridResolveTask?.cancel()
@@ -712,6 +716,7 @@ struct StreamPickerView: View {
                     invalidateYouTubeResolve()
                     // Review r6 #1: a playback started: every pick still in flight is superseded.
                     model.supersedeResolves()
+                    pickFlight.supersedeAll()
                 } else {
                     // BUG-174: the player is closing. Cover the list before its slide-down reveals
                     // it when the picker closes too; drop the cover when the list has to show.
@@ -1349,6 +1354,7 @@ struct StreamPickerView: View {
         if let direct, !direct.isEmpty, let url = URL(string: direct) {
             // A manual stream pick is user interaction — reset the Still Watching run.
             NextEpisodeEngine.consecutiveAutoPlays = 0
+            pickFlight.playNow()
             selected = context(url: url, stream: stream, listedStream: stream, streamKey: streamKey,
                                launchSource: .manual, attempt: attempt, requestStamp: stamp)
             return
@@ -1359,20 +1365,27 @@ struct StreamPickerView: View {
         // like a direct link. The listed stream stays the identity (`streamKey`, `listedStream`):
         // the resolved link expires within hours.
         if Self.isYouTubeResolved(stream) {
-            guard resolvingKey == nil else { return }
-            let token = beginYouTubeResolve(rowKey: rowKey)
-            // Review r6 #1: the pick's ticket, checked when the resolve lands.
-            let ticket = model.resolveTicket(.held(stamp))
+            // Review r6 #1: the pick's ticket, checked when the resolve lands; focused check 2 #3b:
+            // made only if the press is not refused (`PickFlight`).
+            guard let pick = pickFlight.start(.resolve(spinnerKey: rowKey),
+                                              makeTicket: { model.resolveTicket(.held(stamp)) }) else { return }
+            let ticket = pick.ticket
+            beginYouTubeResolve(pick.id)
             youTubeResolveTask = resolveYouTube(stream) { resolved in
                 // Review r1 / r2 P3-2: only the request the token belongs to may act; a playback
                 // the viewer started since (another row, "Try Next Source", an auto-play pick,
                 // even one already dismissed again) dropped the token, and so did leaving the
                 // picker (a Menu press during the resolve).
-                guard youTubeResolveToken == token else {
+                guard youTubeResolveToken == pick.id else {
                     print("[StreamPicker] YouTube resolve landed after another playback started — dropped")
                     return
                 }
                 finishYouTubeResolve()
+                // Focused check 2 #3b: a pick superseded by a later press changes nothing.
+                guard pickFlight.finish(pick.id) else {
+                    print("[StreamPicker] YouTube resolve landed after a later pick — dropped")
+                    return
+                }
                 guard selected == nil,
                       model.acceptResolved(ticket, onScreen: pickerOnScreen, "YouTube resolve") else { return }
                 let resolvedUrl: String? = resolved?.playableDirectUrl
@@ -1388,16 +1401,18 @@ struct StreamPickerView: View {
         }
 
         // Torrent / clientResolve result → resolve through the in-app debrid connection.
-        guard resolvingKey == nil else { return }
+        guard pickFlight.admits(.resolve(spinnerKey: rowKey)) else { return }
         guard DirectDebridPlaybackResolver.shared.shouldResolveToPlayableStream(stream: stream) else {
             showToast(String(localized: "This stream needs a debrid account. Connect one in Settings \u{2192} Services \u{2192} Debrid."))
             return
         }
-        resolvingKey = rowKey
         let kotlinSeason = season.map { KotlinInt(int: Int32($0)) }
         let kotlinEpisode = episode.map { KotlinInt(int: Int32($0)) }
-        // Review r6 #1/#6: the pick's ticket; the task is tracked (cancelled when the picker leaves).
-        let ticket = model.resolveTicket(.held(stamp))
+        // Review r6 #1/#6: the pick's ticket (focused check 2 #3b: made once the press is admitted);
+        // the task is tracked (cancelled when the picker leaves).
+        guard let pick = pickFlight.start(.resolve(spinnerKey: rowKey),
+                                          makeTicket: { model.resolveTicket(.held(stamp)) }) else { return }
+        let ticket = pick.ticket
         // The `@Throws` twin: a Kotlin exception out of the plain suspend export aborts the process.
         debridResolveTask = Task { @MainActor in
             let result: DirectDebridPlayableResult?
@@ -1409,7 +1424,12 @@ struct StreamPickerView: View {
                 print("[StreamPicker] debrid resolve threw: \(error)")
                 result = nil
             }
-            resolvingKey = nil
+            // Focused check 2 #3b: only the pick in flight clears its own state; a pick superseded
+            // by a later press (or by the picker leaving) changes nothing.
+            guard pickFlight.finish(pick.id) else {
+                print("[StreamPicker] debrid resolve landed after a later pick — dropped")
+                return
+            }
             debridResolveTask = nil
             // Review r6 #1/#6: before any message or reload: a left or superseded pick, or a list
             // that no longer stands, plays nothing and says nothing.
@@ -1464,32 +1484,27 @@ struct StreamPickerView: View {
         }
     }
 
-    /// Starts a YouTube resolve for `rowKey`: the row spinner (`resolvingKey`, which also keeps
-    /// resolves one at a time) plus a fresh request token (review r2 P3-2). Returns the token the
-    /// completion must still hold to act.
-    private func beginYouTubeResolve(rowKey: String) -> UUID {
-        let token = UUID()
-        resolvingKey = rowKey
-        youTubeResolveToken = token
-        return token
+    /// Starts a YouTube resolve for pick `id` (review r2 P3-2): the request token is the pick's
+    /// id; the completion must still hold it to act. The row spinner is the pick's (`PickFlight`).
+    private func beginYouTubeResolve(_ id: PickFlight.ID) {
+        youTubeResolveToken = id
     }
 
-    /// The owning completion is done (either way): clears the spinner and the token.
+    /// The owning completion is done (either way): clears the token (its pick is finished by the
+    /// caller, `PickFlight.finish`).
     private func finishYouTubeResolve() {
-        resolvingKey = nil
         youTubeResolveToken = nil
         youTubeResolveTask = nil
     }
 
-    /// Supersedes the YouTube resolve in flight, if any: its completion will find a stale token,
-    /// its Task is cancelled (review r2 P3-3), and the spinner it owned is cleared so the
-    /// one-at-a-time guard reopens. A debrid resolve's spinner (no token) is left alone.
+    /// Supersedes the YouTube resolve in flight, if any: its completion will find a stale token
+    /// and its Task is cancelled (review r2 P3-3). Its callers also supersede the pick in flight
+    /// (`PickFlight.supersedeAll`), which clears the spinner and reopens the one-at-a-time rule.
     private func invalidateYouTubeResolve() {
         guard youTubeResolveToken != nil else { return }
         youTubeResolveToken = nil
         youTubeResolveTask?.cancel()
         youTubeResolveTask = nil
-        resolvingKey = nil
     }
 
     // MARK: - External player handoff (FEAT-5)
@@ -1510,52 +1525,72 @@ struct StreamPickerView: View {
         viewerActed("source picked for an external player")
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty {
-            // Focused check 2, finding 3: the ticket is made only once the hand-off slot is
-            // claimed, so a press the slot refuses never supersedes the hand-off underway.
+            // Focused check 2, findings 3/3b: the ticket is made only once the press is admitted
+            // (a hand-off already waiting refuses it; a resolve in flight is superseded by it), so
+            // a refused press never supersedes the pick underway.
+            guard let pick = pickFlight.start(.handOff(spinnerKey: rowKey),
+                                              makeTicket: { model.resolveTicket(.held(stamp)) }) else {
+                print("[StreamPicker] external hand-off refused: another one is still waiting for subtitles")
+                return
+            }
             openExternally(urlString: direct, stream: stream, listed: stream, playerId: playerId,
-                           rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp,
-                           ticket: { model.resolveTicket(.held(stamp)) })
+                           fallbackToInternal: fallbackToInternal, requestStamp: stamp,
+                           flight: pick.id, ticket: pick.ticket)
             return
         }
 
         // Batch D U2: a ytId-only stream resolves on the device first (see `internalPlay`), then
         // the resolved link is handed off like a direct one.
         if Self.isYouTubeResolved(stream) {
-            guard resolvingKey == nil else { return }
-            let token = beginYouTubeResolve(rowKey: rowKey)
-            let ticket = model.resolveTicket(.held(stamp))
+            guard let pick = pickFlight.start(.resolve(spinnerKey: rowKey),
+                                              makeTicket: { model.resolveTicket(.held(stamp)) }) else { return }
+            let ticket = pick.ticket
+            beginYouTubeResolve(pick.id)
             youTubeResolveTask = resolveYouTube(stream) { resolved in
                 // Review r1 / r2 P3-2: same token guard as `internalPlay` — a Menu press during
                 // the resolve must not launch an external player from a view that is gone.
-                guard youTubeResolveToken == token else {
+                guard youTubeResolveToken == pick.id else {
                     print("[StreamPicker] YouTube resolve landed after the picker moved on — dropped")
                     return
                 }
                 finishYouTubeResolve()
+                // Focused check 2 #3b: a pick superseded by a later press changes nothing.
+                guard pickFlight.owns(pick.id) else {
+                    print("[StreamPicker] YouTube resolve landed after a later pick — dropped")
+                    return
+                }
                 guard selected == nil,
-                      model.acceptResolved(ticket, onScreen: pickerOnScreen, "YouTube resolve") else { return }
+                      model.acceptResolved(ticket, onScreen: pickerOnScreen, "YouTube resolve") else {
+                    pickFlight.finish(pick.id)
+                    return
+                }
                 let resolvedUrl: String? = resolved?.playableDirectUrl
                 guard let resolved, let resolvedUrl, !resolvedUrl.isEmpty else {
+                    pickFlight.finish(pick.id)
                     showToast(Self.youTubeResolveFailedMessage)
                     return
                 }
+                // Still the pick in flight (checked above, nothing ran since): it goes on as the
+                // hand-off under the same id and ticket.
+                _ = pickFlight.continueAsHandOff(pick.id, spinnerKey: rowKey)
                 openExternally(urlString: resolvedUrl, stream: resolved, listed: stream, playerId: playerId,
-                               rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp,
-                               ticket: { ticket })
+                               fallbackToInternal: fallbackToInternal, requestStamp: stamp,
+                               flight: pick.id, ticket: ticket)
             }
             return
         }
 
-        guard resolvingKey == nil else { return }
+        guard pickFlight.admits(.resolve(spinnerKey: rowKey)) else { return }
         guard DirectDebridPlaybackResolver.shared.shouldResolveToPlayableStream(stream: stream) else {
             showToast(String(localized: "This stream needs a debrid account. Connect one in Settings \u{2192} Services \u{2192} Debrid."))
             return
         }
-        resolvingKey = rowKey
         let kotlinSeason = season.map { KotlinInt(int: Int32($0)) }
         let kotlinEpisode = episode.map { KotlinInt(int: Int32($0)) }
         // Review r6 #1/#6: as `internalPlay`'s debrid branch: a ticket and a tracked task.
-        let ticket = model.resolveTicket(.held(stamp))
+        guard let pick = pickFlight.start(.resolve(spinnerKey: rowKey),
+                                          makeTicket: { model.resolveTicket(.held(stamp)) }) else { return }
+        let ticket = pick.ticket
         // The `@Throws` twin: a Kotlin exception out of the plain suspend export aborts the process.
         debridResolveTask = Task { @MainActor in
             let result: DirectDebridPlayableResult?
@@ -1567,25 +1602,35 @@ struct StreamPickerView: View {
                 print("[StreamPicker] debrid resolve threw: \(error)")
                 result = nil
             }
-            resolvingKey = nil
+            // Focused check 2 #3b: as `internalPlay`'s debrid branch, only the pick in flight acts.
+            guard pickFlight.owns(pick.id) else {
+                print("[StreamPicker] debrid resolve (external) landed after a later pick — dropped")
+                return
+            }
             debridResolveTask = nil
-            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "debrid resolve (external)") else { return }
+            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "debrid resolve (external)") else {
+                pickFlight.finish(pick.id)
+                return
+            }
             if let success = result as? DirectDebridPlayableResult.Success {
                 let resolvedUrl: String? = success.stream.playableDirectUrl
                 if let resolvedUrl, !resolvedUrl.isEmpty {
+                    // Still the pick in flight (checked above): on as the hand-off, same id and ticket.
+                    _ = pickFlight.continueAsHandOff(pick.id, spinnerKey: rowKey)
                     openExternally(
                         urlString: resolvedUrl,
                         stream: success.stream,
                         listed: stream,
                         playerId: playerId,
-                        rowKey: rowKey,
                         fallbackToInternal: fallbackToInternal,
                         requestStamp: stamp,
-                        ticket: { ticket }
+                        flight: pick.id,
+                        ticket: ticket
                     )
                     return
                 }
             }
+            pickFlight.finish(pick.id)
             showToast(Self.resolveFailureMessage(result))
             if result is DirectDebridPlayableResult.Stale {
                 // P2: the list empties and focus falls to the chips; let the rule place it again.
@@ -1629,28 +1674,15 @@ struct StreamPickerView: View {
     /// auto path always did), so coming back from the external player lands on the page the viewer
     /// started from.
     ///
-    /// Scope identity W3a review r6 #1: `ticket` gives the pick's ticket; the hand-off after the
-    /// subtitle wait goes through it. A dropped one opens nothing, clears the spinner and, for an
-    /// auto pick, lifts the cover it held onto the list. Focused check 2, finding 3: `ticket` is
-    /// asked only once the one-at-a-time slot is claimed (a direct pick makes its ticket there; a
-    /// resolved one hands back the ticket made at its press), so a refused hand-off moves nothing.
+    /// Scope identity W3a review r6 #1: `ticket` is the pick's; the hand-off after the subtitle
+    /// wait goes through it. A dropped one opens nothing, clears the spinner and, for an auto pick,
+    /// lifts the cover it held onto the list. Focused check 2, findings 3/3b: the caller already
+    /// started pick `flight` as a hand-off (`PickFlight`: review r1 P2, one hand-off at a time,
+    /// decided before its ticket was made); the wait's end finishes only that pick.
     private func openExternally(urlString: String, stream: StreamItem, listed: StreamItem, playerId: String,
-                                rowKey: String? = nil, fallbackToInternal: Bool = false, autoAttempt: Int? = nil,
+                                fallbackToInternal: Bool = false, autoAttempt: Int? = nil,
                                 requestStamp: StreamRequestStamp<IdentityToken?>?,
-                                ticket makeTicket: () -> StreamResolveTicket<IdentityToken?>) {
-        // Review r1 (P2): one hand-off at a time. The subtitle wait makes this asynchronous, so a
-        // second Select during it would otherwise open the external player twice.
-        guard let ticket = externalHandOff.claim(makeTicket) else {
-            print("[StreamPicker] external hand-off refused: another one is still waiting for subtitles")
-            if autoAttempt != nil, pickerOnScreen, selected == nil {
-                // An auto pick's cover was raised for this hand-off: the list shows.
-                coverHold = false
-                focusListAfterAutoPlay()
-            }
-            return
-        }
-        let spinnerKey = rowKey ?? Self.handOffRowKey
-        resolvingKey = spinnerKey
+                                flight: PickFlight.ID, ticket: StreamResolveTicket<IdentityToken?>) {
         let type = type
         let videoId = videoId
         Task { @MainActor in
@@ -1660,11 +1692,10 @@ struct StreamPickerView: View {
                 let arrived = await ExternalResumePolicy.awaitRuntime(isPending: { runtimeFetchPending })
                 if !arrived { print("[StreamPicker] external resume: runtime fetch still pending after the wait") }
             }
-            externalHandOff.release()
-            if resolvingKey == spinnerKey { resolvingKey = nil }
             // The viewer left the picker, or something else started playing, while it waited
-            // (review r6 #1: or the list the stream came from no longer stands).
-            guard selected == nil,
+            // (review r6 #1: or the list the stream came from no longer stands; focused check 2
+            // #3b: or a later pick superseded this one).
+            guard pickFlight.finish(flight), selected == nil,
                   model.acceptResolved(ticket, onScreen: pickerOnScreen, "external hand-off") else {
                 print("[StreamPicker] external hand-off dropped: the picker moved on while subtitles loaded")
                 if autoAttempt != nil, pickerOnScreen, selected == nil {
@@ -1847,10 +1878,20 @@ struct StreamPickerView: View {
                 // row would. Handed off, the picker leaves too (`openExternally`, BUG-174); a
                 // handoff that does not open plays in NuvioTV as this same auto start.
                 autoPlayLog("[AutoPlay] attempt #\(attempt) to external player \(playerId) key=\(candidate.streamKey)")
+                // Focused check 2, findings 3/3b: a pick like a direct external press (a hand-off
+                // already waiting refuses it before any ticket; the list shows again).
+                guard let pick = pickFlight.start(.handOff(spinnerKey: Self.handOffRowKey),
+                                                  makeTicket: { model.resolveTicket(.held(autoPlay.walkStamp)) }) else {
+                    autoPlayLog("[AutoPlay] external hand-off refused: another one is still waiting for subtitles")
+                    if pickerOnScreen, selected == nil {
+                        coverHold = false
+                        focusListAfterAutoPlay()
+                    }
+                    return
+                }
                 openExternally(urlString: url.absoluteString, stream: resolved, listed: candidate.stream,
                                playerId: playerId, fallbackToInternal: true, autoAttempt: attempt,
-                               requestStamp: autoPlay.walkStamp,
-                               ticket: { model.resolveTicket(.held(autoPlay.walkStamp)) })
+                               requestStamp: autoPlay.walkStamp, flight: pick.id, ticket: pick.ticket)
                 return
             }
             // Set straight from the event: during a failover this swaps the open player in place.

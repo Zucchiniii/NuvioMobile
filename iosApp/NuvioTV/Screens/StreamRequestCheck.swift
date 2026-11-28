@@ -322,26 +322,109 @@ nonisolated enum StreamResolveAcceptance: Equatable {
     case dropped(StreamActionDecision)
 }
 
-/// Focused check 2, finding 3: the picker's one external hand-off at a time (review r1 P2: the
-/// subtitle wait makes it asynchronous, so a second Select during it would open the player twice).
-/// The slot is claimed BEFORE the pick's ticket is made: a press the slot refuses makes no ticket,
-/// so it never moves the owner's generation and never supersedes the hand-off already underway
-/// (which would then fail its own ticket and neither press would open a player).
+/// Focused check 2, findings 3 and 3b: the stream picker's ONE owner of "which pick is in flight"
+/// (it replaces the row spinner key and the external hand-off slot, two pieces of view state that
+/// each press path checked only one of, and that completions cleared without owning). A press asks
+/// it, before any ticket is made, whether it is refused (no ticket, no generation move, nothing
+/// cleared) or started (its ticket made, with an owner id). Every completion names its id and can
+/// change only its own state: a superseded pick's completion changes nothing visible. The spinner
+/// the picker shows is `spinnerKey`, so it always belongs to the pick in flight.
 ///
-/// | slot        | claim                                  | slot after |
-/// | free        | the ticket is made once and returned   | in flight  |
-/// | in flight   | nil; the ticket is never made          | in flight  |
-nonisolated struct ExternalHandOffSlot {
-    private(set) var inFlight = false
+/// Press rules (unchanged from before the type, now in one place):
+///
+/// | in flight      | playNow (direct, built-in) | resolve (debrid, YouTube) | handOff (direct, external) |
+/// | nothing        | started                    | started: resolving        | started: handing off       |
+/// | resolving      | started, supersedes it     | refused                   | started, supersedes it     |
+/// | handing off    | started, supersedes it     | refused                   | refused                    |
+///
+/// A playNow press plays at once, so nothing stays in flight after it. Invariant (tested over
+/// every press and completion sequence): with no identity or list change and the picker up, a
+/// started press ends in exactly one of its own player or hand-off opening, its own failure
+/// message, or being superseded by a LATER started press; a refused press moves no generation.
+nonisolated struct PickFlight {
+    typealias ID = Int
 
-    mutating func claim<Ticket>(_ makeTicket: () -> Ticket) -> Ticket? {
-        guard !inFlight else { return nil }
-        inFlight = true
-        return makeTicket()
+    enum Phase: Equatable {
+        /// A debrid or YouTube resolve is out.
+        case resolving
+        /// An external hand-off waits for the add-on subtitles or the runtime.
+        case handingOff
     }
 
-    /// The hand-off's wait is over (it opens, falls back or is dropped next).
-    mutating func release() { inFlight = false }
+    struct Owner: Equatable {
+        let id: ID
+        let phase: Phase
+        /// The row whose spinner shows.
+        let spinnerKey: String
+    }
+
+    enum Press: Equatable {
+        case playNow
+        case resolve(spinnerKey: String)
+        case handOff(spinnerKey: String)
+    }
+
+    struct Started<Ticket> {
+        let id: ID
+        let ticket: Ticket
+    }
+
+    private(set) var owner: Owner?
+    private var lastId: ID = 0
+
+    /// The row spinner: the pick in flight's row, nil when nothing is in flight.
+    var spinnerKey: String? { owner?.spinnerKey }
+
+    /// The press table (pure).
+    static func admits(_ press: Press, over owner: Owner?) -> Bool {
+        guard let phase = owner?.phase else { return true }
+        switch press {
+        case .playNow: return true
+        case .resolve: return false
+        case .handOff: return phase == .resolving
+        }
+    }
+
+    func admits(_ press: Press) -> Bool { Self.admits(press, over: owner) }
+
+    /// The press: refused (nil; `makeTicket` is never called) or started (the owner is replaced,
+    /// superseding whatever was in flight, and the ticket is made once).
+    mutating func start<Ticket>(_ press: Press, makeTicket: () -> Ticket) -> Started<Ticket>? {
+        guard admits(press) else { return nil }
+        lastId += 1
+        switch press {
+        case .playNow: owner = nil
+        case let .resolve(key): owner = Owner(id: lastId, phase: .resolving, spinnerKey: key)
+        case let .handOff(key): owner = Owner(id: lastId, phase: .handingOff, spinnerKey: key)
+        }
+        return Started(id: lastId, ticket: makeTicket())
+    }
+
+    /// A built-in playback starts at once (a direct row, the engine retry): it supersedes the pick
+    /// in flight.
+    mutating func playNow() { _ = start(.playNow) { () } }
+
+    func owns(_ id: ID) -> Bool { owner?.id == id }
+
+    /// Pick `id`'s resolve landed and goes on to an external hand-off under the same id (and the
+    /// ticket made at its press). False when it is no longer the pick in flight (nothing changes).
+    mutating func continueAsHandOff(_ id: ID, spinnerKey: String) -> Bool {
+        guard let current = owner, current.id == id, current.phase == .resolving else { return false }
+        owner = Owner(id: id, phase: .handingOff, spinnerKey: spinnerKey)
+        return true
+    }
+
+    /// Pick `id` is done (it landed, failed, opened, was dropped). True when it was the pick in
+    /// flight; a superseded pick's finish changes nothing and returns false.
+    @discardableResult
+    mutating func finish(_ id: ID) -> Bool {
+        guard owns(id) else { return false }
+        owner = nil
+        return true
+    }
+
+    /// A playback started, or the picker left: every pick in flight is superseded.
+    mutating func supersedeAll() { owner = nil }
 }
 
 /// Focused check 2, finding 1: how an in-player choice that will not reach the screen ends.
