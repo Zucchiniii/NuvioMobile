@@ -256,9 +256,12 @@ object ProfileRepository {
      * the auth lane held (AuthRepository.dispatchUnderSession). null from [build]: nothing to push.
      */
     private suspend fun pushProfilesBuilt(token: AccountToken?, build: (List<NuvioProfile>) -> List<ProfilePushPayload>?) {
-        if (AuthRepository.state.value.isAnonymous) {
+        if (isGuestForTest ?: AuthRepository.state.value.isAnonymous) {
             val applied = IdentityGate.commitAccount(token, "pushProfiles") { build(_state.value.profiles)?.let { applyPayloadsLocally(it, token) } }
             if (applied is CommitResult.Rejected) log.w { "Profile edit refused: the account changed (${applied.reason})" }
+            // Fork (W3a, 9.2.3): the guest list's local publication serves the add-on owner after
+            // the commit, as the pull path's hook does (a sharing change is a drift). No lock here.
+            if (applied is CommitResult.Committed) ProfileIdentityRouterProvider.router.afterLocalProfilesPublished()
             return
         }
         val ticket = AuthRepository.sessionTicket()
@@ -419,6 +422,9 @@ object ProfileRepository {
     /** Tests only: whether the session is a guest's, instead of AuthRepository.state (no auth in unit tests). */
     internal var isGuestForTest: Boolean? = null
 
+    /** Tests only (W3a): the guest's user id for a local profile publication (no auth in unit tests). */
+    internal var localUserIdForTest: String? = null
+
     private suspend fun deleteProfileUnder(profileIndex: Int, token: AccountToken?, displayed: NuvioProfile? = null) {
         // Fork (W2 review r5 #4): no delete without the account it is for. A window holds (or
         // recovery): refuse before any RPC, so a delete never succeeds remotely while its local
@@ -457,21 +463,17 @@ object ProfileRepository {
         }
         val ticket = AuthRepository.sessionTicket()
         try {
-            // Fork (W3a, 9.2.7): the router fences the deleted slot's add-on pushes around the
-            // request (tvOS); the default router just sends it.
-            val sent = router.aroundProfileDelete(profileIndex) {
-                AuthRepository.dispatchUnderSession(token, "deleteProfile") {
-                    // Review r7: the row rule with the lane and the account check held, before the RPC.
-                    if (displayed != null && rowRejection(displayed, token) != null) return@dispatchUnderSession false
-                    val params = buildJsonObject {
-                        put("p_profile_id", profileIndex)
-                        putSyncOriginClientId()
-                    }
-                    deleteRpcForTest?.invoke(profileIndex) ?: SupabaseProvider.client.postgrest.rpc("sync_delete_profile_data", params)
-                    true
-                } == true
+            val sent = AuthRepository.dispatchUnderSession(token, "deleteProfile") {
+                // Review r7: the row rule with the lane and the account check held, before the RPC.
+                if (displayed != null && rowRejection(displayed, token) != null) return@dispatchUnderSession false
+                val params = buildJsonObject {
+                    put("p_profile_id", profileIndex)
+                    putSyncOriginClientId()
+                }
+                deleteRpcForTest?.invoke(profileIndex) ?: SupabaseProvider.client.postgrest.rpc("sync_delete_profile_data", params)
+                true
             }
-            if (!sent) {
+            if (sent != true) {
                 log.w { "Profile delete $profileIndex refused: the account changed before the request" }
                 return
             }
@@ -732,11 +734,11 @@ object ProfileRepository {
         }
 
     private fun applyPayloadsLocally(payloads: List<ProfilePushPayload>, token: AccountToken?) {
-        val authState = AuthRepository.state.value as? AuthState.Authenticated ?: return
+        val userId = localUserIdForTest ?: (AuthRepository.state.value as? AuthState.Authenticated)?.userId ?: return
         val profiles = payloads.map { p ->
             NuvioProfile(
                 id = "",
-                userId = authState.userId,
+                userId = userId,
                 profileIndex = p.profileIndex,
                 name = p.name,
                 avatarColorHex = p.avatarColorHex,

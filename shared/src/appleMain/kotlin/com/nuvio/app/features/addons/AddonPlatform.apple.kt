@@ -29,7 +29,6 @@ import platform.Foundation.NSUserDefaults
 actual object AddonStorage {
     private const val addonUrlsKey = "installed_manifest_urls"
     private const val addonEnabledStatesKey = "installed_manifest_enabled_states"
-    private const val listOwnerRowKey = "installed_manifest_owner_row"
 
     actual fun loadInstalledAddonUrls(profileId: Int): List<String> =
         NSUserDefaults.standardUserDefaults
@@ -63,18 +62,6 @@ actual object AddonStorage {
             payload,
             forKey = "${addonEnabledStatesKey}_$profileId",
         )
-    }
-
-    actual fun loadListOwnerRow(profileId: Int): String? =
-        NSUserDefaults.standardUserDefaults.stringForKey("${listOwnerRowKey}_$profileId")?.takeIf { it.isNotEmpty() }
-
-    actual fun saveListOwnerRow(profileId: Int, rowId: String) {
-        NSUserDefaults.standardUserDefaults.setObject(rowId, forKey = "${listOwnerRowKey}_$profileId")
-    }
-
-    actual fun eraseSlot(profileId: Int) {
-        val defaults = NSUserDefaults.standardUserDefaults
-        listOf(addonUrlsKey, addonEnabledStatesKey, listOwnerRowKey).forEach { defaults.removeObjectForKey("${it}_$profileId") }
     }
 }
 

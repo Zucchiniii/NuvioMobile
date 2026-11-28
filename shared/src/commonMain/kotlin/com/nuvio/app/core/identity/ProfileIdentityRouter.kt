@@ -3,7 +3,6 @@ package com.nuvio.app.core.identity
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import com.nuvio.app.core.profile.ActiveProfileProvider
-import com.nuvio.app.features.addons.AddonPushFence
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.profiles.NuvioProfile
 import com.nuvio.app.features.profiles.ProfileLifecycleProvider
@@ -40,11 +39,11 @@ interface ProfileIdentityRouter {
     fun onSlotWrite(old: Int, new: Int): Boolean
 
     /**
-     * W3a (9.2.7): wraps a signed-in profile delete's server request. [delete] returns false when it
-     * was refused and not sent. Default: [delete] alone (today's behaviour). The barrier router
-     * fences the deleted slot's add-on pushes around it.
+     * W3a (9.2.3, revision 27): after a local (guest) publication of the profile list, outside every
+     * lock. Default: nothing (composeApp follows lazily at the next owner entry). The barrier router
+     * serves the add-on owner, whose drift check resets on a sharing change.
      */
-    suspend fun aroundProfileDelete(slot: Int, delete: suspend () -> Boolean): Boolean = delete()
+    fun afterLocalProfilesPublished() {}
 }
 
 object ProfileIdentityRouterProvider {
@@ -120,16 +119,8 @@ internal interface BarrierRouterPorts {
     fun activeSlot(): Int
     fun removeTrackers(slot: Int)
 
-    /** W3a (9.2.3): the post-commit hook of a published profile list. */
+    /** W3a (9.2.3): the post-commit hook of a published profile list (pulled or local). */
     fun onProfilesPublished() = AddonRepository.onProfilesPublished()
-
-    /** W3a (9.2.7): close the slot's add-on push admission and cancel and join its pushes (2 s). */
-    suspend fun fencePushes(slot: Int): AddonPushFence? = AddonRepository.fencePushes(slot)
-
-    fun releaseFence(fence: AddonPushFence, afterDelete: Boolean) = AddonRepository.release(fence, afterDelete)
-
-    /** W3a review r1 #1: a successful delete erases the deleted slot's stored add-on list and stamp. */
-    fun eraseAddonSlot(slot: Int) = AddonRepository.eraseStoredSlot(slot)
 }
 
 internal object RealBarrierRouterPorts : BarrierRouterPorts {
@@ -168,7 +159,8 @@ internal class BarrierProfileIdentityRouter(
             // 8.0.1: never inside the commit block (no barrier call there, 5.11); rule E keeps it.
             is CommitResult.Committed -> {
                 // W3a (9.2.3): after the commit section, the add-on owner serves; its drift check
-                // resets when the active row or its sharing changed (decision AQ).
+                // resets when the account or the effective slot (sharing) changed (decision AQ's
+                // sharing half). A row change in the same slot is not a drift (decision AU).
                 ports.onProfilesPublished()
                 result.value?.let { missing -> token?.let { ports.requestSlotRemoved(missing, it) } }
             }
@@ -176,32 +168,8 @@ internal class BarrierProfileIdentityRouter(
         }
     }
 
-    /**
-     * W3a (9.2.7): the delete fence. The deleted slot's push admission closes and its pushes are
-     * cancelled and joined before the request; a refused or failed request reopens it (one owed
-     * push); after a successful delete the closure stays through [afterProfileDeleted]'s transition
-     * (its Reset clears it) when the slot is the active profile's, and is released at once with no
-     * push otherwise (the shared-primary case: that slot's server list is gone).
-     */
-    override suspend fun aroundProfileDelete(slot: Int, delete: suspend () -> Boolean): Boolean {
-        val fence = ports.fencePushes(slot)
-        val ok = try {
-            delete()
-        } catch (error: Throwable) {
-            fence?.let { ports.releaseFence(it, afterDelete = false) }
-            throw error
-        }
-        if (!ok) {
-            fence?.let { ports.releaseFence(it, afterDelete = false) }
-            return false
-        }
-        // Review r1 #1 (overlaps W6's general slot wipe, which need not redo it): the slot number is
-        // reused by the next profile created, so its stored add-on list goes with the profile, inside
-        // the fence (before any release), for every deleted slot, the owner's or not.
-        ports.eraseAddonSlot(slot)
-        if (fence != null && ports.activeSlot() != slot) ports.releaseFence(fence, afterDelete = true)
-        return true
-    }
+    /** W3a (9.2.3, revision 27): the guest path's local publication serves like the pull path's hook. */
+    override fun afterLocalProfilesPublished() = ports.onProfilesPublished()
 
     /** Pure on tvOS: reached from inside commit blocks; the slot does not move here (decision L). */
     override fun onActiveSlotMissing(missingSlot: Int, profiles: List<NuvioProfile>, token: AccountToken?): NuvioProfile? = null

@@ -9,8 +9,8 @@ import com.nuvio.app.core.identity.AccountKey
  * (the table). This file is pure: no I/O, no coroutines, no locks, no logging, no time. The owner
  * (`AddonListOwner`, wired in `AddonRepository`) runs steps 1–3 and 7–9 of the entry order around
  * [AddonListModel.reduce]: it captures the token, takes `profileLock`, asks the gate, and passes the
- * gate's answer in as a [ListAdmission]. Steps 3 (refusal outcome), 4 (drift), 5 (ticket match),
- * 5a (closed push admission) and 6 (the row) are decided here and returned as data
+ * gate's answer in as a [ListAdmission]. Steps 3 (refusal outcome), 4 (drift), 5 (ticket match)
+ * and 6 (the row) are decided here and returned as data
  * ([ListStep.state], [ListStep.effects], [ListStep.result]); the owner executes the effects.
  *
  * Deliberately NOT here: the Serve debt-service handoff (`retryPosted` / `retryEpoch`, 9.2.3). It
@@ -39,8 +39,12 @@ internal data class AddonEntry(
     val userSetName: String? = null,
 )
 
-/** Whose list: the account, the effective slot, and the active profile's row id (null on composeApp). */
-internal data class ListId(val account: AccountKey, val slot: Int, val rowId: String?)
+/**
+ * Whose list: the account and the effective slot (decision AU, revision 26: the list is per slot,
+ * as base). A row change in the same slot is not a new identity; a sharing change moves the
+ * effective slot and is one.
+ */
+internal data class ListId(val account: AccountKey, val slot: Int)
 
 internal data class ListKey(val id: ListId, val generation: Long)
 
@@ -52,9 +56,6 @@ internal sealed interface Hydration {
 }
 
 internal data class Reservation(val id: Long, val revisionAtStart: Long)
-
-/** Revision 22: push admission closed for [slot] (9.2.7); [pushOwed] = a push was withheld meanwhile. */
-internal data class Fence(val slot: Int, val pushOwed: Boolean = false)
 
 internal enum class PullOutcome { Applied, Empty, Failed }
 
@@ -72,7 +73,12 @@ internal data class ListState(
     val lastPull: PullOutcome?,
     /** Next reservation id; advanced by every allocation (V2, B1, P4), survives R1, never reused. */
     val nextId: Long,
-    val fence: Fence?,
+    /**
+     * Revision 27, the migration carry (H7): base's `pulledFromServer`. Set by P1, P3, P5, P5b, M1,
+     * M2; cleared only by the [ListEvent.Reset] event (selection, account, wipe); KEPT by the drift
+     * reset of step 4, so a sharing change never re-opens a migration base would not make.
+     */
+    val pullAppliedSinceSelection: Boolean,
 ) {
     companion object {
         /** The owner's state at process start: no key, nothing read, a bootstrap owed. */
@@ -86,7 +92,7 @@ internal data class ListState(
             owedInit = true,
             lastPull = null,
             nextId = 1,
-            fence = null,
+            pullAppliedSinceSelection = false,
         )
     }
 }
@@ -100,8 +106,8 @@ internal data class ListState(
 internal data class ListTicket(val key: ListKey, val reservation: Long? = null)
 
 /**
- * The gate's answer for steps 3–4. Not used for [ListEvent.Reset] or [ListEvent.FencePushes],
- * which run under `profileLock` only. Account kind (Account vs Guest) is `cur.account`.
+ * The gate's answer for steps 3–4. Not used for [ListEvent.Reset], which runs under
+ * `profileLock` only. Account kind (Account vs Guest) is `cur.account`.
  * Named `ListAdmission` (spec: `Admission`) so it never collides with `core.identity.Admission`.
  */
 internal sealed interface ListAdmission {
@@ -153,10 +159,6 @@ internal sealed interface ListEvent {
     data object Read : ListEvent
     /** `AddonListOwner.checkSettled(token, generation, revision)` (9.2.6). */
     data class CheckSettled(val generation: Long, val revision: Long) : ListEvent
-    /** `fencePushes(slot)` (9.2.7), under `profileLock` only. No admission. */
-    data class FencePushes(val slot: Int) : ListEvent
-    /** `release(fence[, afterDelete])` (9.2.7), with a fresh token's admission. */
-    data class ReleaseFence(val afterDelete: Boolean) : ListEvent
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -200,37 +202,28 @@ internal sealed interface ListResult {
     data class ReadReady(val list: List<AddonEntry>, val key: ListKey, val revision: Long) : ListResult
     data object IdentityChanged : ListResult
     data class Settle(val check: SettledCheck) : ListResult
-
-    // fencePushes: true = the fence was set; the owner collects and joins the slot's push jobs.
-    data class Fenced(val set: Boolean) : ListResult
 }
 
-/** The 25 rows of 9.2.4, then the rows this file adds for reads, the settle check and the fence. */
+/** The 26 rows of 9.2.4 (revision 27: P5b), then the rows this file adds for reads and the settle check. */
 internal enum class ListRow {
-    R1, V1, V2, V3, B1, B2, P1, P2, P3, P4, P5, P6, P7, M1, M2, M3, E0, E1, E2a, E2b, E3, E4, D1, D2, D3,
+    R1, V1, V2, V3, B1, B2, P1, P2, P3, P4, P5, P5b, P6, P7, M1, M2, M3, E0, E1, E2a, E2b, E3, E4, D1, D2, D3,
     /** Read: ready / not ready. */
     Q1, Q2,
     /** checkSettled: Ready / Changed. */
-    C1, C2,
-    /** fencePushes: set / not this slot. */
-    F1, F2,
-    /** release: one owed push / nothing. */
-    L1, L2;
+    C1, C2;
 
     companion object {
-        val TableRows: List<ListRow> = entries.take(25)
+        val TableRows: List<ListRow> = entries.take(26)
     }
 }
 
 internal sealed interface ListOutcome {
-    /** A row applied. [pushWithheld]: 5a withheld its Push and set `fence.pushOwed`. */
-    data class Row(val row: ListRow, val pushWithheld: Boolean = false) : ListOutcome
+    /** A row applied. */
+    data class Row(val row: ListRow) : ListOutcome
     /** Step 3/8 refusal for every event but Serve (whose refusal is row V1). [m3] = the M3 exception. */
     data class Refused(val m3: Boolean = false) : ListOutcome
     /** Step 5: the ticket does not match. */
     data object Stale : ListOutcome
-    /** Step 5a: push admission closed. [row] = B2 (BeginPull), P7 (PullResult) or D3 (Dispatch). */
-    data class Closed(val row: ListRow) : ListOutcome
 }
 
 /** [drifted]: step 4 reset the state (R1) before [outcome] was decided against the reset state. */
@@ -267,9 +260,6 @@ internal object AddonListRules {
     /** Step 5 for Edit and Dispatch(Ordinary). */
     fun keyMatches(s: ListState, t: ListTicket): Boolean = s.key != null && t.key == s.key
 
-    /** Step 5a. */
-    fun isFenced(s: ListState): Boolean = s.fence != null && s.key != null && s.fence.slot == s.key.id.slot
-
     /** Step 4. */
     fun drifts(s: ListState, cur: ListId): Boolean = s.key != null && cur != s.key.id
 
@@ -289,31 +279,28 @@ internal object AddonListModel {
     private val R = AddonListRules
 
     /**
-     * Steps 3–6 of the entry order. [admission] is ignored for [ListEvent.Reset] and
-     * [ListEvent.FencePushes] (pass null) and required for every other event.
+     * Steps 3–6 of the entry order. [admission] is ignored for [ListEvent.Reset] (pass null) and
+     * required for every other event.
      */
     fun reduce(state: ListState, admission: ListAdmission?, event: ListEvent): ListStep {
-        when (event) {
-            ListEvent.Reset -> {
-                val (s, fx) = reset(state)
-                return ListStep(s, fx, null, row(ListRow.R1))
-            }
-            is ListEvent.FencePushes -> return fencePushes(state, event.slot)
-            else -> Unit
+        if (event == ListEvent.Reset) {
+            val (s, fx) = reset(state, keepCarry = false)
+            return ListStep(s, fx, null, row(ListRow.R1))
         }
         val adm = requireNotNull(admission) { "$event needs an admission" }
         if (adm is ListAdmission.Refused) return refused(state, event)
         adm as ListAdmission.Admitted
         if (!R.drifts(state, adm.cur)) return admitted(state, adm, event)
-        val (resetState, resetEffects) = reset(state)
+        // Step 4: the drift reset keeps the migration carry (H7).
+        val (resetState, resetEffects) = reset(state, keepCarry = true)
         val body = admitted(resetState, adm, event)
         return body.copy(effects = resetEffects + body.effects, decision = body.decision.copy(drifted = true))
     }
 
-    private fun row(r: ListRow, withheld: Boolean = false) = ListDecision(false, ListOutcome.Row(r, withheld))
+    private fun row(r: ListRow) = ListDecision(false, ListOutcome.Row(r))
 
-    /** R1. */
-    private fun reset(s: ListState): Pair<ListState, List<ListEffect>> =
+    /** R1. [keepCarry]: the drift reset of step 4 keeps `pullAppliedSinceSelection`; the Reset event clears it. */
+    private fun reset(s: ListState, keepCarry: Boolean): Pair<ListState, List<ListEffect>> =
         s.copy(
             key = null,
             generation = s.generation + 1,
@@ -323,7 +310,7 @@ internal object AddonListModel {
             server = null,
             lastPull = null,
             owedInit = true,
-            fence = null,
+            pullAppliedSinceSelection = keepCarry && s.pullAppliedSinceSelection,
         ) to listOf(
             ListEffect.DropPendingPushes(s.key),
             ListEffect.ClearBookAndHealth(s.generation),
@@ -356,32 +343,12 @@ internal object AddonListModel {
             is ListEvent.Dispatch -> ListStep(s, emptyList(), ListResult.Drop, refused)
             ListEvent.Read -> ListStep(s, emptyList(), ListResult.IdentityChanged, refused)
             is ListEvent.CheckSettled -> ListStep(s, emptyList(), ListResult.Settle(SettledCheck.IdentityChanged), refused)
-            // The fence is reopened even when the fresh token is refused; nothing is pushed for it.
-            is ListEvent.ReleaseFence -> ListStep(s.copy(fence = null), emptyList(), null, refused)
-            ListEvent.Reset, is ListEvent.FencePushes -> error("unreachable")
+            ListEvent.Reset -> error("unreachable")
         }
     }
 
     private fun stale(s: ListState, result: ListResult?) =
         ListStep(s, listOf(ListEffect.Log(AddonListRules.LOG_STALE)), result, ListDecision(false, ListOutcome.Stale))
-
-    private fun closed(s: ListState, r: ListRow, result: ListResult?) =
-        ListStep(s, emptyList(), result, ListDecision(false, ListOutcome.Closed(r)))
-
-    /** A row whose effects include an ordinary [push]: 5a withholds it while the slot is fenced. */
-    private fun withPush(
-        s: ListState,
-        next: ListState,
-        before: List<ListEffect>,
-        push: ListEffect.Push,
-        r: ListRow,
-        result: ListResult?,
-    ): ListStep =
-        if (R.isFenced(s)) {
-            ListStep(next.copy(fence = next.fence?.copy(pushOwed = true)), before, result, row(r, withheld = true))
-        } else {
-            ListStep(next, before + push, result, row(r))
-        }
 
     private fun admitted(s: ListState, adm: ListAdmission.Admitted, event: ListEvent): ListStep = when (event) {
         is ListEvent.Serve -> serve(s, adm.cur, event.stored)
@@ -392,8 +359,7 @@ internal object AddonListModel {
         is ListEvent.Dispatch -> dispatch(s, adm.readOnly, event)
         ListEvent.Read -> read(s)
         is ListEvent.CheckSettled -> checkSettled(s, event)
-        is ListEvent.ReleaseFence -> release(s, adm.readOnly, event.afterDelete)
-        ListEvent.Reset, is ListEvent.FencePushes -> error("unreachable")
+        ListEvent.Reset -> error("unreachable")
     }
 
     private fun serve(s: ListState, cur: ListId, stored: List<AddonEntry>): ListStep {
@@ -418,7 +384,6 @@ internal object AddonListModel {
     }
 
     private fun beginPull(s: ListState, cur: ListId): ListStep {
-        if (R.isFenced(s)) return closed(s, ListRow.B2, null)
         val key = s.key
         if (key == null || cur.account !is AccountKey.Account || !R.isReservable(s.hydration) || s.server != null) {
             return ListStep(s, emptyList(), null, row(ListRow.B2))
@@ -432,12 +397,14 @@ internal object AddonListModel {
         val reserved = s.server!!
         val key = s.key!!
         val c = s.copy(server = null)
-        if (R.isFenced(s)) return closed(c, ListRow.P7, null)
         return when (val d = R.pullData(raw)) {
             is PullData.Rows ->
                 if (s.hydration == Hydration.Local || reserved.revisionAtStart == s.revision) {
                     ListStep(
-                        c.copy(list = d.list, hydration = Hydration.ServerApplied, revision = s.revision + 1, lastPull = PullOutcome.Applied),
+                        c.copy(
+                            list = d.list, hydration = Hydration.ServerApplied, revision = s.revision + 1,
+                            lastPull = PullOutcome.Applied, pullAppliedSinceSelection = true,
+                        ),
                         listOf(ListEffect.Persist(key.id.slot, d.list), ListEffect.StartRefreshes(key, d.list)),
                         null, row(ListRow.P1),
                     )
@@ -446,15 +413,22 @@ internal object AddonListModel {
                 }
             PullData.Empty -> when {
                 s.list.isEmpty() ->
-                    ListStep(c.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, row(ListRow.P3))
+                    ListStep(
+                        c.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true),
+                        emptyList(), null, row(ListRow.P3),
+                    )
                 // W3a review r1 #2: a sharing secondary never migrates (P20j); its empty pull is P5.
-                s.hydration == Hydration.Local && !readOnly ->
+                // Revision 27 (H7): nor once a pull has applied since the selection (P5b).
+                s.hydration == Hydration.Local && !readOnly && !s.pullAppliedSinceSelection ->
                     ListStep(
                         c.copy(hydration = Hydration.Migrating(s.nextId), nextId = s.nextId + 1),
                         listOf(ListEffect.MigrationPush(ListTicket(key, s.nextId))),
                         null, row(ListRow.P4),
                     )
-                else -> ListStep(c.copy(lastPull = PullOutcome.Empty), emptyList(), null, row(ListRow.P5))
+                // P5b: base's preserve-local branch (no migration once a pull has applied).
+                s.hydration == Hydration.Local && !readOnly ->
+                    ListStep(c.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, row(ListRow.P5b))
+                else -> ListStep(c.copy(lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true), emptyList(), null, row(ListRow.P5))
             }
             PullData.Failed -> ListStep(c.copy(lastPull = s.lastPull ?: PullOutcome.Failed), emptyList(), null, row(ListRow.P6))
             PullData.Cancelled -> ListStep(c, emptyList(), null, row(ListRow.P7))
@@ -465,11 +439,11 @@ internal object AddonListModel {
         if (!R.migrationMatches(s, t)) return stale(s, null)
         return when (outcome) {
             is MigrationOutcome.Ok -> {
-                val next = s.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty)
+                val next = s.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true)
                 if (outcome.revisionSent == s.revision) {
                     ListStep(next, emptyList(), null, row(ListRow.M1))
                 } else {
-                    withPush(s, next, emptyList(), ListEffect.Push(ListTicket(s.key!!), s.list), ListRow.M2, null)
+                    ListStep(next, listOf(ListEffect.Push(ListTicket(s.key!!), s.list)), null, row(ListRow.M2))
                 }
             }
             MigrationOutcome.Failed, MigrationOutcome.Cancelled -> ListStep(
@@ -488,7 +462,7 @@ internal object AddonListModel {
         val edited = e.op.apply(s.list)
         if (edited == s.list) {
             return if (e.supersede && s.hydration == Hydration.ServerApplied) {
-                withPush(s, s, emptyList(), ListEffect.Push(ListTicket(key), s.list), ListRow.E2b, ListResult.Unchanged)
+                ListStep(s, listOf(ListEffect.Push(ListTicket(key), s.list)), ListResult.Unchanged, row(ListRow.E2b))
             } else {
                 ListStep(s, emptyList(), ListResult.Unchanged, row(ListRow.E2a))
             }
@@ -496,7 +470,7 @@ internal object AddonListModel {
         val next = s.copy(list = edited, revision = s.revision + 1)
         val local = listOf(ListEffect.Persist(key.id.slot, edited), ListEffect.StartRefreshes(key, edited))
         return if (s.hydration == Hydration.ServerApplied) {
-            withPush(s, next, local, ListEffect.Push(ListTicket(key), edited), ListRow.E3, ListResult.Applied)
+            ListStep(next, local + ListEffect.Push(ListTicket(key), edited), ListResult.Applied, row(ListRow.E3))
         } else {
             ListStep(next, local, ListResult.Applied, row(ListRow.E4))
         }
@@ -508,7 +482,6 @@ internal object AddonListModel {
             is DispatchKind.Ordinary -> R.keyMatches(s, e.ticket)
         }
         if (!matched) return stale(s, ListResult.Drop)
-        if (R.isFenced(s)) return closed(s, ListRow.D3, ListResult.Drop)
         return when (val k = e.kind) {
             DispatchKind.Migration ->
                 if (!readOnly) {
@@ -543,29 +516,10 @@ internal object AddonListModel {
             ListStep(s, emptyList(), ListResult.Settle(SettledCheck.Changed), row(ListRow.C2))
         }
     }
-
-    private fun fencePushes(s: ListState, slot: Int): ListStep =
-        if (s.key?.id?.slot == slot) {
-            ListStep(s.copy(fence = Fence(slot, pushOwed = s.fence?.pushOwed == true)), emptyList(), ListResult.Fenced(true), row(ListRow.F1))
-        } else {
-            ListStep(s, emptyList(), ListResult.Fenced(false), row(ListRow.F2))
-        }
-
-    private fun release(s: ListState, readOnly: Boolean, afterDelete: Boolean): ListStep {
-        val opened = s.copy(fence = null)
-        val key = s.key
-        return if (!afterDelete && s.fence?.pushOwed == true && key != null &&
-            s.hydration == Hydration.ServerApplied && !readOnly
-        ) {
-            ListStep(opened, listOf(ListEffect.Push(ListTicket(key), s.list)), null, row(ListRow.L1))
-        } else {
-            ListStep(opened, emptyList(), null, row(ListRow.L2))
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
-// The decision, as data: one line per table row (and per step 3 / 5 / 5a outcome), each a guard
+// The decision, as data: one line per table row (and per step 3 / 5 outcome), each a guard
 // written from the row's Event and Condition columns and a transition written from its Next state
 // and Effects columns. Step 4 (drift) is the R1 line applied first.
 // ---------------------------------------------------------------------------------------------
@@ -580,12 +534,12 @@ internal object AddonListTable {
         val readOnly: Boolean get() = admitted?.readOnly == true
         val cur: ListId get() = admitted!!.cur
         val h: Hydration get() = s.hydration
-        val fenced: Boolean get() = R.isFenced(s)
+        val carry: Boolean get() = s.pullAppliedSinceSelection
     }
 
     class Line(val name: String, val applies: (Ctx) -> Boolean, val step: (Ctx) -> ListStep)
 
-    private fun d(r: ListRow, withheld: Boolean = false) = ListDecision(false, ListOutcome.Row(r, withheld))
+    private fun d(r: ListRow) = ListDecision(false, ListOutcome.Row(r))
     private val refusedD = ListDecision(false, ListOutcome.Refused())
     private val staleD = ListDecision(false, ListOutcome.Stale)
     private val staleLog = listOf<ListEffect>(ListEffect.Log(AddonListRules.LOG_STALE))
@@ -606,17 +560,13 @@ internal object AddonListTable {
     private fun pdata(c: Ctx) = R.pullData(pullOf(c)!!.data)
     private fun editChanged(c: Ctx) = editOf(c)!!.op.apply(c.s.list) != c.s.list
     private fun mustPush(c: Ctx, next: ListState, before: List<ListEffect>, snapshot: List<AddonEntry>, r: ListRow, res: ListResult?) =
-        if (c.fenced) {
-            ListStep(next.copy(fence = next.fence?.copy(pushOwed = true)), before, res, d(r, true))
-        } else {
-            ListStep(next, before + ListEffect.Push(ListTicket(c.s.key!!), snapshot), res, d(r))
-        }
+        ListStep(next, before + ListEffect.Push(ListTicket(c.s.key!!), snapshot), res, d(r))
 
     val resetLine = Line("R1", { it.ev == ListEvent.Reset }) { c ->
         ListStep(
             c.s.copy(
                 key = null, generation = c.s.generation + 1, hydration = Hydration.None, list = emptyList(),
-                revision = c.s.revision + 1, server = null, lastPull = null, owedInit = true, fence = null,
+                revision = c.s.revision + 1, server = null, lastPull = null, owedInit = true, pullAppliedSinceSelection = false,
             ),
             listOf(ListEffect.DropPendingPushes(c.s.key), ListEffect.ClearBookAndHealth(c.s.generation), ListEffect.PostServe),
             null, d(ListRow.R1),
@@ -625,15 +575,6 @@ internal object AddonListTable {
 
     val lines: List<Line> = listOf(
         resetLine,
-
-        // fencePushes (no admission)
-        Line("F1", { c -> c.evAs<ListEvent.FencePushes>()?.let { c.s.key?.id?.slot == it.slot } == true }) { c ->
-            val slot = (c.ev as ListEvent.FencePushes).slot
-            ListStep(c.s.copy(fence = Fence(slot, c.s.fence?.pushOwed == true)), emptyList(), ListResult.Fenced(true), d(ListRow.F1))
-        },
-        Line("F2", { c -> c.evAs<ListEvent.FencePushes>()?.let { c.s.key?.id?.slot != it.slot } == true }) { c ->
-            ListStep(c.s, emptyList(), ListResult.Fenced(false), d(ListRow.F2))
-        },
 
         // ---- step 3 refusal (step 8 outcome) ----
         Line("V1", { c -> c.refused && c.ev is ListEvent.Serve }) { c ->
@@ -658,9 +599,6 @@ internal object AddonListTable {
         Line("S3.Check", { c -> c.refused && c.ev is ListEvent.CheckSettled }) { c ->
             ListStep(c.s, emptyList(), ListResult.Settle(SettledCheck.IdentityChanged), refusedD)
         },
-        Line("S3.Release", { c -> c.refused && c.ev is ListEvent.ReleaseFence }) { c ->
-            ListStep(c.s.copy(fence = null), emptyList(), null, refusedD)
-        },
 
         // ---- Serve ----
         Line("V2", { c -> c.isAdm && c.ev is ListEvent.Serve && c.h == Hydration.None }) { c ->
@@ -684,11 +622,8 @@ internal object AddonListTable {
         },
 
         // ---- BeginPull ----
-        Line("S5a.BeginPull", { c -> c.isAdm && c.ev == ListEvent.BeginPull && c.fenced }) { c ->
-            ListStep(c.s, emptyList(), null, ListDecision(false, ListOutcome.Closed(ListRow.B2)))
-        },
         Line("B1", { c ->
-            c.isAdm && c.ev == ListEvent.BeginPull && !c.fenced && c.s.key != null &&
+            c.isAdm && c.ev == ListEvent.BeginPull && c.s.key != null &&
                 c.cur.account is AccountKey.Account && R.isReservable(c.h) && c.s.server == null
         }) { c ->
             ListStep(
@@ -697,7 +632,7 @@ internal object AddonListTable {
             )
         },
         Line("B2", { c ->
-            c.isAdm && c.ev == ListEvent.BeginPull && !c.fenced && !(c.s.key != null &&
+            c.isAdm && c.ev == ListEvent.BeginPull && !(c.s.key != null &&
                 c.cur.account is AccountKey.Account && R.isReservable(c.h) && c.s.server == null)
         }) { c -> ListStep(c.s, emptyList(), null, d(ListRow.B2)) },
 
@@ -705,29 +640,32 @@ internal object AddonListTable {
         Line("S5.PullResult", { c -> c.isAdm && c.ev is ListEvent.PullResult && !pullMatched(c) }) { c ->
             ListStep(c.s, staleLog, null, staleD)
         },
-        Line("S5a.PullResult", { c -> c.isAdm && pullMatched(c) && c.fenced }) { c ->
-            ListStep(c.s.copy(server = null), emptyList(), null, ListDecision(false, ListOutcome.Closed(ListRow.P7)))
-        },
         Line("P1", { c ->
-            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) is PullData.Rows &&
+            c.isAdm && pullMatched(c) && pdata(c) is PullData.Rows &&
                 (c.h == Hydration.Local || (c.h == Hydration.ServerApplied && c.s.server!!.revisionAtStart == c.s.revision))
         }) { c ->
             val e = (pdata(c) as PullData.Rows).list
             ListStep(
-                c.s.copy(server = null, list = e, hydration = Hydration.ServerApplied, revision = c.s.revision + 1, lastPull = PullOutcome.Applied),
+                c.s.copy(
+                    server = null, list = e, hydration = Hydration.ServerApplied, revision = c.s.revision + 1,
+                    lastPull = PullOutcome.Applied, pullAppliedSinceSelection = true,
+                ),
                 listOf(ListEffect.Persist(c.s.key!!.id.slot, e), ListEffect.StartRefreshes(c.s.key, e)), null, d(ListRow.P1),
             )
         },
         Line("P2", { c ->
-            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) is PullData.Rows &&
+            c.isAdm && pullMatched(c) && pdata(c) is PullData.Rows &&
                 c.h == Hydration.ServerApplied && c.s.server!!.revisionAtStart != c.s.revision
         }) { c -> ListStep(c.s.copy(server = null), listOf(ListEffect.RetryPull), null, d(ListRow.P2)) },
-        Line("P3", { c -> c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isEmpty() }) { c ->
-            ListStep(c.s.copy(server = null, hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, d(ListRow.P3))
+        Line("P3", { c -> c.isAdm && pullMatched(c) && pdata(c) == PullData.Empty && c.s.list.isEmpty() }) { c ->
+            ListStep(
+                c.s.copy(server = null, hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true),
+                emptyList(), null, d(ListRow.P3),
+            )
         },
         Line("P4", { c ->
-            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() && c.h == Hydration.Local &&
-                !c.readOnly
+            c.isAdm && pullMatched(c) && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() && c.h == Hydration.Local &&
+                !c.readOnly && !c.carry
         }) { c ->
             ListStep(
                 c.s.copy(server = null, hydration = Hydration.Migrating(c.s.nextId), nextId = c.s.nextId + 1),
@@ -735,13 +673,17 @@ internal object AddonListTable {
             )
         },
         Line("P5", { c ->
-            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() &&
+            c.isAdm && pullMatched(c) && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() &&
                 (c.h == Hydration.ServerApplied || (c.h == Hydration.Local && c.readOnly))
-        }) { c -> ListStep(c.s.copy(server = null, lastPull = PullOutcome.Empty), emptyList(), null, d(ListRow.P5)) },
-        Line("P6", { c -> c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Failed }) { c ->
+        }) { c -> ListStep(c.s.copy(server = null, lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true), emptyList(), null, d(ListRow.P5)) },
+        Line("P5b", { c ->
+            c.isAdm && pullMatched(c) && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() && c.h == Hydration.Local &&
+                !c.readOnly && c.carry
+        }) { c -> ListStep(c.s.copy(server = null, hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, d(ListRow.P5b)) },
+        Line("P6", { c -> c.isAdm && pullMatched(c) && pdata(c) == PullData.Failed }) { c ->
             ListStep(c.s.copy(server = null, lastPull = c.s.lastPull ?: PullOutcome.Failed), emptyList(), null, d(ListRow.P6))
         },
-        Line("P7", { c -> c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Cancelled }) { c ->
+        Line("P7", { c -> c.isAdm && pullMatched(c) && pdata(c) == PullData.Cancelled }) { c ->
             ListStep(c.s.copy(server = null), emptyList(), null, d(ListRow.P7))
         },
 
@@ -750,12 +692,15 @@ internal object AddonListTable {
             ListStep(c.s, staleLog, null, staleD)
         },
         Line("M1", { c -> c.isAdm && migMatched(c) && (migOf(c)!!.outcome as? MigrationOutcome.Ok)?.revisionSent == c.s.revision }) { c ->
-            ListStep(c.s.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, d(ListRow.M1))
+            ListStep(c.s.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true), emptyList(), null, d(ListRow.M1))
         },
         Line("M2", { c ->
             c.isAdm && migMatched(c) && (migOf(c)!!.outcome as? MigrationOutcome.Ok)?.let { it.revisionSent != c.s.revision } == true
         }) { c ->
-            mustPush(c, c.s.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), c.s.list, ListRow.M2, null)
+            mustPush(
+                c, c.s.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty, pullAppliedSinceSelection = true),
+                emptyList(), c.s.list, ListRow.M2, null,
+            )
         },
         Line("M3", { c -> c.isAdm && migMatched(c) && migOf(c)!!.outcome !is MigrationOutcome.Ok }) { c ->
             ListStep(
@@ -802,24 +747,21 @@ internal object AddonListTable {
         Line("S5.Dispatch", { c -> c.isAdm && c.ev is ListEvent.Dispatch && !dispMatched(c) }) { c ->
             ListStep(c.s, staleLog, ListResult.Drop, staleD)
         },
-        Line("S5a.Dispatch", { c -> c.isAdm && dispMatched(c) && c.fenced }) { c ->
-            ListStep(c.s, emptyList(), ListResult.Drop, ListDecision(false, ListOutcome.Closed(ListRow.D3)))
-        },
-        Line("D1", { c -> c.isAdm && dispMatched(c) && !c.fenced && dispOf(c)!!.kind == DispatchKind.Migration && !c.readOnly }) { c ->
+        Line("D1", { c -> c.isAdm && dispMatched(c) && dispOf(c)!!.kind == DispatchKind.Migration && !c.readOnly }) { c ->
             ListStep(c.s, emptyList(), ListResult.Send(c.s.list, c.s.revision), d(ListRow.D1))
         },
         Line("D2", { c ->
-            c.isAdm && dispMatched(c) && !c.fenced && dispOf(c)!!.kind is DispatchKind.Ordinary &&
+            c.isAdm && dispMatched(c) && dispOf(c)!!.kind is DispatchKind.Ordinary &&
                 c.h == Hydration.ServerApplied && !c.readOnly
         }) { c -> ListStep(c.s, emptyList(), ListResult.Send((dispOf(c)!!.kind as DispatchKind.Ordinary).snapshot, null), d(ListRow.D2)) },
         Line("D3", { c ->
-            c.isAdm && dispMatched(c) && !c.fenced && (
+            c.isAdm && dispMatched(c) && (
                 (dispOf(c)!!.kind is DispatchKind.Ordinary && !(c.h == Hydration.ServerApplied && !c.readOnly)) ||
                     (dispOf(c)!!.kind == DispatchKind.Migration && c.readOnly)
                 )
         }) { c -> ListStep(c.s, emptyList(), ListResult.Drop, d(ListRow.D3)) },
 
-        // ---- reads, the settle check, release ----
+        // ---- reads and the settle check ----
         Line("Q1", { c -> c.isAdm && c.ev == ListEvent.Read && c.s.key != null && c.h != Hydration.None }) { c ->
             ListStep(c.s, emptyList(), ListResult.ReadReady(c.s.list, c.s.key!!, c.s.revision), d(ListRow.Q1))
         },
@@ -836,39 +778,35 @@ internal object AddonListTable {
                 !(c.s.key != null && c.h != Hydration.None && c.s.key.generation == it.generation && c.s.revision == it.revision)
             } == true
         }) { c -> ListStep(c.s, emptyList(), ListResult.Settle(SettledCheck.Changed), d(ListRow.C2)) },
-        Line("L1", { c ->
-            c.isAdm && c.evAs<ListEvent.ReleaseFence>()?.let {
-                !it.afterDelete && c.s.fence?.pushOwed == true && c.s.key != null && c.h == Hydration.ServerApplied && !c.readOnly
-            } == true
-        }) { c -> ListStep(c.s.copy(fence = null), listOf(ListEffect.Push(ListTicket(c.s.key!!), c.s.list)), null, d(ListRow.L1)) },
-        Line("L2", { c ->
-            c.isAdm && c.evAs<ListEvent.ReleaseFence>()?.let {
-                !(!it.afterDelete && c.s.fence?.pushOwed == true && c.s.key != null && c.h == Hydration.ServerApplied && !c.readOnly)
-            } == true
-        }) { c -> ListStep(c.s.copy(fence = null), emptyList(), null, d(ListRow.L2)) },
     )
+
+    /** Step 4's drift reset: R1's transition, keeping the migration carry (H7). */
+    private fun driftReset(state: ListState): ListStep {
+        val r = resetLine.step(Ctx(state, null, ListEvent.Reset))
+        return r.copy(state = r.state.copy(pullAppliedSinceSelection = state.pullAppliedSinceSelection))
+    }
 
     /** Every line whose guard holds, against the post-drift state (step 4 applied first). */
     fun matching(state: ListState, admission: ListAdmission?, event: ListEvent): Pair<Ctx, List<Line>> {
-        val noAdmission = event == ListEvent.Reset || event is ListEvent.FencePushes
+        val noAdmission = event == ListEvent.Reset
         val adm = if (noAdmission) null else admission
         val a = adm as? ListAdmission.Admitted
         val drifted = a != null && R.drifts(state, a.cur)
-        val s = if (drifted) resetLine.step(Ctx(state, null, ListEvent.Reset)).state else state
+        val s = if (drifted) driftReset(state).state else state
         val ctx = Ctx(s, adm, event)
         return ctx to lines.filter { it.applies(ctx) }
     }
 
     /** The table's step; requires exactly one line. */
     fun step(state: ListState, admission: ListAdmission?, event: ListEvent): ListStep {
-        val noAdmission = event == ListEvent.Reset || event is ListEvent.FencePushes
+        val noAdmission = event == ListEvent.Reset
         val a = (if (noAdmission) null else admission) as? ListAdmission.Admitted
         val drifted = a != null && R.drifts(state, a.cur)
         val (ctx, found) = matching(state, admission, event)
         check(found.size == 1) { "expected exactly one line for $event, found ${found.map { it.name }}" }
         val body = found.single().step(ctx)
         if (!drifted) return body
-        val reset = resetLine.step(Ctx(state, null, ListEvent.Reset))
+        val reset = driftReset(state)
         return body.copy(effects = reset.effects + body.effects, decision = body.decision.copy(drifted = true))
     }
 }

@@ -58,26 +58,16 @@ object AddonRepository {
     private object Ports : AddonOwnerPorts {
         override val scope: CoroutineScope get() = AddonRepository.scope
         override fun context(): AddonProfileContext = AddonProfileProvider.context
-        override fun loadStored(slot: Int, rowId: String?): List<AddonEntry> {
-            when (AddonSlotStamp.read(AddonStorage.loadListOwnerRow(slot), rowId)) {
-                AddonSlotStamp.Read.Foreign -> {
-                    log.i { "[AddonOwner] stored list of slot=$slot belongs to another profile row; read as empty" }
-                    return emptyList()
-                }
-                AddonSlotStamp.Read.Adopt -> AddonStorage.saveListOwnerRow(slot, rowId!!)
-                AddonSlotStamp.Read.Own -> Unit
-            }
+        override fun loadStored(slot: Int): List<AddonEntry> {
             val enabledByUrl = AddonStorage.loadAddonEnabledStates(slot).mapKeys { (url, _) -> ensureManifestSuffix(url) }
             return dedupeManifestUrls(AddonStorage.loadInstalledAddonUrls(slot)).map { url ->
                 AddonEntry(manifestUrl = url, enabled = enabledByUrl[url] ?: true)
             }
         }
-        override fun persist(slot: Int, list: List<AddonEntry>, rowId: String?) {
+        override fun persist(slot: Int, list: List<AddonEntry>) {
             AddonStorage.saveInstalledAddonUrls(slot, dedupeManifestUrls(list.map { it.manifestUrl }))
             AddonStorage.saveAddonEnabledStates(slot, list.associate { it.manifestUrl to it.enabled })
-            rowId?.let { AddonStorage.saveListOwnerRow(slot, it) }
         }
-        override fun eraseStored(slot: Int) = AddonStorage.eraseSlot(slot)
         override suspend fun fetch(slot: Int): PullData = fetchServerRows(slot)
         override suspend fun capture(token: IdentityToken): PushCapture? = SessionBoundRpc.Default.capture(token)
         override suspend fun post(capture: PushCapture, slot: Int, items: List<AddonPushItem>): PushOutcome =
@@ -123,19 +113,14 @@ object AddonRepository {
         owner.beginPull(requestedSlot = profileId)?.join()
     }
 
-    /** The router's post-commit hook (9.2.3): Serve, whose drift check resets on a replaced row or sharing change. */
+    /**
+     * The router's post-commit hook (9.2.3), for a pulled or a local profile publication: Serve,
+     * whose drift check resets when the account or the effective slot (sharing) changed. A row
+     * change in the same slot is not a drift (decision AU: the list is per slot).
+     */
     internal fun onProfilesPublished() {
         owner.serve()
     }
-
-    /** 9.2.7: close push admission for [slot] and cancel and join its push jobs (2 s). */
-    internal suspend fun fencePushes(slot: Int): AddonPushFence? = owner.fencePushes(slot)
-
-    /** Review r1 #1: a successful delete erases the slot's stored list and stamp (inside its fence). */
-    internal fun eraseStoredSlot(slot: Int) = owner.eraseStored(slot)
-
-    /** 9.2.7: reopen; one owed push after a failed delete. */
-    internal fun release(fence: AddonPushFence, afterDelete: Boolean = false) = owner.release(fence, afterDelete)
 
     suspend fun awaitManifestsLoaded() {
         if (_uiState.value.addons.isEmpty()) return

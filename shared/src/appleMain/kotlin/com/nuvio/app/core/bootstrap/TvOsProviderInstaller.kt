@@ -59,6 +59,7 @@ import com.nuvio.app.features.player.PlayerSettingsRepository
 import com.nuvio.app.features.player.SubtitleRepository
 import com.nuvio.app.features.profiles.AvatarRepository
 import com.nuvio.app.features.profiles.MAX_PROFILES
+import com.nuvio.app.features.profiles.ProfileAddonContext
 import com.nuvio.app.features.profiles.ProfileLifecycleCoordinator
 import com.nuvio.app.features.profiles.ProfileLifecycleProvider
 import com.nuvio.app.features.profiles.ProfileRepository
@@ -612,16 +613,15 @@ internal object TvOsProfileLifecycleCoordinator : ProfileLifecycleCoordinator {
  * iOS framework build.
  */
 private object TvOsAddonProfileContext : AddonProfileContext {
+    // W3a (9.2.10): one computation, shared with the wiring tests' profile-list fixture.
+    private fun now() = ProfileAddonContext(ProfileRepository.activeProfileId, ProfileRepository.state.value.activeProfile)
+
     override val activeProfileId: Int
-        get() = ProfileRepository.activeProfileId
+        get() = now().activeProfileId
 
     override val activeProfileIndex: Int?
-        get() = ProfileRepository.state.value.activeProfile?.profileIndex
+        get() = now().activeProfileIndex
 
     override val usesPrimaryAddons: Boolean
-        get() = ProfileRepository.state.value.activeProfile?.usesPrimaryAddons == true
-
-    // W3a (9.2.3): the active row's server id, so a replaced row resets the add-on list.
-    override val activeProfileRowId: String?
-        get() = ProfileRepository.state.value.activeProfile?.id?.takeIf { it.isNotEmpty() }
+        get() = now().usesPrimaryAddons
 }

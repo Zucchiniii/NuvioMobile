@@ -157,8 +157,6 @@ object AccountDataStores {
                 AppleKeySpec.ProfileIndexed("installed_manifest_urls_"),
                 // Written by saveAddonEnabledStates; covered by NO existing cleaner.
                 AppleKeySpec.ProfileIndexed("installed_manifest_enabled_states_"),
-                // W3a review r1 #1: the row id that wrote the slot's list (saveListOwnerRow).
-                AppleKeySpec.ProfileIndexed("installed_manifest_owner_row_"),
             ),
         ),
         AccountDataStore(

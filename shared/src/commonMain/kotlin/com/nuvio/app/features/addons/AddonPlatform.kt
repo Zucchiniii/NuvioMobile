@@ -5,16 +5,6 @@ expect object AddonStorage {
     fun saveInstalledAddonUrls(profileId: Int, urls: List<String>)
     fun loadAddonEnabledStates(profileId: Int): Map<String, Boolean>
     fun saveAddonEnabledStates(profileId: Int, states: Map<String, Boolean>)
-
-    /**
-     * Fork (scope identity W3a review r1 #1): the profile row id that last wrote [profileId]'s list
-     * (see `AddonSlotStamp`), or null for a list written before the stamp existed (or none).
-     */
-    fun loadListOwnerRow(profileId: Int): String?
-    fun saveListOwnerRow(profileId: Int, rowId: String)
-
-    /** Fork (W3a review r1 #1): removes [profileId]'s list, flags and stamp (a deleted profile's slot). */
-    fun eraseSlot(profileId: Int)
 }
 
 data class RawHttpResponse(

@@ -127,3 +127,18 @@ fun profileAvatarImageUrl(profile: NuvioProfile, avatar: AvatarCatalogItem?): St
             ?.storagePath
             ?.takeIf { it.isNotBlank() }
             ?.let(::avatarStorageUrl)
+
+/**
+ * Fork (scope identity W3a, 9.2.10): the add-on layer's view of the active profile, computed from
+ * the selected slot and the active row exactly as tvOS publishes it (`TvOsAddonProfileContext`
+ * reads one of these; the wiring tests build theirs from a profile-list fixture the same way).
+ * Only the slot and the sharing flag reach the add-on list's identity; the row's id, name and
+ * avatar do not (decision AU).
+ */
+data class ProfileAddonContext(
+    override val activeProfileId: Int,
+    val activeProfile: NuvioProfile?,
+) : com.nuvio.app.features.addons.AddonProfileContext {
+    override val activeProfileIndex: Int? get() = activeProfile?.profileIndex
+    override val usesPrimaryAddons: Boolean get() = activeProfile?.usesPrimaryAddons == true
+}
