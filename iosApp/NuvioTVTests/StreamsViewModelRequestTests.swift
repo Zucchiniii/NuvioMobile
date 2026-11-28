@@ -1,0 +1,408 @@
+import XCTest
+import SharedCore
+@testable import NuvioTV
+
+/// Scope identity W3a (spec 9.2.6 "Request-scoped check (Swift)", P21g invariant; 9.2.10 rows
+/// "Swift request check" and "Completion reason and revision"; 9.2.11): the stream picker's
+/// request record. Every path is terminal (loads, finishes silently, or `StreamFetchFailed`),
+/// decided only from owner state at the request's own generation and revision, only while it is
+/// the current request, and never a false "No addons installed.".
+@MainActor
+final class StreamsViewModelRequestTests: XCTestCase {
+
+    private static let token = "series::tt1:1:2::1::2::true"
+    private static let noAddons = "No addons installed."
+    private static let fetchFailed = "Stream lookup failed."
+
+    private var owner: AddonRequestTestOwner!
+    /// Every load the view model issued: true = the repository's `reload`.
+    private var loads: [Bool] = []
+
+    override func setUp() async throws {
+        owner = AddonRequestTestOwner()
+        loads = []
+    }
+
+    private func makeViewModel() -> StreamsViewModel {
+        let vm = StreamsViewModel(type: "series", videoId: "tt1:1:2", season: 1, episode: 2)
+        vm.listOpensWith = { .fullList }
+        vm.autoPlayCachedOnly = { false }
+        vm.requestSeams = owner.seams
+        vm.loadSeams = StreamsViewModel.StreamLoadSeams(
+            load: { reload, _, _, _, _, _, _ in self.loads.append(reload) },
+            currentState: { nil },
+            requestToken: { _, _, _, _, _ in Self.token }
+        )
+        return vm
+    }
+
+    private let hints = StreamBehaviorHints(bingeGroup: nil, notWebReady: false, videoHash: nil, videoSize: nil,
+                                            filename: nil, proxyHeaders: nil, audioDelayMs: nil)
+
+    private func stream(_ name: String) -> StreamItem {
+        StreamItem(
+            name: name, title: nil, description: "\(name).release", url: "https://cdn.example.com/\(name).mkv",
+            infoHash: nil, fileIdx: nil, externalUrl: nil, ytId: nil, sources: [], sourceName: nil,
+            addonName: "Add-on", addonId: "addon:a", addonLogo: nil, streamType: nil, behaviorHints: hints,
+            clientResolve: nil, debridCacheStatus: nil, externalSubtitles: [], badges: [], debridResolved: false
+        )
+    }
+
+    private func state(token: String? = StreamsViewModelRequestTests.token, streams: [String] = [],
+                       loading: Bool = false, reason: StreamsEmptyStateReason? = nil) -> StreamsUiState {
+        let groups = streams.isEmpty ? [] : [AddonStreamGroup(addonName: "Add-on", addonId: "addon:a",
+                                                               streams: streams.map(stream), isLoading: loading,
+                                                               error: nil)]
+        return StreamsUiState(
+            requestToken: token, groups: groups, activeAddonIds: [], installedAddonIds: [],
+            selectedFilter: nil, isAnyLoading: loading, emptyStateReason: reason, autoPlayStream: nil,
+            autoPlayCandidates: [], isDirectAutoPlayFlow: false, showDirectAutoPlayOverlay: false,
+            overlayMessage: nil)
+    }
+
+    private var noAddonsState: StreamsUiState { state(reason: .noaddonsinstalled) }
+
+    /// Resolves the current request's settle wait and waits for the view model to handle it.
+    private func settle(_ vm: StreamsViewModel, _ result: AddonSettleResult? = nil) async {
+        let task = vm.requestTaskForTesting
+        if let result { owner.resolve(result) } else { owner.settle() }
+        await task?.value
+    }
+
+    private func assertNeverNoAddons(_ vm: StreamsViewModel, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNotEqual(vm.emptyReason, Self.noAddons, "a false \"no add-ons\"", file: file, line: line)
+    }
+
+    private func streamNames(_ vm: StreamsViewModel) -> [String] {
+        vm.groups.flatMap(\.streams).compactMap { $0.name }
+    }
+
+    // MARK: - 9.2.11: the requestId check on every terminal callback
+
+    /// Every callback that can end a request (settle: settled, timed out, identity changed,
+    /// cancelled; the completion emission; the check) does nothing once the request was left or
+    /// superseded. Break: skip the `requestId` check in `StreamRequestTracker.handle` → the
+    /// superseded request's late settle ends the new one (the screen shows the old outcome).
+    func testEveryTerminalChecksRequestId() async {
+        // (1) Superseded while settling, for each settle result.
+        for late in [AddonSettleResult.timedOut, .identityChanged, .settled(generation: 1, revision: 0), .cancelled] {
+            owner = AddonRequestTestOwner()
+            loads = []
+            let vm = makeViewModel()
+            vm.beginRequestForTesting()
+            let first = vm.requestTaskForTesting
+            await drainMainActor()
+            vm.reload()                                   // the refresh chip: a new request
+            owner.resolve(late)                           // the first request's wait ends late
+            await first?.value
+            XCTAssertTrue(vm.isLoading, "\(late): the new request is still settling")
+            XCTAssertNil(vm.emptyReason, "\(late): the superseded request reported something")
+            XCTAssertEqual(loads, [], "\(late): the superseded request loaded")
+            await settle(vm)
+            XCTAssertEqual(loads, [true], "\(late): only the new request loads (as a reload)")
+            vm.receive(state(streams: ["A"]))
+            XCTAssertEqual(owner.checks.count, 1)
+            XCTAssertEqual(streamNames(vm), ["A"])
+        }
+
+        // (2) Left while settling: the late result reports nothing.
+        owner = AddonRequestTestOwner()
+        loads = []
+        var vm = makeViewModel()
+        vm.beginRequestForTesting()
+        var task = vm.requestTaskForTesting
+        await drainMainActor()
+        vm.endRequestForTesting()
+        owner.resolve(.timedOut)
+        await task?.value
+        XCTAssertNil(vm.emptyReason, "a left screen shows StreamFetchFailed")
+        XCTAssertEqual(loads, [])
+        XCTAssertEqual(owner.checks.count, 0)
+
+        // (3) Superseded while loading: the old request's completion emission is not this one's.
+        owner = AddonRequestTestOwner()
+        loads = []
+        vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        XCTAssertEqual(loads, [false])
+        vm.reload()
+        vm.receive(noAddonsState)                         // the first request's completion
+        XCTAssertEqual(owner.checks.count, 0, "a superseded request's completion was checked")
+        assertNeverNoAddons(vm)
+        XCTAssertTrue(vm.isLoading)
+
+        // (4) Superseded while re-settling after a Changed: its re-settle reports nothing.
+        owner = AddonRequestTestOwner()
+        loads = []
+        vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.generation = 2
+        vm.receive(noAddonsState)                         // Changed → re-settle
+        task = vm.requestTaskForTesting
+        await drainMainActor()
+        vm.reload()
+        owner.resolve(.timedOut)                          // the first request's re-settle
+        await task?.value
+        XCTAssertNil(vm.emptyReason)
+        XCTAssertEqual(loads, [false])
+        await settle(vm)
+        XCTAssertEqual(loads, [false, true])
+    }
+
+    // MARK: - 9.2.11: reset and re-settle across both stream reads
+
+    /// A reset between the stamp read and the target read: the load read a list that is gone
+    /// (here the target read saw none), the check is Changed, the picker keeps loading, re-settles
+    /// and reloads exactly once; the reload's result stands. Break: never retry on Changed (treat it
+    /// as the failure at once) → no reload, StreamFetchFailed.
+    func testResetBetweenReadsReloadsOnce() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)                                  // (1, 0)
+        XCTAssertEqual(loads, [false])
+        owner.generation = 2                              // reset + re-bootstrap between the reads
+        vm.receive(noAddonsState)                         // the target read found nothing
+        XCTAssertEqual(owner.checks.map(\.generation), [1])
+        XCTAssertTrue(vm.isLoading, "a pending check keeps the loading state")
+        assertNeverNoAddons(vm)
+        await settle(vm)                                  // (2, 0)
+        XCTAssertEqual(loads, [false, true], "exactly one reload")
+        vm.receive(state(streams: ["A", "B"], loading: true))
+        vm.receive(state(streams: ["A", "B"]))
+        XCTAssertEqual(owner.checks.map(\.generation), [1, 2])
+        XCTAssertEqual(streamNames(vm), ["A", "B"])
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.emptyReason)
+    }
+
+    // MARK: - 9.2.10 "Swift request check"
+
+    /// IdentityChanged at settle, and from the check: loading cleared, nothing reported.
+    /// Break (completion reason): return a Boolean (IdentityChanged read as Changed) → the stale
+    /// token reloads instead of finishing.
+    func testIdentityChangedFinishesSilently() async {
+        var vm = makeViewModel()
+        vm.beginRequestForTesting()
+        XCTAssertTrue(vm.isLoading)
+        await settle(vm, .identityChanged)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.emptyReason)
+        XCTAssertEqual(loads, [])
+
+        owner = AddonRequestTestOwner()
+        loads = []
+        vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)   // a profile switch began
+        vm.receive(noAddonsState)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.emptyReason, "identity changed: silent")
+        XCTAssertEqual(vm.groups, [])
+        XCTAssertEqual(loads, [false], "no reload for a stale token")
+        XCTAssertEqual(owner.pendingSettles, 0)
+    }
+
+    /// TimedOut at settle: the existing retryable `StreamFetchFailed`, never `NoAddonsInstalled`
+    /// (even with a "no add-ons" emission on the flow). Break: route TimedOut to the silent finish →
+    /// no failure copy.
+    func testTimedOutIsStreamFetchFailed() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        vm.receive(noAddonsState)                         // whatever the flow says meanwhile
+        assertNeverNoAddons(vm)
+        await settle(vm, .timedOut)
+        XCTAssertEqual(vm.emptyReason, Self.fetchFailed)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(loads, [])
+        // The refresh chip retries with a fresh request.
+        vm.reload()
+        XCTAssertTrue(vm.isLoading)
+        XCTAssertNil(vm.emptyReason)
+        await settle(vm)
+        XCTAssertEqual(loads, [true])
+    }
+
+    /// Changed twice: one reload, then `StreamFetchFailed`. Break: ignore `retried` → a second reload.
+    func testChangedTwiceIsStreamFetchFailed() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.generation = 2
+        vm.receive(noAddonsState)
+        await settle(vm)
+        owner.generation = 3
+        vm.receive(noAddonsState)
+        XCTAssertEqual(vm.emptyReason, Self.fetchFailed)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(loads, [false, true], "one reload in total")
+        XCTAssertEqual(owner.pendingSettles, 0)
+    }
+
+    /// Overlapping requests: Up Next's FEAT-49 preload read the list before it was ready; the
+    /// picker's own request read it ready. The picker's check is about owner state at ITS
+    /// generation, so its result stands, with no reload; another request's emission (here a
+    /// "no add-ons" state under another token) is never this request's completion. Break
+    /// (attribute by a shared emission): drop the token match in `StreamsViewModel.isCompletion` →
+    /// the picker completes on the other request's emission and shows its "no add-ons".
+    func testOverlappingPickerAndPreloadThePickersResultStands() async {
+        // The preload settles at (1, 0) and loads; the owner then moves to (2, 0).
+        var engineLoads = 0
+        var hooks = NextEpisodeEngine.Hooks(loadStreams: { _, _, _, _ in engineLoads += 1 },
+                                            clearStreams: {}, watchStreams: { _ in nil })
+        hooks.addonRequest = owner.seams
+        hooks.prefetchSubtitles = { _, _ in }
+        let engine = NextEpisodeEngine(context: NextEpisodeRequestFixtures.context(), onPlayNext: { _ in },
+                                       hooks: hooks)
+        engine.configureForTesting(nextVideo: NextEpisodeRequestFixtures.episode(1, 2),
+                                   trigger: NextEpisodeRequestFixtures.trigger)
+        engine.preloadForTesting()
+        let preload = engine.preloadRequestTaskForTesting
+        owner.settle()
+        await preload?.value
+        XCTAssertEqual(engineLoads, 1)
+        owner.generation = 2
+
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)                                  // (2, 0)
+        vm.receive(state(token: "series::tt1:1:2::1::2::false", reason: .noaddonsinstalled))
+        XCTAssertEqual(owner.checks.count, 0, "another request's emission was taken as this one's")
+        assertNeverNoAddons(vm)
+        XCTAssertTrue(vm.isLoading)
+        vm.receive(state(streams: ["A"]))
+        XCTAssertEqual(owner.checks.map(\.generation), [2])
+        XCTAssertEqual(streamNames(vm), ["A"])
+        XCTAssertEqual(loads, [false], "the picker never reloads for the preload's read")
+        engine.stop()
+    }
+
+    /// A superseded request (the refresh chip pressed while the first was loading) reports nothing:
+    /// its completion and its settle results are dropped; only the new request's outcome shows.
+    func testSupersededRequestReportsNothing() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        vm.receive(state(streams: ["A"], loading: true))
+        vm.reload()
+        let second = vm.requestTaskForTesting
+        vm.receive(state(streams: ["A"]))                 // the first request finishing
+        XCTAssertEqual(owner.checks.count, 0)
+        owner.resolve(.timedOut)
+        await second?.value
+        XCTAssertEqual(vm.emptyReason, Self.fetchFailed, "the new request's own outcome")
+        XCTAssertEqual(loads, [false])
+    }
+
+    /// A drift between settle and each of the two reads (the stamp read, the target read) is one
+    /// reload: a result read at a moved generation never stands, whatever it looks like.
+    func testDriftBetweenSettleAndEachReadReloadsOnce() async {
+        for targetRead in [false, true] {
+            owner = AddonRequestTestOwner()
+            loads = []
+            let vm = makeViewModel()
+            vm.beginRequestForTesting()
+            await settle(vm)
+            owner.generation = 2
+            // The stamp read drifted: the result looks fine but came from the old list. The target
+            // read drifted: it found nothing.
+            vm.receive(targetRead ? noAddonsState : state(streams: ["Old"]))
+            XCTAssertTrue(vm.isLoading, "targetRead=\(targetRead)")
+            assertNeverNoAddons(vm)
+            await settle(vm)
+            vm.receive(state(streams: ["New"]))
+            XCTAssertEqual(loads, [false, true], "targetRead=\(targetRead)")
+            XCTAssertEqual(streamNames(vm), ["New"], "targetRead=\(targetRead)")
+        }
+    }
+
+    // MARK: - 9.2.10 "Completion reason and revision"
+
+    /// The token goes stale at the completion check (silent, not a reload), and again after the
+    /// retry (silent). Break: return a Boolean → the stale token reloads instead of finishing.
+    func testStaleTokenAtTheCheckIsSilentBeforeAndAfterTheRetry() async {
+        // At the first check.
+        var vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        vm.receive(state(streams: ["A"]))
+        XCTAssertNil(vm.emptyReason)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.groups, [])
+        XCTAssertEqual(loads, [false])
+
+        // After the retry.
+        owner = AddonRequestTestOwner()
+        loads = []
+        vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        owner.generation = 2
+        vm.receive(noAddonsState)
+        await settle(vm)
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        vm.receive(state(streams: ["A"]))
+        XCTAssertNil(vm.emptyReason, "silent after the retry, not StreamFetchFailed")
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(loads, [false, true])
+        XCTAssertEqual(owner.pendingSettles, 0)
+        // The settle and the check always carry the token captured when the request started.
+        XCTAssertTrue(owner.checks.allSatisfy { AddonRequestTestOwner.same($0.token, AddonRequestTestOwner.token(epoch: 1)) })
+        XCTAssertTrue(owner.settleTokens.allSatisfy { AddonRequestTestOwner.same($0, AddonRequestTestOwner.token(epoch: 1)) })
+    }
+
+    /// An edit between the stamp read and the target read, and one after the target read before
+    /// completion: the revision moved, `Changed` → one reload; a second edit → `StreamFetchFailed`.
+    /// Break: check the generation only (in the owner double: `compareRevision = false`) → the
+    /// edited-list result stands.
+    func testEditBetweenAndAfterTheReadsReloadsOnceThenFails() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)                                  // (1, 0)
+        owner.revision = 1                                // an edit between the two reads
+        vm.receive(state(streams: ["Edited"]))
+        XCTAssertTrue(vm.isLoading, "the edited-list result does not stand")
+        XCTAssertEqual(vm.groups.flatMap(\.streams).count, 1, "rows kept on screen while it reloads")
+        await settle(vm)                                  // (1, 1)
+        XCTAssertEqual(loads, [false, true])
+        owner.revision = 2                                // an edit after the target read
+        vm.receive(state(streams: ["Edited again"]))
+        XCTAssertEqual(vm.emptyReason, Self.fetchFailed)
+        XCTAssertEqual(loads, [false, true])
+    }
+
+    /// While a check is pending (the first settle, the re-settle) the picker shows its loading
+    /// state instead of a "no add-ons" emission for this request; its terminal outcome replaces it.
+    func testPendingCheckShowsLoadingNotNoAddons() async {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        XCTAssertTrue(vm.isLoading)
+        vm.receive(noAddonsState)
+        XCTAssertTrue(vm.isLoading)
+        assertNeverNoAddons(vm)
+        await settle(vm)
+        owner.generation = 2
+        vm.receive(noAddonsState)
+        XCTAssertTrue(vm.isLoading)
+        assertNeverNoAddons(vm)
+        await settle(vm)
+        // A genuinely empty list at the request's own generation: "no add-ons" is the truth now.
+        vm.receive(noAddonsState)
+        XCTAssertEqual(vm.emptyReason, Self.noAddons)
+        XCTAssertFalse(vm.isLoading)
+    }
+
+    /// A deduplicated request publishes nothing new: the value the load left is judged at once.
+    func testDeduplicatedLoadIsJudgedFromTheCurrentValue() async {
+        let vm = makeViewModel()
+        let current = state(streams: ["A"])
+        vm.loadSeams.currentState = { current }
+        vm.beginRequestForTesting()
+        await settle(vm)
+        XCTAssertEqual(owner.checks.count, 1)
+        XCTAssertEqual(streamNames(vm), ["A"])
+    }
+}

@@ -121,8 +121,60 @@ final class StreamsViewModel: ObservableObject {
     /// warning when the active resolver changes (and vice versa).
     private var authFailedProviderIds: Set<String> = []
     private var activeResolverProviderId: String?
-    /// Last raw state, kept so a debrid-settings flip re-filters without a reload.
+    /// Last state as applied (the raw emission as the request check presents it), kept so a
+    /// debrid-settings flip re-filters without a reload.
     private var lastState: StreamsUiState?
+    /// Scope identity W3a (spec 9.2.6, P21g): the raw last emission, re-presented when the request's
+    /// phase moves without a new emission.
+    private var lastRawState: StreamsUiState?
+
+    // MARK: - Request-scoped check (scope identity W3a, spec 9.2.6)
+
+    /// The picker's stream loads. `.live` is the shared repository; tests replace it.
+    struct StreamLoadSeams {
+        /// `reload` true: the repository's `reload` (forceRefresh); false: `load`.
+        var load: @MainActor (_ reload: Bool, _ type: String, _ videoId: String, _ parentMetaId: String?,
+                              _ season: KotlinInt?, _ episode: KotlinInt?, _ manualSelection: Bool) -> Void
+        /// The flow's value right after a load: a deduplicated request publishes nothing new.
+        var currentState: @MainActor () -> StreamsUiState?
+        /// The repository's request token for these inputs (what its emissions carry).
+        var requestToken: @MainActor (_ type: String, _ videoId: String, _ season: KotlinInt?,
+                                      _ episode: KotlinInt?, _ manualSelection: Bool) -> String
+
+        nonisolated static var live: StreamLoadSeams {
+            StreamLoadSeams(
+                load: { reload, type, videoId, parentMetaId, season, episode, manual in
+                    if reload {
+                        StreamsRepository.shared.reload(type: type, videoId: videoId, parentMetaId: parentMetaId,
+                                                        season: season, episode: episode, manualSelection: manual)
+                    } else {
+                        StreamsRepository.shared.load(type: type, videoId: videoId, parentMetaId: parentMetaId,
+                                                      season: season, episode: episode, manualSelection: manual)
+                    }
+                },
+                currentState: { StreamsRepository.shared.uiState.value_ as? StreamsUiState },
+                requestToken: { type, videoId, season, episode, manual in
+                    StreamsRepository.shared.requestToken(type: type, videoId: videoId, season: season,
+                                                          episode: episode, manualSelection: manual)
+                }
+            )
+        }
+    }
+
+    var requestSeams: AddonRequestSeams = .live
+    var loadSeams: StreamLoadSeams = .live
+    /// The current request (one record per request; `requestId` checked by every terminal callback).
+    private(set) var request = StreamRequestTracker<IdentityToken?>()
+    /// The settle wait in flight (cancelled when the request is left or superseded).
+    private var requestTask: Task<Void, Never>?
+    /// The current request's inputs: its repository token, and whether its first load is a reload.
+    private var requestStreamToken: String?
+    private var requestIsReload = false
+    private var requestManual = true
+    #if DEBUG
+    /// Tests only: the settle wait of the current request, to await its landing.
+    var requestTaskForTesting: Task<Void, Never>? { requestTask }
+    #endif
     private let type: String
     private let videoId: String
     private let parentMetaId: String?
@@ -267,17 +319,11 @@ final class StreamsViewModel: ObservableObject {
             + (season.map { " s=\($0)" } ?? "")
             + (episode.map { " e=\($0)" } ?? ""))
 
-        StreamsRepository.shared.load(
-            type: type,
-            videoId: videoId,
-            parentMetaId: parentMetaId,
-            season: season,
-            episode: episode,
-            manualSelection: forceManual
-        )
+        beginRequest(reload: false, forceManual: forceManual)
     }
 
     func stop() {
+        endRequest()
         watcher?.cancel()
         watcher = nil
         badgeWatcher?.cancel()
@@ -320,22 +366,151 @@ final class StreamsViewModel: ObservableObject {
     func reload(forceManual: Bool = true) {
         lastState = nil
         resetForNewLoad()
-        StreamsRepository.shared.reload(
-            type: type,
-            videoId: videoId,
-            parentMetaId: parentMetaId,
-            season: season,
-            episode: episode,
-            manualSelection: forceManual
-        )
+        beginRequest(reload: true, forceManual: forceManual)
     }
 
     /// The stream flow's emission: remembered for a display-only re-apply, then applied. A seam so a
-    /// test can drive the view model without the repositories.
+    /// test can drive the view model without the repositories. W3a: an emission that is this
+    /// request's completion point runs the check first, so its outcome is applied with it.
     func receive(_ state: StreamsUiState) {
-        lastState = state
-        apply(state)
+        lastRawState = state
+        evaluateCompletion(state)
+        republish()
     }
+
+    /// A new request (spec 9.2.6): supersedes the current one, captures the token, awaits settle.
+    /// Until its outcome is known the picker shows its loading state, never a "no add-ons" emission.
+    private func beginRequest(reload: Bool, forceManual: Bool) {
+        requestTask?.cancel()
+        requestTask = nil
+        requestIsReload = reload
+        requestManual = forceManual
+        requestStreamToken = loadSeams.requestToken(type, videoId, season, episode, forceManual)
+        let id = request.begin(token: requestSeams.currentToken())
+        StreamProbe.log("request begin id=\(id.uuidString.prefix(8)) reload=\(reload)")
+        awaitSettle(id)
+        republish()
+    }
+
+    /// The picker left: the current request reports nothing from here on.
+    private func endRequest() {
+        requestTask?.cancel()
+        requestTask = nil
+        request.cancel()
+    }
+
+    private func awaitSettle(_ id: UUID) {
+        guard request.isCurrent(id) else { return }
+        let token = request.token(of: id) ?? nil
+        let settle = requestSeams.awaitSettle
+        requestTask = Task { @MainActor [weak self] in
+            let result = await settle(token)
+            guard let self else { return }
+            self.handleRequest(.settle(Task.isCancelled ? .cancelled : result), id)
+            self.republish()
+        }
+    }
+
+    /// The one entry for every event of a request; the tracker drops any event whose `requestId`
+    /// is not the current one, so a left or superseded request performs nothing.
+    private func handleRequest(_ event: StreamRequestEvent, _ id: UUID) {
+        switch request.handle(event, requestId: id) {
+        case .ignore:
+            return
+        case .awaitSettle:
+            StreamProbe.log("request changed id=\(id.uuidString.prefix(8)) — re-settling for one reload")
+            awaitSettle(id)
+        case let .load(retry):
+            loadSeams.load(retry || requestIsReload, type, videoId, parentMetaId, season, episode, requestManual)
+            // A deduplicated request publishes nothing new: judge the value the load left.
+            if let now = loadSeams.currentState() {
+                lastRawState = now
+                evaluateCompletion(now)
+            }
+        case let .check(generation, revision):
+            let token = request.token(of: id) ?? nil
+            handleRequest(.check(requestSeams.check(token, generation, revision)), id)
+        case let .finish(outcome):
+            StreamProbe.log("request end id=\(id.uuidString.prefix(8)) outcome=\(outcome)")
+        }
+    }
+
+    /// The picker's completion point: the first emission for this request's token with nothing
+    /// loading and an outcome (groups or a reason). A reload's first empty, non-loading frame is not one.
+    private func evaluateCompletion(_ state: StreamsUiState) {
+        guard let id = request.currentId, request.phase == .loading,
+              Self.isCompletion(state, requestToken: requestStreamToken) else { return }
+        handleRequest(.completed, id)
+    }
+
+    nonisolated static func isCompletion(_ state: StreamsUiState, requestToken: String?) -> Bool {
+        let token: String? = state.requestToken
+        return token == requestToken && !state.isAnyLoading
+            && (!state.groups.isEmpty || state.emptyStateReason != nil)
+    }
+
+    /// Re-applies the last emission as the current request presents it.
+    private func republish() {
+        guard let raw = lastRawState ?? (request.currentId != nil ? Self.blankState : nil) else { return }
+        let presented = Self.present(raw, phase: request.phase, requestToken: requestStreamToken)
+        lastState = presented
+        apply(presented)
+    }
+
+    private nonisolated static var blankState: StreamsUiState {
+        StreamsUiState(
+            requestToken: nil, groups: [], activeAddonIds: [], installedAddonIds: [], selectedFilter: nil,
+            isAnyLoading: false, emptyStateReason: nil, autoPlayStream: nil, autoPlayCandidates: [],
+            isDirectAutoPlayFlow: false, showDirectAutoPlayOverlay: false, overlayMessage: nil)
+    }
+
+    /// What the picker shows for `raw` in the request's `phase` (spec 9.2.6's path table): no request
+    /// or a loaded result → the emission as is; settling (the first wait, or before the one reload),
+    /// or another request's emission while this one loads → the loading state, never its empty reason;
+    /// silent → nothing (loading cleared); failed → `StreamFetchFailed`, never `NoAddonsInstalled`.
+    nonisolated static func present(_ raw: StreamsUiState, phase: StreamRequestPhase?,
+                                    requestToken: String?) -> StreamsUiState {
+        switch phase {
+        case nil, .finished(.loaded)?:
+            return raw
+        case .settling?, .checking?:
+            return loadingView(raw)
+        case .loading?:
+            let token: String? = raw.requestToken
+            return token == requestToken ? raw : loadingView(raw)
+        case .finished(.silent)?:
+            return outcomeView(raw, reason: nil)
+        case .finished(.failed)?:
+            return outcomeView(raw, reason: .streamfetchfailed)
+        }
+    }
+
+    private nonisolated static func loadingView(_ raw: StreamsUiState) -> StreamsUiState {
+        if raw.isAnyLoading && raw.emptyStateReason == nil { return raw }
+        return StreamsUiState(
+            requestToken: raw.requestToken, groups: raw.groups, activeAddonIds: raw.activeAddonIds,
+            installedAddonIds: raw.installedAddonIds, selectedFilter: raw.selectedFilter, isAnyLoading: true,
+            emptyStateReason: nil, autoPlayStream: nil, autoPlayCandidates: [],
+            isDirectAutoPlayFlow: raw.isDirectAutoPlayFlow, showDirectAutoPlayOverlay: false, overlayMessage: nil)
+    }
+
+    private nonisolated static func outcomeView(_ raw: StreamsUiState, reason: StreamsEmptyStateReason?) -> StreamsUiState {
+        StreamsUiState(
+            requestToken: raw.requestToken, groups: [], activeAddonIds: [], installedAddonIds: [],
+            selectedFilter: raw.selectedFilter, isAnyLoading: false, emptyStateReason: reason,
+            autoPlayStream: nil, autoPlayCandidates: [], isDirectAutoPlayFlow: false,
+            showDirectAutoPlayOverlay: false, overlayMessage: nil)
+    }
+
+    #if DEBUG
+    /// Tests only: `start()`'s request without its watchers and settings repositories.
+    func beginRequestForTesting(reload: Bool = false, forceManual: Bool = true) {
+        beginRequest(reload: reload, forceManual: forceManual)
+    }
+
+    /// Tests only: the picker left (`stop()`'s request half, without the repository clear).
+    func endRequestForTesting() { endRequest() }
+    #endif
 
     /// The badge-settings flow's emission. The prebuilt rows carry these settings (W3-16 F4): rebuild
     /// only if they moved. A seam for tests, like `receive(_:)`.
