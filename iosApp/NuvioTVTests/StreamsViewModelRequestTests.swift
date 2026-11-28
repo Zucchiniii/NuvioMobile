@@ -559,7 +559,9 @@ final class StreamsViewModelRequestTests: XCTestCase {
         await settle(vm)
         vm.receive(state(streams: ["A", "B"], auto: "A", candidates: ["A", "B"]))
         XCTAssertEqual(vm.autoPlayFeed.autoPlayStream?.name, "A")
-        let stamp = try! XCTUnwrap(vm.autoPlayFeed.requestStamp)
+        XCTAssertNotNil(vm.autoPlayFeed.requestStamp, "the feed carries the list the candidate came from")
+        let stamp = vm.autoPlayFeed.requestStamp
+            ?? StreamRequestStamp(requestId: UUID(), token: nil, generation: -1, revision: -1)
         XCTAssertEqual(stamp.generation, 1)
         XCTAssertEqual(stamp.revision, 0)
         return (vm, stamp)
