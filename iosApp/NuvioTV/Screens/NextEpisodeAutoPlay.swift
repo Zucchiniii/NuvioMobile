@@ -132,6 +132,24 @@ final class NextEpisodeEngine: ObservableObject {
     /// previous episode's (or the autoplay search's) streams as if they were ours (ME-005).
     private var sourceLoadGeneration = 0
 
+    // Scope identity W3a (spec 9.2.6, P21g): one request record per load path. Each awaits the
+    // add-on list's settle under the token captured when it started; the search and the source list
+    // ask `checkAddonsSettled` at their completion point. Only with `hooks.addonRequest` set.
+    private var searchRequest = StreamRequestTracker<IdentityToken?>()
+    private var searchRequestTask: Task<Void, Never>?
+    /// The search's episode (its video id), for the preload hand-over below.
+    private var searchVideoId: String?
+    private var sourceListRequest = StreamRequestTracker<IdentityToken?>()
+    private var sourceListRequestTask: Task<Void, Never>?
+    /// The source list saw its load start (loading or rows) since its last (re)load.
+    private var sourceListSawActivity = false
+    /// The FEAT-49 preload: it waits for the settle and loads; it has no completion point of its
+    /// own. A search for the same episode replays its reads (the repository's request-key dedupe),
+    /// so that search is checked against the generation and revision the preload loaded at.
+    private var preloadRequest = StreamRequestTracker<IdentityToken?>()
+    private var preloadRequestTask: Task<Void, Never>?
+    private var preloadRead: (videoId: String, generation: Int64, revision: Int64)?
+
     /// The engine's one outside dependency that the trigger tests replace: the stream load that
     /// both the FEAT-49 preload and `beginSearch()` issue. `.live` is the shared repository.
     /// (Tier 2 note: a warmup-aware loader slots in here; keep the request key stable.)
@@ -202,10 +220,17 @@ final class NextEpisodeEngine: ObservableObject {
         var furtherSources: @MainActor (_ settings: PlayerSettingsUiState?) -> Int = { settings in
             Int(PlayerSourceFallback.shared.furtherSources(settings: settings, entry: .nextEpisode))
         }
+        /// The search's subtitle prefetch for the next episode (tests replace it with a no-op).
+        var prefetchSubtitles: @MainActor (_ type: String, _ videoId: String) -> Void = { type, videoId in
+            SubtitleRepository.shared.fetchAddonSubtitles(type: type, videoId: videoId)
+        }
+        /// Scope identity W3a (spec 9.2.6, P21g): the request-scoped add-on check. nil = no check
+        /// (the loads go out at once, as before W3a); `.live` sets the SharedCore seams.
+        var addonRequest: AddonRequestSeams?
 
         /// `nonisolated` so the init's default argument can be read off the main actor without a warning.
         nonisolated static var live: Hooks {
-            Hooks(loadStreams: { type, videoId, season, episode in
+            var hooks = Hooks(loadStreams: { type, videoId, season, episode in
                 PlayerStreamsRepository.shared.loadEpisodeStreams(
                     type: type,
                     videoId: videoId,
@@ -214,6 +239,8 @@ final class NextEpisodeEngine: ObservableObject {
                     forceRefresh: false
                 )
             })
+            hooks.addonRequest = .live
+            return hooks
         }
     }
 
@@ -472,6 +499,7 @@ final class NextEpisodeEngine: ObservableObject {
         cancelSourceLoad()
         if preloaded && !triggered {
             preloaded = false
+            endPreloadRequest()
             print("[UpNext] preload invalidated by the source list — will re-issue")
         }
     }
@@ -628,6 +656,8 @@ final class NextEpisodeEngine: ObservableObject {
         settingsWatcher = nil
         panelWatch?.cancel()
         panelWatch = nil
+        endSourceListRequest()
+        endPreloadRequest()
         sourcesWatcher?.cancel()
         sourcesWatcher = nil
         sourceListOwnsFlow = false
@@ -715,24 +745,47 @@ final class NextEpisodeEngine: ObservableObject {
 
         // The first emission may be the cleared-state replay (empty, not loading) — don't let it
         // end the loading phase before the load has actually produced anything.
-        var sawActivity = false
+        sourceListSawActivity = false
+        // W3a: the list takes the flow; a preload still waiting for its settle would clobber it.
+        endPreloadRequest()
         sourcesWatcher = hooks.watchStreams { [weak self] state in
             guard let self, generation == self.sourceLoadGeneration else { return }
+            // W3a: while the request waits for its settle (the one reload included), nothing it
+            // shows comes from the flow.
+            if self.hooks.addonRequest != nil, self.sourceListRequest.phase != .loading,
+               self.sourceListRequest.phase != .finished(.loaded) { return }
             self.sources = self.listableStreams(state.groups)
-            if state.isAnyLoading || !state.groups.isEmpty { sawActivity = true }
-            if sawActivity, !state.isAnyLoading {
+            if state.isAnyLoading || !state.groups.isEmpty { self.sourceListSawActivity = true }
+            if self.sourceListSawActivity, !state.isAnyLoading, self.sourcesLoading {
+                // The list's completion point (W3a: its settling).
+                guard self.sourceListResultStands(generation: generation) else { return }
                 self.sourcesLoading = false
                 self.sourceListSettled = !self.sources.isEmpty
                 self.sourcesDeadlineTask?.cancel()
                 self.sourcesDeadlineTask = nil
             }
         }
+
+        guard let seams = hooks.addonRequest else {
+            issueSourceListLoad(generation: generation)
+            return
+        }
+        sourceListRequestTask?.cancel()
+        let id = sourceListRequest.begin(token: seams.currentToken())
+        awaitSourceListSettle(id, seams: seams, generation: generation)
+    }
+
+    /// The list's deadline and its load (`loadSources`; W3a: after its settle, and once more for
+    /// the one reload).
+    private func issueSourceListLoad(generation: Int) {
         sourcesDeadlineTask?.cancel()
         let deadline = hooks.sourceListDeadline
         sourcesDeadlineTask = Task { [weak self] in
             await deadline()
             guard let self, !Task.isCancelled, generation == self.sourceLoadGeneration,
                   self.sourcesLoading else { return }
+            // The list's other completion point (W3a: its deadline).
+            guard self.sourceListResultStands(generation: generation) else { return }
             self.sourcesLoading = false
             self.sourceListSettled = !self.sources.isEmpty
             print("[UpNext] source list deadline: \(self.sources.count) rows, add-ons still loading — stopped waiting")
@@ -746,6 +799,66 @@ final class NextEpisodeEngine: ObservableObject {
         )
     }
 
+    private func awaitSourceListSettle(_ id: UUID, seams: AddonRequestSeams, generation: Int) {
+        let token = sourceListRequest.token(of: id) ?? nil
+        let settle = seams.awaitSettle
+        sourceListRequestTask = Task { @MainActor [weak self] in
+            let result = await settle(token)
+            self?.handleSourceListRequest(.settle(Task.isCancelled ? .cancelled : result), id, generation: generation)
+        }
+    }
+
+    /// Every event of the source list's request; the tracker drops one for a request that is not
+    /// the current one (left with `cancelSourceLoad`, superseded by a new `loadSources`).
+    private func handleSourceListRequest(_ event: StreamRequestEvent, _ id: UUID, generation: Int) {
+        guard let seams = hooks.addonRequest else { return }
+        switch sourceListRequest.handle(event, requestId: id) {
+        case .ignore:
+            return
+        case .awaitSettle:
+            print("[UpNext] source list: add-on list changed — one reload")
+            sourcesDeadlineTask?.cancel()
+            sourcesDeadlineTask = nil
+            sources = []
+            sourceListSawActivity = false
+            awaitSourceListSettle(id, seams: seams, generation: generation)
+        case let .load(retry):
+            guard generation == sourceLoadGeneration else { return }
+            if retry { hooks.clearStreams() }
+            issueSourceListLoad(generation: generation)
+        case let .check(g, r):
+            let token = sourceListRequest.token(of: id) ?? nil
+            handleSourceListRequest(.check(seams.check(token, g, r)), id, generation: generation)
+        case .finish(.loaded):
+            return
+        case let .finish(outcome):
+            // Silent (identity changed) and failed ("nothing found") both leave an empty, settled-off
+            // list: "No alternate sources found yet." for the failure, and nothing more for either.
+            print("[UpNext] source list ended: \(outcome)")
+            sourcesDeadlineTask?.cancel()
+            sourcesDeadlineTask = nil
+            sources = []
+            sourcesLoading = false
+            sourceListSettled = false
+        }
+    }
+
+    /// The source list's completion point: true when its result stands. Without the W3a seams the
+    /// result always stands (as before); with them, a request that is not current reports nothing.
+    private func sourceListResultStands(generation: Int) -> Bool {
+        guard hooks.addonRequest != nil else { return true }
+        guard let id = sourceListRequest.currentId else { return false }
+        if sourceListRequest.phase == .finished(.loaded) { return true }
+        handleSourceListRequest(.completed, id, generation: generation)
+        return sourceListRequest.isCurrent(id) && sourceListRequest.phase == .finished(.loaded)
+    }
+
+    private func endSourceListRequest() {
+        sourceListRequestTask?.cancel()
+        sourceListRequestTask = nil
+        sourceListRequest.cancel()
+    }
+
     /// Bumps `sourceSwitchGeneration` (a resolve that lands later is dropped) and cancels the
     /// ytId resolve in flight, if any (review r2 P3-3).
     private func supersedeSourceSwitch() {
@@ -755,6 +868,7 @@ final class NextEpisodeEngine: ObservableObject {
     }
 
     private func cancelSourceLoad() {
+        endSourceListRequest()
         sourceLoadGeneration += 1
         searchGeneration += 1
         sourcesWatcher?.cancel()
@@ -773,6 +887,7 @@ final class NextEpisodeEngine: ObservableObject {
     /// every later emission, so the preload's next-episode streams never land in the list.
     private func releaseIdleSourceList() {
         guard sourceListOwnsFlow else { return }
+        endSourceListRequest()
         sourceLoadGeneration += 1
         sourcesWatcher?.cancel()
         sourcesWatcher = nil
@@ -935,6 +1050,7 @@ final class NextEpisodeEngine: ObservableObject {
     }
 
     private func tearDownSearch() {
+        endSearchRequest()
         endResolveWalk()
         endPickWatch()
         searchFromOfflineCard = false
@@ -959,6 +1075,7 @@ final class NextEpisodeEngine: ObservableObject {
         // shared session (W4, a replay of what already arrived, then the rest), so nothing here
         // relies on a fresh fetch. `preloaded` gates only the FEAT-49 preload trigger.
         preloaded = false
+        endPreloadRequest()
         if listWasLive { cancelSourceLoad() }
         searchEnded(listWiped: listWasLive)
     }
@@ -1011,6 +1128,7 @@ final class NextEpisodeEngine: ObservableObject {
                 holdUntilSec: holdUntilSec, endOfFileSlack: Self.endOfFileSlack
             ) {
                 preloaded = false
+                endPreloadRequest()
                 if sourcesHeldForPreload {
                     sourcesHeldForPreload = false
                     sourcesBlockedBySearch = false
@@ -1066,7 +1184,35 @@ final class NextEpisodeEngine: ObservableObject {
         preloaded = true
         let videoId = Self.episodeVideoId(metaId: context.parentMetaId, episode: next)
         print("[UpNext] preload begin — \(videoId) lead=\(Int(leadSec))s pos=\(Int(positionSec))/\(Int(durationSec))s")
-        hooks.loadStreams(context.contentType, videoId, next.season, next.episode)
+        guard let seams = hooks.addonRequest else {
+            hooks.loadStreams(context.contentType, videoId, next.season, next.episode)
+            return
+        }
+        // W3a: the preload waits for the settle under its own token, then loads; a search for the
+        // same episode is checked against the read it made (`preloadRead`).
+        endPreloadRequest()
+        let id = preloadRequest.begin(token: seams.currentToken())
+        let token = preloadRequest.token(of: id) ?? nil
+        let settle = seams.awaitSettle
+        let type = context.contentType
+        preloadRequestTask = Task { @MainActor [weak self] in
+            let result = await settle(token)
+            guard let self else { return }
+            let action = self.preloadRequest.handle(.settle(Task.isCancelled ? .cancelled : result), requestId: id)
+            guard case .load = action, case let .settled(g, r) = result else {
+                if action != .ignore { print("[UpNext] preload skipped: \(action)") }
+                return
+            }
+            self.preloadRead = (videoId, g, r)
+            self.hooks.loadStreams(type, videoId, next.season, next.episode)
+        }
+    }
+
+    private func endPreloadRequest() {
+        preloadRequestTask?.cancel()
+        preloadRequestTask = nil
+        preloadRequest.cancel()
+        preloadRead = nil
     }
 
     // MARK: - #2150 rider: autoplay at end of file after a dismissed card
@@ -1253,11 +1399,110 @@ final class NextEpisodeEngine: ObservableObject {
 
         let videoId = Self.episodeVideoId(metaId: context.parentMetaId, episode: next)
         print("[UpNext] search begin — \(videoId) s\(next.season?.stringValue ?? "?")e\(next.episode?.stringValue ?? "?") preloaded=\(preloaded)")
-        hooks.loadStreams(context.contentType, videoId, next.season, next.episode)
         // Prefetch the next episode's addon subtitles alongside the stream search — the current
         // session already side-loaded/baked its own subs, and the rebuilt player's fetch call
         // deduplicates against this one.
-        SubtitleRepository.shared.fetchAddonSubtitles(type: context.contentType, videoId: videoId)
+        hooks.prefetchSubtitles(context.contentType, videoId)
+        guard let seams = hooks.addonRequest else {
+            issueSearchLoad(videoId: videoId, next: next, settings: settings)
+            return
+        }
+        // W3a (spec 9.2.6): the search owns the flow while it waits for the settle (a source list
+        // asked for now is deferred, as during the search itself). A preload still waiting is
+        // superseded; one that loaded stays in `preloadRead` for the hand-over.
+        preloadRequestTask?.cancel()
+        preloadRequestTask = nil
+        preloadRequest.cancel()
+        searchOwnsFlow = true
+        searchVideoId = videoId
+        searchRequestTask?.cancel()
+        let id = searchRequest.begin(token: seams.currentToken())
+        awaitSearchSettle(id, seams: seams)
+    }
+
+    private func awaitSearchSettle(_ id: UUID, seams: AddonRequestSeams) {
+        let token = searchRequest.token(of: id) ?? nil
+        let settle = seams.awaitSettle
+        searchRequestTask = Task { @MainActor [weak self] in
+            let result = await settle(token)
+            self?.handleSearchRequest(.settle(Task.isCancelled ? .cancelled : result), id)
+        }
+    }
+
+    /// Every event of the search's request; the tracker drops one for a request that is not the
+    /// current one (torn down by cancel, Menu, a jump, `stop()`, or superseded by a new search).
+    private func handleSearchRequest(_ event: StreamRequestEvent, _ id: UUID) {
+        guard let seams = hooks.addonRequest else { return }
+        switch searchRequest.handle(event, requestId: id) {
+        case .ignore, .finish(.loaded):
+            return
+        case .awaitSettle:
+            // The one reload: drop what this request saw, keep the card on "Finding source…".
+            print("[UpNext] search: add-on list changed — one reload")
+            searchGeneration += 1
+            streamsWatcher?.cancel()
+            streamsWatcher = nil
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            latestStreamsState = nil
+            searchOwnsFlow = true
+            awaitSearchSettle(id, seams: seams)
+        case let .load(retry):
+            guard let next = nextVideo, let settings, let videoId = searchVideoId else { return }
+            if retry {
+                // A fresh read: the repository would otherwise replay the request it already serves.
+                hooks.clearStreams()
+            }
+            issueSearchLoad(videoId: videoId, next: next, settings: settings)
+            if !retry, let read = preloadRead, read.videoId == videoId {
+                // The repository replays the preload's results for this episode: check THAT read.
+                searchRequest.rebase(generation: read.generation, revision: read.revision, requestId: id)
+            }
+        case let .check(g, r):
+            let token = searchRequest.token(of: id) ?? nil
+            handleSearchRequest(.check(seams.check(token, g, r)), id)
+        case .finish(.silent):
+            endSearchSilently()
+        case .finish(.failed):
+            print("[UpNext] search: add-on list never settled for this request — nothing found")
+            concludeWithoutStream()
+        }
+    }
+
+    /// The search's completion point (spec 9.2.6: its list settling or its deadline), reached by
+    /// every terminal of the search (a pick, "no stream"). True when the result stands. Without the
+    /// W3a seams it always stands (as before); with them, a search with no current request — torn
+    /// down or superseded — reports nothing.
+    private func searchResultStands() -> Bool {
+        guard hooks.addonRequest != nil else { return true }
+        guard let id = searchRequest.currentId else { return false }
+        if searchRequest.phase == .finished(.loaded) { return true }
+        handleSearchRequest(.completed, id)
+        return searchRequest.isCurrent(id) && searchRequest.phase == .finished(.loaded)
+    }
+
+    /// Identity changed under the search: its existing abandonment (the open choice is reported
+    /// abandoned), no card, no "no stream" toast.
+    private func endSearchSilently() {
+        print("[UpNext] search: identity changed — ended without a card")
+        abandonViewerChoice("the identity changed", onlyUpNext: true)
+        immediatePlay = false
+        selectedStream = nil
+        phase = .hidden
+        tearDownSearch()
+    }
+
+    private func endSearchRequest() {
+        searchRequestTask?.cancel()
+        searchRequestTask = nil
+        searchRequest.cancel()
+        searchVideoId = nil
+    }
+
+    /// The search's load, watcher and deadlines (`beginSearch`; W3a: after its settle, and once
+    /// more for the one reload).
+    private func issueSearchLoad(videoId: String, next: MetaVideo, settings: PlayerSettingsUiState) {
+        hooks.loadStreams(context.contentType, videoId, next.season, next.episode)
 
         installSearchWatcher()
 
@@ -1422,6 +1667,18 @@ final class NextEpisodeEngine: ObservableObject {
     /// Tests only (r2 P3): `jumpToEpisode` without its `settings` guard. `beginSearch()` still
     /// returns early (nil settings), so the search itself is not started.
     func jumpForTesting(to episode: MetaVideo) { performJump(to: episode) }
+
+    /// Tests only (W3a): the settings `prime()` would watch, so `beginSearch()` runs.
+    func configureSettingsForTesting(_ value: PlayerSettingsUiState) { settings = value }
+
+    /// Tests only (W3a): the FEAT-49 preload for the current next episode.
+    func preloadForTesting() { preloadNextEpisodeStreams(positionSec: 0, durationSec: 0, leadSec: 0) }
+
+    /// Tests only (W3a): the request waits in flight, to await their landing.
+    var searchRequestTaskForTesting: Task<Void, Never>? { searchRequestTask }
+    var sourceListRequestTaskForTesting: Task<Void, Never>? { sourceListRequestTask }
+    var preloadRequestTaskForTesting: Task<Void, Never>? { preloadRequestTask }
+    var searchRequestPhaseForTesting: StreamRequestPhase? { searchRequest.phase }
 
     /// Tests only (BUG-229): `prime()`'s episode half, without the settings watcher.
     func primeEpisodesForTesting() {
@@ -1920,6 +2177,9 @@ final class NextEpisodeEngine: ObservableObject {
     }
 
     private func didSelect(_ stream: StreamItem) {
+        guard selectedStream == nil, !cancelled, nextVideo != nil else { return }
+        // W3a: a pick is the search's completion point; it stands only after the request check.
+        guard searchResultStands() else { return }
         guard selectedStream == nil, !cancelled, let next = nextVideo else { return }
         print("[UpNext] selected — \(stream.addonName): \(stream.streamLabel)")
         selectedStream = stream
@@ -1973,6 +2233,14 @@ final class NextEpisodeEngine: ObservableObject {
     }
 
     private func finishWithoutStream() {
+        guard selectedStream == nil, !cancelled else { return }
+        // W3a: "no stream" is the search's completion point too (never a false "no add-ons").
+        guard searchResultStands() else { return }
+        concludeWithoutStream()
+    }
+
+    /// The "nothing found" completion (Up Next not armed): the toast, or back to the offline card.
+    private func concludeWithoutStream() {
         guard selectedStream == nil, !cancelled else { return }
         endPickWatch()
         timeoutTask?.cancel()

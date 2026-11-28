@@ -1,0 +1,312 @@
+import XCTest
+import SharedCore
+@testable import NuvioTV
+
+/// Scope identity W3a (spec 9.2.6 "Request-scoped check (Swift)", P21g invariant; 9.2.10 and
+/// 9.2.11): Up Next's request records (the search, the in-player source list, the FEAT-49
+/// preload). Every path is terminal: as today, its existing abandonment with no card
+/// (identity changed), or the existing "nothing found"; only while it is the current request.
+@MainActor
+final class NextEpisodeAutoPlayRequestTests: XCTestCase {
+
+    private final class Recorder {
+        var loads: [String] = []
+        var clears = 0
+        var callbacks: [(StreamsUiState) -> Void] = []
+        var played: [PlaybackContext] = []
+        var choices: [UUID] = []
+        var abandoned: [UUID] = []
+        /// The source list's deadline, released by the test.
+        var deadlines: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private var owner: AddonRequestTestOwner!
+    private var recorder: Recorder!
+
+    override func setUp() async throws {
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+    }
+
+    private func makeEngine(controlledDeadline: Bool = false) -> NextEpisodeEngine {
+        let recorder = recorder!
+        var hooks = NextEpisodeEngine.Hooks(loadStreams: { _, videoId, _, _ in recorder.loads.append(videoId) },
+                                            networkSatisfied: { true },
+                                            clearStreams: { recorder.clears += 1 },
+                                            watchStreams: { callback in recorder.callbacks.append(callback); return nil })
+        hooks.addonRequest = owner.seams
+        hooks.prefetchSubtitles = { _, _ in }
+        if controlledDeadline {
+            hooks.sourceListDeadline = { await withCheckedContinuation { recorder.deadlines.append($0) } }
+        }
+        let engine = NextEpisodeEngine(context: NextEpisodeRequestFixtures.context(),
+                                       onPlayNext: { recorder.played.append($0) }, hooks: hooks,
+                                       onViewerChoice: { recorder.choices.append($0) },
+                                       onViewerChoiceAbandoned: { recorder.abandoned.append($0) })
+        engine.configureForTesting(nextVideo: NextEpisodeRequestFixtures.episode(1, 2),
+                                   trigger: NextEpisodeRequestFixtures.trigger)
+        if let settings = PlayerSettingsRepository.shared.uiState.value_ as? PlayerSettingsUiState {
+            engine.configureSettingsForTesting(settings)
+        }
+        return engine
+    }
+
+    override func tearDown() async throws {
+        recorder.deadlines.forEach { $0.resume() }
+        recorder.deadlines = []
+    }
+
+    private func state(loading: Bool = false, reason: StreamsEmptyStateReason? = nil) -> StreamsUiState {
+        StreamsUiState(
+            requestToken: "t", groups: [], activeAddonIds: [], installedAddonIds: [], selectedFilter: nil,
+            isAnyLoading: loading, emptyStateReason: reason, autoPlayStream: nil, autoPlayCandidates: [],
+            isDirectAutoPlayFlow: false, showDirectAutoPlayOverlay: false, overlayMessage: nil)
+    }
+
+    private var noAddons: StreamsUiState { state(reason: .noaddonsinstalled) }
+
+    private func settleSearch(_ engine: NextEpisodeEngine, _ result: AddonSettleResult? = nil) async {
+        let task = engine.searchRequestTaskForTesting
+        if let result { owner.resolve(result) } else { owner.settle() }
+        await task?.value
+    }
+
+    private func settleList(_ engine: NextEpisodeEngine, _ result: AddonSettleResult? = nil) async {
+        let task = engine.sourceListRequestTaskForTesting
+        if let result { owner.resolve(result) } else { owner.settle() }
+        await task?.value
+    }
+
+    /// The latest watcher's callback (the search's or the list's).
+    private func emit(_ state: StreamsUiState) { recorder.callbacks.last?(state) }
+
+    private func jump(_ engine: NextEpisodeEngine, episode: Int32 = 2) {
+        engine.jumpForTesting(to: NextEpisodeRequestFixtures.episode(1, episode))
+    }
+
+    // MARK: - 9.2.11: the requestId check on every terminal callback
+
+    /// The search: a left (Menu / cancel) or superseded (a second jump) search's settle results
+    /// (settled, timed out, identity changed), its completion and its deadline report nothing; the
+    /// source list: a left list's settle and deadline report nothing. Break: skip the `requestId`
+    /// check in `StreamRequestTracker.handle` → the superseded search's late "timed out" ends the
+    /// new one on the "no stream" card.
+    func testEveryTerminalChecksRequestId() async {
+        // (1) Search left while settling, for each settle result.
+        for late in [AddonSettleResult.timedOut, .identityChanged, .settled(generation: 1, revision: 0)] {
+            owner = AddonRequestTestOwner()
+            recorder = Recorder()
+            let engine = makeEngine()
+            jump(engine)
+            XCTAssertEqual(engine.phase, .searching)
+            let task = engine.searchRequestTaskForTesting
+            await drainMainActor()
+            engine.cancel()
+            owner.resolve(late)
+            await task?.value
+            XCTAssertEqual(engine.phase, .hidden, "\(late): a left search showed a card")
+            XCTAssertEqual(recorder.loads, [], "\(late): a left search loaded")
+            XCTAssertEqual(recorder.abandoned.count, 1, "\(late): abandoned once, by the cancel itself")
+            engine.stop()
+        }
+
+        // (2) Search superseded while settling (a second jump): the first one's result is dropped.
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        var engine = makeEngine()
+        jump(engine, episode: 2)
+        let first = engine.searchRequestTaskForTesting
+        await drainMainActor()
+        jump(engine, episode: 3)
+        owner.resolve(.timedOut)
+        await first?.value
+        XCTAssertEqual(engine.phase, .searching, "the superseded search ended the new one")
+        await settleSearch(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:3"])
+        engine.stop()
+
+        // (3) Search left after loading: its late completion (an emission, the hard deadline's
+        // "no stream") reports nothing.
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        engine = makeEngine()
+        jump(engine)
+        await settleSearch(engine)
+        let staleCallback = recorder.callbacks.last
+        engine.cancel()
+        staleCallback?(noAddons)
+        XCTAssertEqual(owner.checks.count, 0, "a left search's completion was checked")
+        XCTAssertEqual(engine.phase, .hidden)
+        engine.stop()
+
+        // (4) Source list left while settling and while loading (its deadline).
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        var listTask = engine.sourceListRequestTaskForTesting
+        await drainMainActor()
+        engine.stop()
+        owner.resolve(.timedOut)
+        await listTask?.value
+        XCTAssertTrue(engine.sourcesLoading, "a left list reported \"nothing found\"")
+        XCTAssertEqual(recorder.loads, [])
+
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        listTask = engine.sourceListRequestTaskForTesting
+        owner.settle()
+        await listTask?.value
+        XCTAssertEqual(recorder.loads, ["tt1:1:1"])
+        await drainMainActor()
+        engine.stop()
+        recorder.deadlines.forEach { $0.resume() }   // the left list's deadline passes
+        recorder.deadlines = []
+        await drainMainActor()
+        XCTAssertEqual(owner.checks.count, 0, "a left list's deadline was checked")
+    }
+
+    // MARK: - 9.2.10 "Swift request check"
+
+    /// IdentityChanged (at settle, or from the check): the existing abandonment, no card.
+    /// Break (completion reason): return a Boolean (IdentityChanged read as Changed) → the stale
+    /// token reloads instead of abandoning.
+    func testIdentityChangedAbandonsWithoutACard() async {
+        var engine = makeEngine()
+        jump(engine)
+        await settleSearch(engine, .identityChanged)
+        XCTAssertEqual(engine.phase, .hidden, "no card")
+        XCTAssertEqual(recorder.abandoned, recorder.choices, "the jump is reported abandoned")
+        XCTAssertEqual(recorder.loads, [])
+        XCTAssertTrue(recorder.played.isEmpty)
+        engine.stop()
+
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        engine = makeEngine()
+        jump(engine)
+        await settleSearch(engine)
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        emit(noAddons)
+        XCTAssertEqual(engine.phase, .hidden, "no \"no stream\" card for a stale token")
+        XCTAssertEqual(recorder.abandoned, recorder.choices)
+        XCTAssertEqual(recorder.loads, ["tt1:1:2"], "no reload for a stale token")
+        XCTAssertEqual(owner.pendingSettles, 0)
+        engine.stop()
+    }
+
+    /// TimedOut at settle: the existing "nothing found" (the no-stream card; Up Next not armed).
+    /// Break: route TimedOut to the silent finish → no "nothing found".
+    func testTimedOutIsNothingFound() async {
+        let engine = makeEngine()
+        jump(engine)
+        await settleSearch(engine, .timedOut)
+        XCTAssertEqual(engine.phase, .noStream)
+        XCTAssertEqual(recorder.loads, [])
+        XCTAssertTrue(recorder.played.isEmpty)
+        engine.stop()
+    }
+
+    /// Changed twice: one reload (a fresh read: the flow is cleared first), then "nothing found".
+    /// Break: ignore `retried` → a second reload, the card stays on "Finding source…".
+    func testChangedTwiceIsNothingFound() async {
+        let engine = makeEngine()
+        jump(engine)
+        await settleSearch(engine)
+        owner.generation = 2
+        let clearsBefore = recorder.clears
+        emit(noAddons)
+        XCTAssertEqual(engine.phase, .searching, "the first Changed keeps searching")
+        await settleSearch(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:2", "tt1:1:2"])
+        XCTAssertEqual(recorder.clears, clearsBefore + 1, "the reload reads afresh")
+        owner.generation = 3
+        emit(noAddons)
+        XCTAssertEqual(engine.phase, .noStream)
+        XCTAssertEqual(recorder.loads.count, 2, "one reload in total")
+        engine.stop()
+    }
+
+    /// A drift between settle and the reads: one reload, then the result at the request's own
+    /// generation stands (here a genuinely empty list: the no-stream card, never earlier).
+    func testDriftReloadsOnceThenTheResultStands() async {
+        let engine = makeEngine()
+        jump(engine)
+        await settleSearch(engine)
+        owner.generation = 2
+        emit(noAddons)
+        XCTAssertEqual(engine.phase, .searching)
+        await settleSearch(engine)
+        emit(state(loading: true))
+        emit(noAddons)
+        XCTAssertEqual(engine.phase, .noStream)
+        XCTAssertEqual(owner.checks.map(\.generation), [1, 2])
+        engine.stop()
+    }
+
+    /// The FEAT-49 preload's read is what a later search for the same episode replays (the
+    /// repository's request-key dedupe): the search is checked at the PRELOAD's generation and
+    /// revision, so a preload that read the list before a change is reloaded once, afresh.
+    func testSearchReplayingAPreloadIsCheckedAtThePreloadsRead() async {
+        let engine = makeEngine()
+        engine.preloadForTesting()
+        let preload = engine.preloadRequestTaskForTesting
+        owner.settle()                                     // the preload reads at (1, 0)
+        await preload?.value
+        XCTAssertEqual(recorder.loads, ["tt1:1:2"])
+        owner.generation = 2                               // the list changed since
+        engine.onProgress(positionSec: 2399, durationSec: 2400)   // the threshold: the search
+        XCTAssertEqual(engine.phase, .searching)
+        await settleSearch(engine)                         // settles at (2, 0)
+        XCTAssertEqual(recorder.loads.count, 2)
+        emit(noAddons)                                     // the replayed preload result
+        XCTAssertEqual(owner.checks.map(\.generation), [1], "checked at the preload's read")
+        XCTAssertEqual(engine.phase, .searching, "the stale replay never shows \"no stream\"")
+        await settleSearch(engine)
+        XCTAssertEqual(recorder.loads.count, 3)
+        engine.stop()
+    }
+
+    /// The in-player source list: a `Changed` at its completion (its deadline here) is one reload;
+    /// identity changed ends it silently; timed out is "No alternate sources found yet.".
+    func testSourceListOutcomes() async {
+        // Changed → one reload, then the result stands.
+        var engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        await settleList(engine)
+        owner.generation = 2
+        emit(state(loading: true))
+        emit(noAddons)                                     // settled: the completion point
+        XCTAssertTrue(engine.sourcesLoading, "a Changed keeps the list loading")
+        await settleList(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:1", "tt1:1:1"])
+        emit(state(loading: true))
+        emit(noAddons)
+        XCTAssertFalse(engine.sourcesLoading)
+        XCTAssertEqual(owner.checks.map(\.generation), [1, 2])
+        engine.stop()
+
+        // TimedOut → "nothing found" (empty, not loading).
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        await settleList(engine, .timedOut)
+        XCTAssertFalse(engine.sourcesLoading)
+        XCTAssertTrue(engine.sources.isEmpty)
+        XCTAssertEqual(recorder.loads, [])
+        engine.stop()
+
+        // IdentityChanged → ends silently.
+        owner = AddonRequestTestOwner()
+        recorder = Recorder()
+        engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        await settleList(engine, .identityChanged)
+        XCTAssertFalse(engine.sourcesLoading)
+        XCTAssertEqual(recorder.loads, [])
+        engine.stop()
+    }
+}
