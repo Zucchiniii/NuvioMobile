@@ -4539,7 +4539,7 @@ struct MPVPlayerScreen: View {
     /// Sources pick, episode jump, Play Next), before any resolve. Read once, when the engine is made.
     var onViewerChoice: ((UUID) -> Void)? = nil
     /// Review r2: that choice will not reach the screen (same id).
-    var onViewerChoiceAbandoned: ((UUID) -> Void)? = nil
+    var onViewerChoiceAbandoned: ViewerChoiceEndHandler? = nil
     /// spec-mpv-return: see `MPVTVPlayerViewController.returnHandoff` (read once, when the controller is made).
     var returnHandoff: PlayerReturnHandoff? = nil
     var displayLease: DisplayCriteriaLease? = nil
@@ -4591,7 +4591,7 @@ struct MPVPlayerScreen: View {
          startupLimitSec: Double? = nil,
          onPlaybackStarted: (() -> Void)? = nil,
          onViewerChoice: ((UUID) -> Void)? = nil,
-         onViewerChoiceAbandoned: ((UUID) -> Void)? = nil,
+         onViewerChoiceAbandoned: ViewerChoiceEndHandler? = nil,
          returnHandoff: PlayerReturnHandoff? = nil,
          displayLease: DisplayCriteriaLease? = nil,
          leaseToken: Int = 0,

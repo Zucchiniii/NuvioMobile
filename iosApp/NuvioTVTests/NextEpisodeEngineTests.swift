@@ -45,6 +45,8 @@ final class NextEpisodeEngineTests: XCTestCase {
         var viewerChoices = 0
         var choiceIds: [UUID] = []
         var abandoned: [UUID] = []
+        /// Focused check 2, finding 1: how each reported choice ended, in order.
+        var ends: [ViewerChoiceEnd] = []
     }
 
     private func makeContext(episodes: [MetaVideo] = []) -> PlaybackContext {
@@ -247,7 +249,7 @@ final class NextEpisodeEngineTests: XCTestCase {
         }
         let engine = NextEpisodeEngine(context: makeContext(), onPlayNext: { recorder.played.append($0) }, hooks: hooks,
                                        onViewerChoice: { id in recorder.viewerChoices += 1; recorder.choiceIds.append(id) },
-                                       onViewerChoiceAbandoned: { id in recorder.abandoned.append(id) })
+                                       onViewerChoiceAbandoned: { id, end in recorder.abandoned.append(id); recorder.ends.append(end) })
         engine.configureForTesting(nextVideo: episode(season: 1, episode: 2), trigger: trigger)
         return engine
     }

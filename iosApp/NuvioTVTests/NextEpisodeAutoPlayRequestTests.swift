@@ -16,6 +16,8 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         var played: [PlaybackContext] = []
         var choices: [UUID] = []
         var abandoned: [UUID] = []
+        /// Focused check 2, finding 1: how each reported choice ended, in order.
+        var ends: [ViewerChoiceEnd] = []
         /// The source list's deadline, released by the test.
         var deadlines: [CheckedContinuation<Void, Never>] = []
     }
@@ -28,7 +30,7 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         recorder = Recorder()
     }
 
-    private func makeEngine(controlledDeadline: Bool = false,
+    private func makeEngine(controlledDeadline: Bool = false, resolvesThroughDebrid: Bool = false,
                             resolveDebrid: (@MainActor (StreamItem, KotlinInt?, KotlinInt?) async throws -> DirectDebridPlayableResult)? = nil)
         -> NextEpisodeEngine {
         let recorder = recorder!
@@ -38,6 +40,7 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
                                             watchStreams: { callback in recorder.callbacks.append(callback); return nil })
         hooks.addonRequest = owner.seams
         if let resolveDebrid { hooks.resolveDebrid = resolveDebrid }
+        if resolvesThroughDebrid { hooks.resolvesThroughDebrid = { _ in true } }
         hooks.rememberFailedLink = { _, _, _, _ in }
         hooks.furtherSources = { _ in 3 }
         hooks.prefetchSubtitles = { _, _ in }
@@ -47,7 +50,7 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         let engine = NextEpisodeEngine(context: NextEpisodeRequestFixtures.context(),
                                        onPlayNext: { recorder.played.append($0) }, hooks: hooks,
                                        onViewerChoice: { recorder.choices.append($0) },
-                                       onViewerChoiceAbandoned: { recorder.abandoned.append($0) })
+                                       onViewerChoiceAbandoned: { id, end in recorder.abandoned.append(id); recorder.ends.append(end) })
         engine.configureForTesting(nextVideo: NextEpisodeRequestFixtures.episode(1, 2),
                                    trigger: NextEpisodeRequestFixtures.trigger)
         if let settings = PlayerSettingsRepository.shared.uiState.value_ as? PlayerSettingsUiState {
@@ -184,6 +187,7 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         await settleSearch(engine, .identityChanged)
         XCTAssertEqual(engine.phase, .hidden, "no card")
         XCTAssertEqual(recorder.abandoned, recorder.choices, "the jump is reported abandoned")
+        XCTAssertEqual(recorder.ends, [.withdrawn], "focused check 2 #1: withdrawn, nothing replayed")
         XCTAssertEqual(recorder.loads, [])
         XCTAssertTrue(recorder.played.isEmpty)
         engine.stop()
@@ -525,6 +529,7 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         XCTAssertTrue(recorder.played.isEmpty)
         XCTAssertEqual(engine.phase, .hidden)
         XCTAssertEqual(recorder.abandoned, recorder.choices, "the Play Next choice is reported abandoned")
+        XCTAssertEqual(recorder.ends, [.withdrawn], "focused check 2 #1: withdrawn, nothing replayed")
         XCTAssertEqual(owner.pendingSettles, 0)
         engine.stop()
     }
@@ -602,6 +607,65 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         XCTAssertEqual(recorder.played.count, 1)
         XCTAssertEqual(NextEpisodeEngine.consecutiveAutoPlays, 1)
         NextEpisodeEngine.consecutiveAutoPlays = 0
+        engine.stop()
+    }
+
+    // MARK: - Focused check 2, finding 1: how a dropped source switch ends the viewer's choice
+
+    /// The in-player source list loading [A] at (1, 0), on an engine whose debrid resolves are the
+    /// test's (`resolve`).
+    private func sourceListWithDebrid(_ resolve: @escaping @MainActor (StreamItem, KotlinInt?, KotlinInt?) async throws -> DirectDebridPlayableResult)
+        async -> NextEpisodeEngine {
+        let engine = makeEngine(controlledDeadline: true, resolvesThroughDebrid: true, resolveDebrid: resolve)
+        engine.loadSources()
+        await settleList(engine)
+        emit(rows(["A"], loading: true))
+        XCTAssertTrue(engine.sourcesLoading)
+        return engine
+    }
+
+    /// A Sources pick resolves while the identity changes: nothing plays, and the choice ends
+    /// WITHDRAWN (the host replays nothing it held for it: no alert, no episode walk under the new
+    /// identity). Break: report `.abandoned` from the source switch's dropped branch (as before
+    /// the fix) → ends == [.abandoned].
+    func testASourceSwitchDroppedByAnIdentityChangeIsWithdrawn() async {
+        let engine = await sourceListWithDebrid { [self] _, _, _ in
+            self.owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+            return DirectDebridPlayableResult.Success(stream: self.row("R"))
+        }
+        XCTAssertTrue(engine.playSource(debridRow("aaaa")))
+        XCTAssertEqual(recorder.choices.count, 1)
+        await engine.sourceSwitchDebridTaskForTesting?.value
+        XCTAssertTrue(recorder.played.isEmpty, "the resolved link played under the new identity")
+        XCTAssertEqual(recorder.abandoned, recorder.choices, "the choice still ends (the host's pending clears)")
+        XCTAssertEqual(recorder.ends, [.withdrawn])
+        engine.stop()
+    }
+
+    /// The same with a list change: today's abandonment stands (the held failure is routed again).
+    /// Break: report `.withdrawn` for every drop → ends == [.withdrawn].
+    func testASourceSwitchDroppedByAListChangeIsAbandoned() async {
+        let engine = await sourceListWithDebrid { [self] _, _, _ in
+            self.owner.generation = 2
+            return DirectDebridPlayableResult.Success(stream: self.row("R"))
+        }
+        XCTAssertTrue(engine.playSource(debridRow("aaaa")))
+        await engine.sourceSwitchDebridTaskForTesting?.value
+        XCTAssertTrue(recorder.played.isEmpty)
+        XCTAssertEqual(recorder.abandoned, recorder.choices)
+        XCTAssertEqual(recorder.ends, [.abandoned])
+        engine.stop()
+    }
+
+    /// The normal case: the switch resolves and plays; the choice is never reported ended.
+    func testASourceSwitchThatStandsPlays() async {
+        let engine = await sourceListWithDebrid { [self] _, _, _ in
+            DirectDebridPlayableResult.Success(stream: self.row("R"))
+        }
+        XCTAssertTrue(engine.playSource(debridRow("aaaa")))
+        await engine.sourceSwitchDebridTaskForTesting?.value
+        XCTAssertEqual(recorder.played.count, 1)
+        XCTAssertTrue(recorder.abandoned.isEmpty)
         engine.stop()
     }
 }

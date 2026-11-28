@@ -127,6 +127,25 @@ struct PlayerChoiceLedger {
         return limit.map { .startupLimit(contextId: $0) }
     }
 
+    /// Focused check 2, finding 1: choice `id` ended without reaching the screen, as `end` says.
+    /// `.abandoned` is `choiceAbandoned` (the held failure or start-up limit is replayed).
+    /// `.withdrawn` (the identity changed): pending ends the same way, but nothing is replayed: a
+    /// held failure stays open, no longer held (the context's own close still applies a deferred
+    /// rejection, `contextPresented`), and a held start-up limit is void.
+    mutating func choiceEnded(_ id: UUID, _ end: ViewerChoiceEnd) -> Replay? {
+        switch end {
+        case .abandoned:
+            return choiceAbandoned(id)
+        case .withdrawn:
+            guard pendingChoice == id else { return nil }
+            pendingChoice = nil
+            gate.contextPresented()
+            heldStartupLimit = nil
+            openFailure?.held = false
+            return nil
+        }
+    }
+
     /// Finding 3: the start-up limit of `contextId` (on screen) passed. Held while a choice is
     /// pending; otherwise the host asks the walk whether another source could start.
     mutating func startupLimitReached(contextId: String) -> FailureVerdict {

@@ -46,7 +46,7 @@ struct NativePlayerScreen: View {
     /// W4 review r1: the viewer made a choice of their own in this player (see `MPVPlayerScreen`).
     var onViewerChoice: ((UUID) -> Void)? = nil
     /// Review r2: that choice will not reach the screen (same id).
-    var onViewerChoiceAbandoned: ((UUID) -> Void)? = nil
+    var onViewerChoiceAbandoned: ViewerChoiceEndHandler? = nil
 
     @StateObject private var coordinator: NativePlaybackCoordinator
     @StateObject private var moreLikeThisLoader = PostPlayMoreLikeThisLoader()
@@ -87,7 +87,7 @@ struct NativePlayerScreen: View {
          onOpenTitle: ((MetaPreview) -> Void)? = nil,
          onPlaybackStarted: (() -> Void)? = nil,
          onViewerChoice: ((UUID) -> Void)? = nil,
-         onViewerChoiceAbandoned: ((UUID) -> Void)? = nil,
+         onViewerChoiceAbandoned: ViewerChoiceEndHandler? = nil,
          onReturnTransfer: ((PlayerReturnTransfer) -> Void)? = nil) {
         self.context = context
         self.onReturnTransfer = onReturnTransfer

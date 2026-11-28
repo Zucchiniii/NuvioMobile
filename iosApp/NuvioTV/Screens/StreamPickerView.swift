@@ -99,8 +99,9 @@ struct StreamPickerView: View {
     /// BUG-174: the player closed onto something the viewer needs to see on the list (an auto walk
     /// that ended with nothing during a failover). Read once, by `handlePlayerDismissed`.
     @State private var keepListAfterPlayer = false
-    /// Review r1 (P2): an external hand-off is waiting for the add-on subtitles (D5).
-    @State private var externalHandOffInFlight = false
+    /// Review r1 (P2): an external hand-off is waiting for the add-on subtitles (D5). Focused
+    /// check 2, finding 3: claimed before the pick's ticket is made (`ExternalHandOffSlot`).
+    @State private var externalHandOff = ExternalHandOffSlot()
     /// Up Next failover: the picker for the episode whose source failed, presented once the player
     /// has closed (`pendingFailoverTarget` waits for that).
     @State private var failoverTarget: FailoverTarget?
@@ -743,9 +744,9 @@ struct StreamPickerView: View {
                 synopsis: target.context.synopsis,
                 meta: target.context.meta,
                 logoUrl: resolvedLogoUrl,
-                forceManual: target.forceManual,
+                forceManual: target.opening.forceManual,
                 startFromBeginning: false,
-                notice: String(localized: "The next episode\u{2019}s source failed. Choose one below.")
+                notice: target.opening.notice.noticeText
             )
         }
     }
@@ -768,7 +769,7 @@ struct StreamPickerView: View {
             onStartupLimitReached: { handleStartupLimit(context: ctx) },
             onPlaybackStarted: { handlePlaybackStarted(context: ctx) },
             onViewerChoice: { id in viewerChoiceBegan(id) },
-            onViewerChoiceAbandoned: { id in viewerChoiceAbandoned(id) }
+            onViewerChoiceAbandoned: { id, end in viewerChoiceEnded(id, end) }
         )
     }
 
@@ -1509,9 +1510,11 @@ struct StreamPickerView: View {
         viewerActed("source picked for an external player")
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty {
+            // Focused check 2, finding 3: the ticket is made only once the hand-off slot is
+            // claimed, so a press the slot refuses never supersedes the hand-off underway.
             openExternally(urlString: direct, stream: stream, listed: stream, playerId: playerId,
                            rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp,
-                           ticket: model.resolveTicket(.held(stamp)))
+                           ticket: { model.resolveTicket(.held(stamp)) })
             return
         }
 
@@ -1538,7 +1541,7 @@ struct StreamPickerView: View {
                 }
                 openExternally(urlString: resolvedUrl, stream: resolved, listed: stream, playerId: playerId,
                                rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp,
-                               ticket: ticket)
+                               ticket: { ticket })
             }
             return
         }
@@ -1578,7 +1581,7 @@ struct StreamPickerView: View {
                         rowKey: rowKey,
                         fallbackToInternal: fallbackToInternal,
                         requestStamp: stamp,
-                        ticket: ticket
+                        ticket: { ticket }
                     )
                     return
                 }
@@ -1626,17 +1629,26 @@ struct StreamPickerView: View {
     /// auto path always did), so coming back from the external player lands on the page the viewer
     /// started from.
     ///
-    /// Scope identity W3a review r6 #1: `ticket` is the pick's (made where the stream was picked);
-    /// the hand-off after the subtitle wait goes through it. A dropped one opens nothing, clears the
-    /// spinner and, for an auto pick, lifts the cover it held onto the list.
+    /// Scope identity W3a review r6 #1: `ticket` gives the pick's ticket; the hand-off after the
+    /// subtitle wait goes through it. A dropped one opens nothing, clears the spinner and, for an
+    /// auto pick, lifts the cover it held onto the list. Focused check 2, finding 3: `ticket` is
+    /// asked only once the one-at-a-time slot is claimed (a direct pick makes its ticket there; a
+    /// resolved one hands back the ticket made at its press), so a refused hand-off moves nothing.
     private func openExternally(urlString: String, stream: StreamItem, listed: StreamItem, playerId: String,
                                 rowKey: String? = nil, fallbackToInternal: Bool = false, autoAttempt: Int? = nil,
                                 requestStamp: StreamRequestStamp<IdentityToken?>?,
-                                ticket: StreamResolveTicket<IdentityToken?>) {
+                                ticket makeTicket: () -> StreamResolveTicket<IdentityToken?>) {
         // Review r1 (P2): one hand-off at a time. The subtitle wait makes this asynchronous, so a
         // second Select during it would otherwise open the external player twice.
-        guard !externalHandOffInFlight else { return }
-        externalHandOffInFlight = true
+        guard let ticket = externalHandOff.claim(makeTicket) else {
+            print("[StreamPicker] external hand-off refused: another one is still waiting for subtitles")
+            if autoAttempt != nil, pickerOnScreen, selected == nil {
+                // An auto pick's cover was raised for this hand-off: the list shows.
+                coverHold = false
+                focusListAfterAutoPlay()
+            }
+            return
+        }
         let spinnerKey = rowKey ?? Self.handOffRowKey
         resolvingKey = spinnerKey
         let type = type
@@ -1648,7 +1660,7 @@ struct StreamPickerView: View {
                 let arrived = await ExternalResumePolicy.awaitRuntime(isPending: { runtimeFetchPending })
                 if !arrived { print("[StreamPicker] external resume: runtime fetch still pending after the wait") }
             }
-            externalHandOffInFlight = false
+            externalHandOff.release()
             if resolvingKey == spinnerKey { resolvingKey = nil }
             // The viewer left the picker, or something else started playing, while it waited
             // (review r6 #1: or the list the stream came from no longer stands).
@@ -1838,7 +1850,7 @@ struct StreamPickerView: View {
                 openExternally(urlString: url.absoluteString, stream: resolved, listed: candidate.stream,
                                playerId: playerId, fallbackToInternal: true, autoAttempt: attempt,
                                requestStamp: autoPlay.walkStamp,
-                               ticket: model.resolveTicket(.held(autoPlay.walkStamp)))
+                               ticket: { model.resolveTicket(.held(autoPlay.walkStamp)) })
                 return
             }
             // Set straight from the event: during a failover this swaps the open player in place.
@@ -2179,11 +2191,14 @@ struct StreamPickerView: View {
 
     /// Today's `.nextEpisodePicker` response: close the player, open the episode's own picker.
     /// Review r6 #3: `afterRequestFailure`: the walk's request ended failed (its list changed again
-    /// after its one reload, or never settled): the failure is reported by the picker's notice and
-    /// the picker opens for the viewer's own choice, never a new automatic walk with a fresh budget.
+    /// after its one reload, or never settled): the picker opens for the viewer's own choice, never
+    /// a new automatic walk with a fresh budget. Focused check 2, finding 2: and its notice reports
+    /// that lookup failure (`EpisodePickerOpening`), not the fixed "source failed" line.
     private func openEpisodePicker(for ctx: PlaybackContext, afterRequestFailure: Bool = false) {
-        let forceManual = afterRequestFailure || ctx.launchSource == .manual || !Self.firstStreamAutoPlayOn()
-        pendingFailoverTarget = FailoverTarget(context: ctx, forceManual: forceManual)
+        let opening = EpisodePickerOpening.decide(cause: afterRequestFailure ? .lookupFailed : .sourceFailed,
+                                                  launchedManually: ctx.launchSource == .manual,
+                                                  autoPlayOn: Self.firstStreamAutoPlayOn())
+        pendingFailoverTarget = FailoverTarget(context: ctx, opening: opening)
         selected = nil
     }
 
@@ -2444,9 +2459,10 @@ struct StreamPickerView: View {
     }
 
     /// Review r2/r3: the player gave up on choice `id`. Pending ends; the held failure of the
-    /// context still on screen is routed from scratch by the normal rules.
-    private func viewerChoiceAbandoned(_ id: UUID) {
-        guard let replay = ledger.choiceAbandoned(id) else { return }
+    /// context still on screen is routed from scratch by the normal rules. Focused check 2,
+    /// finding 1: a choice withdrawn by an identity change replays nothing (`choiceEnded`).
+    private func viewerChoiceEnded(_ id: UUID, _ end: ViewerChoiceEnd) {
+        guard let replay = ledger.choiceEnded(id, end) else { return }
         guard let current = selected, current.id == replay.contextId else { return }
         switch replay {
         case let .failure(open):
@@ -2657,8 +2673,9 @@ struct StreamPickerView: View {
     private struct FailoverTarget: Identifiable {
         let id = UUID()
         let context: PlaybackContext
-        /// Open on the list (auto-play off, or the failed link was the viewer's own pick).
-        let forceManual: Bool
+        /// Open on the list (auto-play off, the failed link was the viewer's own pick, or the walk's
+        /// lookup failed), and the notice it shows then.
+        let opening: EpisodePickerOpening
     }
 
     /// "Couldn't play this source": the engine's reason and the stream "Try Next Source" plays.

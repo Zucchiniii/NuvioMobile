@@ -322,6 +322,94 @@ nonisolated enum StreamResolveAcceptance: Equatable {
     case dropped(StreamActionDecision)
 }
 
+/// Focused check 2, finding 3: the picker's one external hand-off at a time (review r1 P2: the
+/// subtitle wait makes it asynchronous, so a second Select during it would open the player twice).
+/// The slot is claimed BEFORE the pick's ticket is made: a press the slot refuses makes no ticket,
+/// so it never moves the owner's generation and never supersedes the hand-off already underway
+/// (which would then fail its own ticket and neither press would open a player).
+///
+/// | slot        | claim                                  | slot after |
+/// | free        | the ticket is made once and returned   | in flight  |
+/// | in flight   | nil; the ticket is never made          | in flight  |
+nonisolated struct ExternalHandOffSlot {
+    private(set) var inFlight = false
+
+    mutating func claim<Ticket>(_ makeTicket: () -> Ticket) -> Ticket? {
+        guard !inFlight else { return nil }
+        inFlight = true
+        return makeTicket()
+    }
+
+    /// The hand-off's wait is over (it opens, falls back or is dropped next).
+    mutating func release() { inFlight = false }
+}
+
+/// Focused check 2, finding 1: how an in-player choice that will not reach the screen ends.
+nonisolated enum ViewerChoiceEnd: Equatable {
+    /// The choice failed (resolve failed, nothing found, cancelled, the list changed): the failure
+    /// it held for the source on screen is routed from scratch by the normal rules.
+    case abandoned
+    /// The identity changed under it: pending ends and nothing is replayed (no alert, no episode
+    /// walk under the new identity; the screens are being replaced).
+    case withdrawn
+}
+
+/// The player's report that choice `id` ended without reaching the screen.
+typealias ViewerChoiceEndHandler = (UUID, ViewerChoiceEnd) -> Void
+
+extension StreamActionDecision {
+    /// Focused check 2, finding 1: how a viewer choice ends when its resolved result was dropped
+    /// with this decision (`phaseAfter` as in `pickVerdict`): withdrawn exactly when the verdict is
+    /// an identity change, abandoned otherwise.
+    ///
+    /// | decision                                               | end        |
+    /// | finish(silent), drop(identityChanged)                  | withdrawn  |
+    /// | ignore while finished(silent)                          | withdrawn  |
+    /// | proceed, reload, finish(loaded), finish(failed),       | abandoned  |
+    /// |   drop(listChanged), drop(failed), any other ignore    |            |
+    nonisolated func choiceEnd(phaseAfter: StreamRequestPhase?) -> ViewerChoiceEnd {
+        pickVerdict(phaseAfter: phaseAfter) == .dropped(.identityChanged) ? .withdrawn : .abandoned
+    }
+}
+
+/// Focused check 2, finding 2: why the Up Next episode's own picker opens over a failed source.
+nonisolated enum EpisodePickerCause: Equatable {
+    /// The playing source failed and the walk had nothing more to try (or a list change ended it:
+    /// the picker loads a fresh, checked list).
+    case sourceFailed
+    /// The walk's own candidate request ended failed (its settle timed out, or the list changed
+    /// again after its one reload): the lookup failure is what the picker reports.
+    case lookupFailed
+}
+
+/// Focused check 2, finding 2: the ONE decision of how the episode picker opens (`FailoverTarget`).
+///
+/// | cause         | launched manually | first-play auto-play on | forceManual | notice        |
+/// | lookupFailed  | -                 | -                       | true        | lookupFailed  |
+/// | sourceFailed  | yes               | -                       | true        | sourceFailed  |
+/// | sourceFailed  | no                | no                      | true        | sourceFailed  |
+/// | sourceFailed  | no                | yes                     | false       | sourceFailed  |
+/// (The picker shows the notice only when it opens on the list: `forceManual`.)
+nonisolated struct EpisodePickerOpening: Equatable {
+    let forceManual: Bool
+    let notice: EpisodePickerCause
+
+    static func decide(cause: EpisodePickerCause, launchedManually: Bool, autoPlayOn: Bool) -> EpisodePickerOpening {
+        EpisodePickerOpening(forceManual: cause == .lookupFailed || launchedManually || !autoPlayOn,
+                             notice: cause)
+    }
+}
+
+extension EpisodePickerCause {
+    /// The picker's notice (both strings already in the catalog).
+    nonisolated var noticeText: String {
+        switch self {
+        case .sourceFailed: String(localized: "The next episode\u{2019}s source failed. Choose one below.")
+        case .lookupFailed: String(localized: "Stream lookup failed.")
+        }
+    }
+}
+
 extension StreamRequestTracker {
     /// Review r6 #1: a resolve ticket's acceptance against this tracker: `held` rechecks with
     /// `checkHeldAction(stamp)`, `owner` with the current rows' own check (`checkAction`).

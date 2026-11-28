@@ -43,7 +43,7 @@ struct PlayerScreen: View {
     /// still resolving; an episode jump; Play Next). The host invalidates its automatic walks.
     var onViewerChoice: ((UUID) -> Void)? = nil
     /// Review r2: that choice will not reach the screen (same id): the host ends its pending state.
-    var onViewerChoiceAbandoned: ((UUID) -> Void)? = nil
+    var onViewerChoiceAbandoned: ViewerChoiceEndHandler? = nil
 
     @State private var decision: EngineDecision?
     /// The probe behind `decision` (nil with the native flag off or no probe): decides whether the

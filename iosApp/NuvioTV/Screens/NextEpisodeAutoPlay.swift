@@ -83,6 +83,9 @@ final class NextEpisodeEngine: ObservableObject {
     /// generation, whenever the switch is superseded (another pick, a hand-off, an episode jump,
     /// `stop()`), so the extractor's network work ends with the viewer's interest in it.
     private var sourceSwitchResolveTask: Task<Void, Never>?
+    /// The in-player source switch's debrid resolve (never cancelled: a superseded one lands and is
+    /// dropped by its ticket); kept for the tests to await.
+    private var sourceSwitchDebridTask: Task<Void, Never>?
     private var sourcesWatcher: FlowWatcher?
     /// The in-player source list owns the shared streams flow (set by `loadSources`, cleared by
     /// `cancelSourceLoad`/`stop`). Kept beside the watcher because the test seam's watcher is nil.
@@ -205,6 +208,11 @@ final class NextEpisodeEngine: ObservableObject {
                 stream: stream, season: season, episode: episode
             )
         }
+        /// Whether the in-player source switch resolves `stream` through the in-app debrid
+        /// connection (`resolvesThroughDebrid`; tests replace it to need no debrid settings).
+        var resolvesThroughDebrid: @MainActor (_ stream: StreamItem) -> Bool = { stream in
+            NextEpisodeEngine.resolvesThroughDebrid(stream)
+        }
         /// W3 (Q6): a next-episode source whose resolve failed through the link's own fault is
         /// remembered for eight hours (`RejectedStreamLinks`, keyed on the stream as listed, title =
         /// the episode's video id) and its cached resolve dropped, exactly as the stream picker's
@@ -264,7 +272,7 @@ final class NextEpisodeEngine: ObservableObject {
     /// hand-off through `onPlayNext`), or `onViewerChoiceAbandoned` reports it with the same id
     /// (resolve failed, cannot play, nothing found, cancelled). A newer choice supersedes it.
     private let onViewerChoice: ((UUID) -> Void)?
-    private let onViewerChoiceAbandoned: ((UUID) -> Void)?
+    private let onViewerChoiceAbandoned: ViewerChoiceEndHandler?
     /// Review r2: the choice that has neither reached the screen nor been abandoned yet, and what
     /// kind it is (a Sources pick resolves on its own; a jump, Play Next or the offline card runs
     /// through Up Next's search and ends with it).
@@ -423,7 +431,7 @@ final class NextEpisodeEngine: ObservableObject {
     var skipIntervals: [SkipInterval] = []
 
     init(context: PlaybackContext, onPlayNext: @escaping (PlaybackContext) -> Void, hooks: Hooks = .live,
-         onViewerChoice: ((UUID) -> Void)? = nil, onViewerChoiceAbandoned: ((UUID) -> Void)? = nil) {
+         onViewerChoice: ((UUID) -> Void)? = nil, onViewerChoiceAbandoned: ViewerChoiceEndHandler? = nil) {
         self.context = UpNextEmptyEpisodesDebugKnob.apply(to: context)
         self.onPlayNext = onPlayNext
         self.hooks = hooks
@@ -441,11 +449,13 @@ final class NextEpisodeEngine: ObservableObject {
 
     /// Review r2: the open choice will not reach the screen. `onlyUpNext`: only a choice that runs
     /// through Up Next's search (a seek back cancels Up Next, not a Sources pick that resolves).
-    private func abandonViewerChoice(_ why: String, onlyUpNext: Bool = false) {
+    /// Focused check 2, finding 1: `end` says how the host treats what it held for the choice
+    /// (`.withdrawn` after an identity change: nothing is replayed).
+    private func abandonViewerChoice(_ why: String, onlyUpNext: Bool = false, end: ViewerChoiceEnd = .abandoned) {
         guard let id = openChoice, !onlyUpNext || openChoiceIsUpNext else { return }
         openChoice = nil
-        print("[UpNext] viewer choice abandoned: \(why)")
-        onViewerChoiceAbandoned?(id)
+        print("[UpNext] viewer choice \(end == .withdrawn ? "withdrawn" : "abandoned"): \(why)")
+        onViewerChoiceAbandoned?(id, end)
     }
 
     /// Every hand-off goes through here: the open choice, if any, has reached the screen.
@@ -1014,6 +1024,8 @@ final class NextEpisodeEngine: ObservableObject {
         case let (.dropped(decision), .sourceSwitch):
             print("[UpNext] \(what) dropped: the source list it came from no longer stands (\(decision))")
             let id = sourceListRequest.currentId
+            // Focused check 2, finding 1: read before the outcome below moves the tracker on.
+            let end = decision.choiceEnd(phaseAfter: sourceListRequest.phase)
             switch decision {
             case .reload:
                 if let id, sourceListOwnsFlow {
@@ -1026,7 +1038,9 @@ final class NextEpisodeEngine: ObservableObject {
             case .proceed, .ignore, .drop:
                 break
             }
-            abandonViewerChoice("the add-on list changed while the source resolved")
+            abandonViewerChoice(end == .withdrawn ? "the identity changed while the source resolved"
+                                                  : "the add-on list changed while the source resolved",
+                                end: end)
             return false
         }
     }
@@ -1156,24 +1170,24 @@ final class NextEpisodeEngine: ObservableObject {
             }
             return true
         }
-        guard DirectDebridPlaybackResolver.shared.shouldResolveToPlayableStream(stream: stream) else {
+        guard hooks.resolvesThroughDebrid(stream) else {
             abandonViewerChoice("the source cannot play on this device")
             return false
         }
         let season = context.season.map { KotlinInt(int: Int32($0)) }
         let episode = context.episode.map { KotlinInt(int: Int32($0)) }
-        // The `@Throws` twin: a Kotlin exception out of the plain suspend export aborts the process.
+        // The `@Throws` twin (`hooks.resolveDebrid`): a Kotlin exception out of the plain suspend
+        // export aborts the process.
         let resolveDeadline = hooks.resolveDeadline
-        Task { @MainActor [weak self] in
+        let resolveDebrid = hooks.resolveDebrid
+        sourceSwitchDebridTask = Task { @MainActor [weak self] in
             let result: DirectDebridPlayableResult?
             var timedOut = false
             do {
                 // Review r6: bounded like every automatic resolve; running out abandons the
                 // viewer's choice (the host then routes what it held for it).
                 result = try await AutoResolveDeadline.run(seconds: resolveDeadline, {
-                    try await DirectDebridPlaybackResolver.shared.resolveToPlayableStreamChecked(
-                        stream: stream, season: season, episode: episode
-                    )
+                    try await resolveDebrid(stream, season, episode)
                 })
                 timedOut = result == nil
             } catch {
@@ -1716,10 +1730,11 @@ final class NextEpisodeEngine: ObservableObject {
     }
 
     /// Identity changed under the search: its existing abandonment (the open choice is reported
-    /// abandoned), no card, no "no stream" toast.
+    /// ended), no card, no "no stream" toast. Focused check 2, finding 1: reported `.withdrawn`, so
+    /// the host replays nothing it held for the choice under the new identity.
     private func endSearchSilently() {
         print("[UpNext] search: identity changed — ended without a card")
-        abandonViewerChoice("the identity changed", onlyUpNext: true)
+        abandonViewerChoice("the identity changed", onlyUpNext: true, end: .withdrawn)
         immediatePlay = false
         selectedStream = nil
         phase = .hidden
@@ -1954,6 +1969,9 @@ final class NextEpisodeEngine: ObservableObject {
 
     /// Tests only (W3): the resolve walk in flight.
     var resolveTaskForTesting: Task<Void, Never>? { resolveTask }
+
+    /// Tests only (focused check 2, finding 1): the source switch's debrid resolve in flight.
+    var sourceSwitchDebridTaskForTesting: Task<Void, Never>? { sourceSwitchDebridTask }
 
     /// Tests only (W3): the card's source name while the walk retries.
     var sourceNameForTesting: String? { sourceName }
