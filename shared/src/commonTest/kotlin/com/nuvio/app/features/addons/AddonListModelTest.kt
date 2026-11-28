@@ -227,7 +227,7 @@ class AddonListModelTest {
     // P5b (revision 27) moves Local → ServerApplied and sets lastPull, so it joins H1's and H5's lists.
     private val h1Rows = setOf(ListRow.R1, ListRow.V2, ListRow.P1, ListRow.P3, ListRow.P4, ListRow.P5b, ListRow.M1, ListRow.M2, ListRow.M3, ListRow.E3, ListRow.E4)
     private val h5Rows = setOf(ListRow.R1, ListRow.P1, ListRow.P3, ListRow.P5, ListRow.P5b, ListRow.P6, ListRow.M1, ListRow.M2, ListRow.M3)
-    private val carrySetRows = setOf(ListRow.P1, ListRow.P3, ListRow.P5, ListRow.P5b, ListRow.M1, ListRow.M2)
+    private val carrySetRows = setOf(ListRow.P1, ListRow.P3, ListRow.P4, ListRow.P5, ListRow.P5b, ListRow.M1, ListRow.M2)
 
     /** Step 4's drift reset: R1 keeping the migration carry (H7). */
     private fun resetOf(s: ListState) =
@@ -313,7 +313,7 @@ class AddonListModelTest {
             assertEquals(ListEvent.Reset, ev, "H7: the carry cleared by something other than the Reset event: $ctx")
         }
         if (!base.pullAppliedSinceSelection && post.pullAppliedSinceSelection) {
-            assertTrue(row in carrySetRows, "H7: the carry set outside P1, P3, P5, P5b, M1, M2: $ctx")
+            assertTrue(row in carrySetRows, "H7: the carry set outside P1, P3, P4, P5, P5b, M1, M2: $ctx")
         }
     }
 
@@ -655,28 +655,55 @@ class AddonListModelTest {
         assertEquals(listB, sim.server[3])
     }
 
+    /**
+     * W3a review r3 #1 (base: `pulledFromServer = true` before the migration RPC): P4 sets the
+     * carry, so a failed migration is not retried by the next empty pull. That pull is P5b: the
+     * local list (with the edit made meanwhile) is kept and becomes ServerApplied; nothing is sent.
+     */
     @Test
-    fun scenarioMigrationFailedThenCancelledKeepsEditsAndMigratesAgain() {
+    fun scenarioMigrationFailedKeepsEditsAndTheNextEmptyPullDoesNotMigrateAgain() {
         val sim = Sim(idA)
         sim.storage[3] = listA
         sim.serve()
-        sim.completePull()
+        assertEquals(ListOutcome.Row(ListRow.P4), outcome(sim.completePull()))
+        assertTrue(sim.state.pullAppliedSinceSelection, "P4 sets the carry")
         sim.apply(ListEvent.Edit(sim.ticket(), toB))
         sim.apply(ListEvent.MigrationDone(sim.migrations.last(), MigrationOutcome.Failed))
         assertEquals(Hydration.Local, sim.state.hydration)
         assertEquals(listB, sim.state.list)
         assertEquals(PullOutcome.Failed, sim.state.lastPull)
         sim.apply(ListEvent.BeginPull)
+        assertEquals(ListOutcome.Row(ListRow.P5b), outcome(sim.completePull()))
+        assertEquals(Hydration.ServerApplied, sim.state.hydration)
+        assertEquals(listB, sim.state.list)
+        assertEquals(1, sim.migrations.size, "no second migration")
+        assertTrue(sim.sent.isEmpty())
+    }
+
+    /** As above with a cancelled migration, then a sharing drift: the drift keeps the carry, still no migration. */
+    @Test
+    fun scenarioMigrationCancelledThenDriftNeverMigratesAgain() {
+        val sim = Sim(idA)
+        sim.storage[3] = listA
+        sim.storage[1] = listB
+        sim.serve()
         sim.completePull()
-        assertIs<Hydration.Migrating>(sim.state.hydration, "the next pull migrates again")
         sim.apply(ListEvent.MigrationDone(sim.migrations.last(), MigrationOutcome.Cancelled))
         assertEquals(Hydration.Local, sim.state.hydration)
+        // A sharing change moves the effective slot (3 → 1, not read-only here so P4 is reachable).
+        sim.cur = idShared
+        val st = sim.serve()
+        assertTrue(st.decision.drifted)
+        assertTrue(sim.state.pullAppliedSinceSelection, "the drift reset keeps the carry P4 set")
         assertEquals(listB, sim.state.list)
-        sim.apply(ListEvent.BeginPull)
-        sim.completePull()
-        assertEquals(3, sim.migrations.size)
-        assertNotNull(sim.dispatchMigration())
-        assertEquals(listB, sim.server[3])
+        assertEquals(ListOutcome.Row(ListRow.P5b), outcome(sim.completePull()))
+        // And back to the own slot: still no migration.
+        sim.cur = idA
+        assertTrue(sim.serve().decision.drifted)
+        assertEquals(ListOutcome.Row(ListRow.P5b), outcome(sim.completePull()))
+        assertEquals(listA, sim.state.list)
+        assertEquals(1, sim.migrations.size, "no second migration")
+        assertTrue(sim.sent.isEmpty())
     }
 
     @Test

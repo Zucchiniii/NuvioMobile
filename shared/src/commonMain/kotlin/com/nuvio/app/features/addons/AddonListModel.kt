@@ -74,8 +74,8 @@ internal data class ListState(
     /** Next reservation id; advanced by every allocation (V2, B1, P4), survives R1, never reused. */
     val nextId: Long,
     /**
-     * Revision 27, the migration carry (H7): base's `pulledFromServer`. Set by P1, P3, P5, P5b, M1,
-     * M2; cleared only by the [ListEvent.Reset] event (selection, account, wipe); KEPT by the drift
+     * Revision 27, the migration carry (H7): base's `pulledFromServer`. Set by P1, P3, P4, P5, P5b,
+     * M1, M2; cleared only by the [ListEvent.Reset] event (selection, account, wipe); KEPT by the drift
      * reset of step 4, so a sharing change never re-opens a migration base would not make.
      */
     val pullAppliedSinceSelection: Boolean,
@@ -419,9 +419,12 @@ internal object AddonListModel {
                     )
                 // W3a review r1 #2: a sharing secondary never migrates (P20j); its empty pull is P5.
                 // Revision 27 (H7): nor once a pull has applied since the selection (P5b).
+                // W3a review r3 #1: P4 sets the carry as it accepts the empty pull (base sets
+                // `pulledFromServer` before sending the RPC), so a failed or cancelled migration is
+                // never retried by a later empty pull, a drift included: that pull is P5b.
                 s.hydration == Hydration.Local && !readOnly && !s.pullAppliedSinceSelection ->
                     ListStep(
-                        c.copy(hydration = Hydration.Migrating(s.nextId), nextId = s.nextId + 1),
+                        c.copy(hydration = Hydration.Migrating(s.nextId), nextId = s.nextId + 1, pullAppliedSinceSelection = true),
                         listOf(ListEffect.MigrationPush(ListTicket(key, s.nextId))),
                         null, row(ListRow.P4),
                     )
@@ -668,7 +671,7 @@ internal object AddonListTable {
                 !c.readOnly && !c.carry
         }) { c ->
             ListStep(
-                c.s.copy(server = null, hydration = Hydration.Migrating(c.s.nextId), nextId = c.s.nextId + 1),
+                c.s.copy(server = null, hydration = Hydration.Migrating(c.s.nextId), nextId = c.s.nextId + 1, pullAppliedSinceSelection = true),
                 listOf(ListEffect.MigrationPush(ListTicket(c.s.key!!, c.s.nextId))), null, d(ListRow.P4),
             )
         },
