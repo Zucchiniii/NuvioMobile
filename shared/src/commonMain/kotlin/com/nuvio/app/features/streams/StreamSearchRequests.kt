@@ -3,6 +3,7 @@ package com.nuvio.app.features.streams
 import com.nuvio.app.core.build.FeaturePolicyProvider
 import com.nuvio.app.core.profile.ActiveProfileProvider
 import com.nuvio.app.core.profile.ProfileTransition
+import com.nuvio.app.features.addons.AddonRead
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.addons.ManagedAddon
 import com.nuvio.app.features.addons.enabledAddons
@@ -17,7 +18,13 @@ import com.nuvio.app.features.tmdb.TmdbService
  * debrid account and the profile without touching those repositories.
  */
 internal object StreamSearchEnvironment {
-    private val defaultInstalledAddons: () -> List<ManagedAddon> = { AddonRepository.uiState.value.addons.enabledAddons() }
+    // Scope identity W3a (9.2.6): the owner's one admission, never the published state; a not-ready
+    // read is an empty list (the Swift request owners' settle check turns it into a reload or a
+    // terminal outcome). `enabledAddons()` is kept after unwrapping (P21h).
+    private val defaultInstalledAddons: () -> List<ManagedAddon> = { enabledAddonsOf(AddonRepository.owner.read()) }
+
+    /** The accessor's transform, separate so the wiring tests can run it on their own owner. */
+    fun enabledAddonsOf(read: AddonRead): List<ManagedAddon> = (read as? AddonRead.Ready)?.addons?.enabledAddons().orEmpty()
     private val defaultDebrid: () -> StreamSearchDebrid = { StreamSearchDebrid.current() }
 
     // The provider tvOS and the phone install over ProfileRepository at start-up (a direct

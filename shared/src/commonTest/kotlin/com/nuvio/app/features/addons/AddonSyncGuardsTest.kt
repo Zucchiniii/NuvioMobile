@@ -8,35 +8,13 @@ import kotlin.test.assertTrue
 // Pure-function coverage for the beta.15 addon-wipe guards (see
 // docs/addon-wipe-investigation-2026-08-28.md). Deliberately does not touch AddonRepository or
 // AuthRepository — both are singletons with network/platform dependencies — so these tests only
-// exercise the two top-level decision functions the repository delegates to.
+// exercise the top-level decision function the repository delegates to.
 class AddonSyncGuardsTest {
     private val authenticatedNonAnon = AuthState.Authenticated(userId = "u1", email = "u1@example.com", isAnonymous = false)
     private val authenticatedAnon = AuthState.Authenticated(userId = "u2", email = null, isAnonymous = true)
 
-    @Test
-    fun `blocks push for a signed-in account whose addons were never pulled`() {
-        assertTrue(shouldBlockUnhydratedAddonPush(authenticatedNonAnon, pulledFromServer = false))
-    }
-
-    @Test
-    fun `allows push for a signed-in account once addons have been pulled`() {
-        assertFalse(shouldBlockUnhydratedAddonPush(authenticatedNonAnon, pulledFromServer = true))
-    }
-
-    @Test
-    fun `allows push for an anonymous account regardless of pull state`() {
-        assertFalse(shouldBlockUnhydratedAddonPush(authenticatedAnon, pulledFromServer = false))
-    }
-
-    @Test
-    fun `allows push when signed out`() {
-        assertFalse(shouldBlockUnhydratedAddonPush(AuthState.Unauthenticated, pulledFromServer = false))
-    }
-
-    @Test
-    fun `allows push while auth state is still loading`() {
-        assertFalse(shouldBlockUnhydratedAddonPush(AuthState.Loading, pulledFromServer = false))
-    }
+    // The five `shouldBlockUnhydratedAddonPush` cases left with the function (scope identity W3a,
+    // spec 9.2.8): the push guard is H2 / row D2 now, covered by AddonListModelTest.
 
     @Test
     fun `allows seeding immediately when signed out`() {

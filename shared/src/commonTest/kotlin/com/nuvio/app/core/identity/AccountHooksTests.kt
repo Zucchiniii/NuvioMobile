@@ -153,9 +153,11 @@ class AddonSlotFromActiveProfileTest {
             override val activeProfileIndex: Int? = 2
             override val usesPrimaryAddons: Boolean = false
         }
-        AddonRepository.clearLocalState()
+        // W3a: storage first. The reset posts a Serve and the owner serves every Open emission, so
+        // the bootstrap may run before initialize(); it must find the list already stored.
         com.nuvio.app.features.addons.AddonStorage.saveInstalledAddonUrls(2, listOf("https://two.test/manifest.json"))
         com.nuvio.app.features.addons.AddonStorage.saveAddonEnabledStates(2, mapOf("https://two.test/manifest.json" to false))
+        AddonRepository.clearLocalState()
     }
 
     @AfterTest fun tearDown() {
