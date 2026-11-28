@@ -823,11 +823,7 @@ final class NextEpisodeEngine: ObservableObject {
             return
         case .awaitSettle:
             print("[UpNext] source list: add-on list changed — one reload")
-            sourcesDeadlineTask?.cancel()
-            sourcesDeadlineTask = nil
-            sources = []
-            sourceListSawActivity = false
-            awaitSourceListSettle(id, seams: seams, generation: generation)
+            beginSourceListRetry(id, seams: seams, generation: generation)
         case let .load(retry):
             guard generation == sourceLoadGeneration else { return }
             if retry { hooks.clearStreams() }
@@ -847,6 +843,21 @@ final class NextEpisodeEngine: ObservableObject {
             sourcesLoading = false
             sourceListSettled = false
         }
+    }
+
+    /// Review r4 #2: the ONE start of the source list's one reload (its completion check found the
+    /// list changed, or a press on its rows did): the rows go and the list reads as loading again,
+    /// all together. Loading, so the Sources panel shows its loading line (not "no alternate
+    /// sources"), the reload's deadline can finish it, and the FEAT-49 preload and a bar raise leave
+    /// it alone (an idle-looking list would be released, and its retry cancelled, by the preload).
+    private func beginSourceListRetry(_ id: UUID, seams: AddonRequestSeams, generation: Int) {
+        sourcesDeadlineTask?.cancel()
+        sourcesDeadlineTask = nil
+        sources = []
+        sourceListSawActivity = false
+        sourcesLoading = true
+        sourceListSettled = false
+        awaitSourceListSettle(id, seams: seams, generation: generation)
     }
 
     /// The source list's completion point: true when its result stands. Without the W3a seams the
@@ -898,11 +909,7 @@ final class NextEpisodeEngine: ObservableObject {
                 if let id, sourceListOwnsFlow {
                     performSourceListAction(.awaitSettle, id, generation: sourceLoadGeneration)
                 } else {
-                    // Rows kept after the list released the flow: a fresh list.
-                    sourceListRequest.cancel()
-                    sources = []
-                    sourceListSettled = false
-                    loadSources()
+                    reopenReleasedSourceList()
                 }
             case let .finish(outcome):
                 print("[UpNext] \(what) dropped: source list ended \(outcome)")
@@ -932,6 +939,22 @@ final class NextEpisodeEngine: ObservableObject {
             }
             return false
         }
+    }
+
+    /// Review r3 #4 / r4 #2: a change found on rows kept after the list released the flow to the
+    /// preload: the kept rows go (one place for the flags), and a fresh list loads, or, while the
+    /// next-episode preload still owns the flow, the list is held on its busy line exactly as a bar
+    /// raise holds it (`transportBarSourcesShown`), so the retry never clears the preload.
+    private func reopenReleasedSourceList() {
+        sourceListRequest.cancel()
+        sources = []
+        sourcesLoading = false
+        sourceListSettled = false
+        if preloadPending {
+            holdSourceListForPreload()
+            return
+        }
+        loadSources()
     }
 
     /// Bumps `sourceSwitchGeneration` (a resolve that lands later is dropped) and cancels the
@@ -1740,13 +1763,18 @@ final class NextEpisodeEngine: ObservableObject {
         }
         guard !sourcesBlockedBySearch, !sourcesLoading, !sourceListSettled else { return }
         if preloadPending {
-            sourcesHeldForPreload = true
-            sourcesBlockedBySearch = true
-            sourcesBlockedByJump = false
-            print("[UpNext] source list held: a next-episode preload owns the flow")
+            holdSourceListForPreload()
             return
         }
         loadSources()
+    }
+
+    /// The list waits on the "next episode" busy line while a next-episode preload owns the flow.
+    private func holdSourceListForPreload() {
+        sourcesHeldForPreload = true
+        sourcesBlockedBySearch = true
+        sourcesBlockedByJump = false
+        print("[UpNext] source list held: a next-episode preload owns the flow")
     }
 
     /// The native transport bar went away: the list is off screen but keeps its rows and, while
@@ -2341,8 +2369,8 @@ final class NextEpisodeEngine: ObservableObject {
                 }
                 return
             }
-            Self.consecutiveAutoPlays += 1
-            self.play(stream: stream, next: next)
+            // Review r4 #3: counted in `play`, once its action point lets the advance through.
+            self.play(stream: stream, next: next, unattended: true)
         }
     }
 
@@ -2402,13 +2430,16 @@ final class NextEpisodeEngine: ObservableObject {
     /// already had the search's deadlines, and the countdown and the resolves gave stragglers
     /// more time on top. `candidatePicker` is a test seam (the failed source, the tried keys, the
     /// groups the live pick would choose from); nil = `fallbackCandidate`.
-    private func play(stream: StreamItem, next: MetaVideo, immediate: Bool = false,
+    /// `unattended` (review r4 #3): the countdown ran out untouched; the run of unattended plays
+    /// counts this one only once the action point lets the advance through.
+    private func play(stream: StreamItem, next: MetaVideo, immediate: Bool = false, unattended: Bool = false,
                       candidatePicker: ((StreamItem, Set<String>, [AddonStreamGroup]) -> StreamItem?)? = nil) {
         // A walk in flight owns the hand-off: nothing else starts a play until it ends.
         guard !resolvingNext else { return }
         // Scope identity W3a review r3: the auto-advance acts on a row of the search, through the
         // action point (after the countdown, a Play Next press, or at once for a jump).
         guard actionStands(.search(immediate: immediate), "auto-advance") else { return }
+        if unattended { Self.consecutiveAutoPlays += 1 }
         if let url = Self.directURL(stream) {
             phase = .hidden
             supersedeSourceSwitch()

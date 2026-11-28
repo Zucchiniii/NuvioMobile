@@ -421,6 +421,95 @@ final class NextEpisodeAutoPlayRequestTests: XCTestCase {
         engine.stop()
     }
 
+    // MARK: - Review r4 #2: a change found on a completed source list
+
+    /// A completed list (settled at (1, 0), [A], nothing loading): a press after a sharing change.
+    private func completedSourceListPressedAfterAChange() async -> NextEpisodeEngine {
+        let engine = makeEngine(controlledDeadline: true)
+        engine.loadSources()
+        await settleList(engine)
+        emit(rows(["A"], loading: false))                  // the completion point: the list stands
+        XCTAssertFalse(engine.sourcesLoading)
+        owner.generation = 2
+        XCTAssertFalse(engine.playSource(engine.sources[0]))
+        return engine
+    }
+
+    /// The retry reads as loading at once (the panel's loading line, never "no alternate sources"),
+    /// and the reload's deadline can finish it. Break: drop `sourcesLoading = true` in
+    /// `beginSourceListRetry` → not loading, and the deadline cannot end it.
+    func testAChangeAfterTheListCompletedRetriesAsLoading() async {
+        let engine = await completedSourceListPressedAfterAChange()
+        XCTAssertTrue(engine.sources.isEmpty)
+        XCTAssertTrue(engine.sourcesLoading, "the retry reads as loading")
+        await drainMainActor()
+        await settleList(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:1", "tt1:1:1"], "the one reload")
+        emit(rows(["B"], loading: true))
+        XCTAssertTrue(engine.sourcesLoading)
+        recorder.deadlines.last?.resume()                  // the reload's deadline passes
+        recorder.deadlines.removeLast()
+        await drainMainActor()
+        XCTAssertFalse(engine.sourcesLoading, "the deadline ends the retry")
+        XCTAssertEqual(engine.sources.compactMap { $0.name }, ["B"])
+        engine.stop()
+    }
+
+    /// A progress tick inside the preload window while the retry waits for its settle: the preload
+    /// does not take the flow (the list is loading), so the retry is not cancelled. Break: as above
+    /// → the preload starts (a second settle wait) and releases the list, whose retry never loads.
+    func testAPreloadTickDoesNotCancelTheRetry() async {
+        let engine = await completedSourceListPressedAfterAChange()
+        engine.onProgress(positionSec: 2350, durationSec: 2400)   // the 30 s preload lead, before the threshold
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1, "only the retry waits; no preload started")
+        await settleList(engine)
+        XCTAssertEqual(recorder.loads, ["tt1:1:1", "tt1:1:1"], "the retry loads")
+        engine.stop()
+    }
+
+    /// The retry's result is empty: loading ends with no rows and the list is not latched, so the
+    /// next bar raise tries again. Break: as above → the retry never read as loading.
+    func testAnEmptyRetryResultEndsAndIsNotLatched() async {
+        let engine = await completedSourceListPressedAfterAChange()
+        XCTAssertTrue(engine.sourcesLoading)
+        await drainMainActor()
+        await settleList(engine)
+        emit(state(loading: true))
+        emit(state())                                      // the reload answered with nothing
+        XCTAssertFalse(engine.sourcesLoading)
+        XCTAssertTrue(engine.sources.isEmpty)
+        engine.transportBarSourcesShown()
+        XCTAssertTrue(engine.sourcesLoading, "an empty list is not latched: the next raise loads it")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1, "a fresh request for the list")
+        engine.stop()
+    }
+
+    // MARK: - Review r4 #3: a dropped advance is not an unattended play
+
+    /// One episode already auto-played; the add-on list changes during the next countdown: the
+    /// dropped advance does not count, so the retry's countdown plays (no early "Still Watching")
+    /// and only that play counts. Break: increment before the action point → the retry shows
+    /// "Still Watching".
+    func testAChangedListRetryAfterOneAutoPlayIsNotCountedTwice() async throws {
+        let engine = await countingDown()
+        NextEpisodeEngine.consecutiveAutoPlays = 1         // one real auto-play before this one
+        owner.generation = 2
+        try await Task.sleep(nanoseconds: 3_400_000_000)   // the countdown runs out untouched
+        XCTAssertTrue(recorder.played.isEmpty, "the old list's pick played")
+        XCTAssertEqual(engine.phase, .searching)
+        XCTAssertEqual(NextEpisodeEngine.consecutiveAutoPlays, 1, "the dropped advance is not counted")
+        await settleSearch(engine)
+        engine.selectForTesting(row("B"))
+        try await Task.sleep(nanoseconds: 3_400_000_000)
+        XCTAssertNotEqual(engine.phase, .stillWatching)
+        XCTAssertEqual(recorder.played.count, 1, "the retry's pick plays after its countdown")
+        XCTAssertEqual(NextEpisodeEngine.consecutiveAutoPlays, 2)
+        NextEpisodeEngine.consecutiveAutoPlays = 0
+        engine.stop()
+    }
+
     /// The same after an identity change: its existing abandonment, no card, nothing plays.
     /// Break: as above → it plays.
     func testAutoAdvanceAfterAnIdentityChangeIsSilent() async {
