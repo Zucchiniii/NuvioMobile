@@ -92,7 +92,8 @@ internal class FakeAddonContext : AddonProfileContext {
 }
 
 internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
-    override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /** Replaceable (review r3 #2's pre-start races run the owner's jobs on a [PausedDispatcher]). */
+    @Volatile override var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val ctx = FakeAddonContext()
     /** The publication tests' profile-list fixture (9.2.10): replaces [ctx] when set. */
     @Volatile var contextImpl: (() -> AddonProfileContext)? = null
@@ -151,6 +152,24 @@ internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
             as? CommitResult.Committed)?.value
 }
 
+/** Holds every dispatched task until [release]; after it, dispatches straight to Dispatchers.Default. */
+internal class PausedDispatcher : kotlinx.coroutines.CoroutineDispatcher() {
+    private val lock = kotlinx.atomicfu.locks.SynchronizedObject()
+    private val queue = ArrayDeque<Pair<kotlin.coroutines.CoroutineContext, Runnable>>()
+    private var released = false
+    val queued: Int get() = kotlinx.atomicfu.locks.synchronized(lock) { queue.size }
+
+    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+        val now = kotlinx.atomicfu.locks.synchronized(lock) { if (released) true else { queue.addLast(context to block); false } }
+        if (now) Dispatchers.Default.dispatch(context, block)
+    }
+
+    fun release() {
+        val held = kotlinx.atomicfu.locks.synchronized(lock) { released = true; queue.toList().also { queue.clear() } }
+        held.forEach { (context, block) -> Dispatchers.Default.dispatch(context, block) }
+    }
+}
+
 /** Router ports whose add-on hook reaches the test's owner. */
 internal class OwnerRouterPorts(private val owner: AddonListOwner, private val log: EventLog, var active: () -> Int) : BarrierRouterPorts {
     override fun launchSelect(slot: Int) = Unit
@@ -174,6 +193,7 @@ class AddonListOwnerWiringTest {
     private var allowSlow = false
     private lateinit var owner: AddonListOwner
     private val ui = MutableStateFlow(AddonsUiState())
+    private val extraScopes = mutableListOf<CoroutineScope>()
 
     @BeforeTest
     fun setUp() {
@@ -187,6 +207,7 @@ class AddonListOwnerWiringTest {
     @AfterTest
     fun tearDown() {
         ports.scope.cancel()
+        extraScopes.forEach { it.cancel() }
         ProfileRepository.isGuestForTest = null
         ProfileRepository.localUserIdForTest = null
         ProfileRepository.deleteRpcForTest = null
@@ -824,6 +845,8 @@ class AddonListOwnerWiringTest {
             assertEquals(Hydration.Local, st().hydration, name)
             assertEquals(PullOutcome.Failed, st().lastPull, name)
             assertEquals(listOf(AddonEntry(A)), st().list, name)
+            delay(150) // the completion handler has run by now
+            assertEquals(1, owner.migrationDonesDelivered, "$name: exactly one MigrationDone")
         }
         case("capture refused", { ports.captureImpl = { null } })
         case("dispatch dropped", { ports.captureImpl = { t -> ports.gatedCapture(t).also { staleAfterCapture() } } })
@@ -834,6 +857,90 @@ class AddonListOwnerWiringTest {
             delay(600) // in the capture
             owner.cancelPushJobsForTest(slot = 3)
         }
+    }
+
+    /**
+     * Review r3 #2, the fetch's pre-start race: the reserved bootstrap fetch is started but cancelled
+     * before its body ever runs (as a window's cancel can, between its start and its first dispatch).
+     * Its completion handler delivers PullResult(Cancelled) exactly once (P7: the reservation is
+     * cleared), the completion handle ends after it, and the next BeginPull fetches again instead of
+     * joining a finished handle.
+     */
+    @Test
+    fun fetchCancelledBeforeItsBodyRanStillDeliversOnePullResult() = real {
+        ports.store(3, AddonEntry(A))
+        ports.fetchImpl = { PullData.Rows(listOf(AddonEntry(B))) }
+        val paused = PausedDispatcher()
+        val held = CoroutineScope(SupervisorJob() + paused).also(extraScopes::add)
+        val original = ports.scope
+        ports.scope = held
+        owner.serve()
+        assertNotNull(st().server, "V2 reserved the bootstrap pull")
+        val handle = assertNotNull(owner.beginPull(), "the reserved pull's completion handle")
+        eventually { paused.queued > 0 }
+        held.coroutineContext[kotlinx.coroutines.Job]!!.children.forEach { it.cancel() }
+        ports.scope = original
+        paused.release()
+        withTimeout(2_000) { handle.join() }
+        assertNull(st().server, "the handle ends only after the PullResult cleared the reservation")
+        assertEquals(0, ports.fetches, "the body never ran")
+        assertEquals(1, owner.pullResultsDelivered)
+        val retry = assertNotNull(owner.beginPull(), "B1: a new reservation and fetch")
+        withTimeout(2_000) { retry.join() }
+        assertEquals(1, ports.fetches)
+        assertEquals(Hydration.ServerApplied to listOf(AddonEntry(B)), st().hydration to st().list)
+        delay(150)
+        assertEquals(2, owner.pullResultsDelivered, "exactly one PullResult per fetch")
+    }
+
+    /** Review r3 #2, exactly once: a fetch cancelled inside its body delivers from its `finally` only. */
+    @Test
+    fun fetchCancelledInsideItsBodyDeliversOnePullResult() = real {
+        ports.store(3, AddonEntry(A))
+        ports.fetchImpl = { delay(10_000); PullData.Empty }
+        owner.serve()
+        eventually { ports.fetches == 1 }
+        val handle = assertNotNull(owner.beginPull())
+        ports.scope.coroutineContext[kotlinx.coroutines.Job]!!.children.forEach { it.cancel() }
+        withTimeout(2_000) { handle.join() }
+        assertNull(st().server)
+        delay(150)
+        assertEquals(1, owner.pullResultsDelivered)
+    }
+
+    /**
+     * Review r3 #2, the migration's pre-start race: the LAZY migration follow-up is cancelled between
+     * its admission and its start, so `runMigration` never runs. Its completion handler (installed at
+     * admission) posts MigrationDone(Cancelled) exactly once: M3 → Local, never stuck in Migrating;
+     * the next empty pull keeps the local list (P5b, review r3 #1) and nothing is ever sent.
+     */
+    @Test
+    fun migrationCancelledBeforeItStartedStillDeliversOneMigrationDone() = real {
+        allowSlow = true // the hook runs inside the PullResult's section
+        ports.store(3, AddonEntry(A))
+        ports.fetchImpl = { PullData.Empty }
+        var once = true
+        IdentityGate.afterFollowUpAdmitted = {
+            if (once) {
+                once = false
+                // Only the admitted, not yet started job (LAZY: neither active nor completed).
+                ports.scope.coroutineContext[kotlinx.coroutines.Job]!!.children
+                    .filter { !it.isActive && !it.isCompleted }
+                    .forEach { it.cancel() }
+            }
+        }
+        owner.serve()
+        eventually(3_000) { st().lastPull != null && st().hydration !is Hydration.Migrating }
+        assertEquals(Hydration.Local, st().hydration)
+        assertEquals(PullOutcome.Failed, st().lastPull)
+        delay(150)
+        assertEquals(1, owner.migrationDonesDelivered)
+        val pull = assertNotNull(owner.beginPull())
+        withTimeout(2_000) { pull.join() }
+        assertEquals(Hydration.ServerApplied to listOf(AddonEntry(A)), st().hydration to st().list)
+        delay(700)
+        assertTrue(log.all().none { it.startsWith("post start") }, "no migration was ever sent")
+        assertEquals(1, owner.migrationDonesDelivered)
     }
 
     /**

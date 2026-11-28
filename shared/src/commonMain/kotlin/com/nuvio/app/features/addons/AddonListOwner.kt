@@ -147,6 +147,15 @@ internal class AddonListOwner(
     var retriesPosted: Int = 0
         private set
 
+    /** Tests (review r3 #2): every PullResult / MigrationDone a fetch or migration job delivered. */
+    @Volatile
+    var pullResultsDelivered: Int = 0
+        private set
+
+    @Volatile
+    var migrationDonesDelivered: Int = 0
+        private set
+
     // -----------------------------------------------------------------------------------------
     // Entries
     // -----------------------------------------------------------------------------------------
@@ -449,10 +458,7 @@ internal class AddonListOwner(
                     val done = Job()
                     effect.ticket.reservation?.let { pullHandle = PullHandle(it, done) }
                     fx.fetchJob = done
-                    fx.launches += {
-                        val job = launchFetch(ticket)
-                        if (job == null) done.complete() else job.invokeOnCompletion { done.complete() }
-                    }
+                    fx.launches += { launchFetch(ticket, done) }
                 }
                 // Registered by the follow-up factory (commitWithFollowUp), in this same section.
                 is ListEffect.MigrationPush, is ListEffect.Push -> Unit
@@ -518,7 +524,20 @@ internal class AddonListOwner(
             val slot: Int = listTicket.key.id.slot
             synchronized(pushJobsLock) { migration = MigrationEntry(slot, null) }
             val ticket = OwnerTicket(token, listTicket)
-            return FollowUp("addonMigrationPush", ports.scope) { runMigration(ticket, slot) }
+            val once = Once()
+            val deliver: (MigrationOutcome) -> Unit = { outcome ->
+                if (once.claim()) {
+                    migrationDonesDelivered++
+                    migrationDone(ticket, outcome)
+                }
+            }
+            // Review r3 #2: a job cancelled before its body ran (a window's cancel between admission
+            // and start) still ends in exactly one MigrationDone, posted from the completion handler.
+            return FollowUp(
+                "addonMigrationPush",
+                ports.scope,
+                onCompletion = { if (!once.claimed) postDelivery { deliver(MigrationOutcome.Cancelled) } },
+            ) { runMigration(ticket, slot, deliver) }
         }
         if (push != null) {
             val listTicket: ListTicket = push.ticket
@@ -560,10 +579,22 @@ internal class AddonListOwner(
         due.forEach(ports::startRefresh)
     }
 
-    /** 9.2.5 Fetch: registered RemoteSend work of the ticket's token; every exit is a `PullResult`. */
-    private fun launchFetch(ticket: OwnerTicket): Job? {
+    /**
+     * 9.2.5 Fetch: registered RemoteSend work of the ticket's token; every exit is exactly one
+     * `PullResult`, after which [done] (the reservation's completion handle) completes. Review r3 #2:
+     * a job cancelled before its body ran (refused, or cancelled between its start and its first
+     * dispatch) delivers `Cancelled` from its completion handler, posted to the owner's scope.
+     */
+    private fun launchFetch(ticket: OwnerTicket, done: CompletableJob) {
         assertNoOwnerLocks()
         val slot = ticket.list!!.key.id.slot
+        val once = Once()
+        fun deliver(data: PullData) {
+            if (once.claim()) {
+                pullResultsDelivered++
+                pullResult(ticket, data)
+            }
+        }
         val job = IdentityWork.launch(ticket.token, "addonPull", ports.scope, CommitKind.RemoteSend) {
             var data: PullData = PullData.Cancelled
             try {
@@ -575,11 +606,39 @@ internal class AddonListOwner(
                 log.w { "[AddonOwner] pull failed type=${error::class.simpleName}" }
                 data = PullData.Failed
             } finally {
-                withContext(NonCancellable) { pullResult(ticket, data) }
+                withContext(NonCancellable) { deliver(data) }
             }
         }
-        if (job == null) pullResult(ticket, PullData.Cancelled)
-        return job
+        if (job == null) {
+            deliver(PullData.Cancelled)
+            done.complete()
+            return
+        }
+        job.invokeOnCompletion {
+            if (once.claimed) {
+                done.complete()
+            } else {
+                IdentityLocks.inCompletionHandler { postDelivery({ done.complete() }) { deliver(PullData.Cancelled) } }
+            }
+        }
+    }
+
+    /**
+     * Review r3 #2: a completion handler runs on the completing or cancelling thread, possibly under
+     * a caller's lock, so it never enters the owner (which takes the commit lock, 5.11 point 5): it
+     * posts [block] to the owner's scope. [after] runs once the posted job ends, even if the scope
+     * was cancelled and [block] never ran.
+     */
+    private fun postDelivery(after: () -> Unit = {}, block: () -> Unit) {
+        ports.scope.launch { block() }.invokeOnCompletion { after() }
+    }
+
+    /** Exactly-once delivery: the body's `finally` and the completion handler race for one claim. */
+    private class Once {
+        private val lock = SynchronizedObject()
+        private var done = false
+        val claimed: Boolean get() = synchronized(lock) { done }
+        fun claim(): Boolean = synchronized(lock) { if (done) false else { done = true; true } }
     }
 
     /** An ordinary push (9.2.5): debounce, capture, Dispatch, post. Its failures are logged only (P20g). */
@@ -618,8 +677,8 @@ internal class AddonListOwner(
         }
     }
 
-    /** The migration push (9.2.5): every exit ends in `MigrationDone`. */
-    private suspend fun runMigration(ticket: OwnerTicket, slot: Int) {
+    /** The migration push (9.2.5): every exit ends in exactly one `MigrationDone` (through [deliver]). */
+    private suspend fun runMigration(ticket: OwnerTicket, slot: Int, deliver: (MigrationOutcome) -> Unit) {
         val self = currentCoroutineContext()[Job]
         synchronized(pushJobsLock) { if (migration?.slot == slot && migration?.job == null) migration = MigrationEntry(slot, self) }
         var outcome: MigrationOutcome = MigrationOutcome.Failed
@@ -644,7 +703,7 @@ internal class AddonListOwner(
             throw error
         } finally {
             synchronized(pushJobsLock) { if (migration?.job === self) migration = null }
-            withContext(NonCancellable) { migrationDone(ticket, outcome) }
+            withContext(NonCancellable) { deliver(outcome) }
         }
     }
 

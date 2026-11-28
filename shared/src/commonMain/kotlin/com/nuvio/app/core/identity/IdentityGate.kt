@@ -24,8 +24,19 @@ sealed interface PersistedResult<out T> {
     data class Dropped(val reason: DropReason) : PersistedResult<Nothing>
 }
 
-/** Rule D: the remote follow-up of a committed local write, admitted in the commit's own section. */
-class FollowUp(val name: String, val scope: CoroutineScope, val block: suspend CoroutineScope.() -> Unit)
+/**
+ * Rule D: the remote follow-up of a committed local write, admitted in the commit's own section.
+ * [onCompletion] (W3a review r3 #2) is installed on the job at its admission, before it can start,
+ * so it also runs for a job cancelled before its [block] ran. It runs on the completing (or
+ * cancelling) thread, possibly under a caller's lock: it must take no identity lock (5.11 point 5)
+ * and should only hand work off (post it to a scope).
+ */
+class FollowUp(
+    val name: String,
+    val scope: CoroutineScope,
+    val onCompletion: ((Throwable?) -> Unit)? = null,
+    val block: suspend CoroutineScope.() -> Unit,
+)
 
 object IdentityGate {
     private val log = Logger.withTag("Identity")
@@ -195,10 +206,15 @@ object IdentityGate {
         return result
     }
 
-    private fun admitFollowUpLocked(token: IdentityToken, followUp: FollowUp): Job =
-        IdentityWork.registerLocked(
+    private fun admitFollowUpLocked(token: IdentityToken, followUp: FollowUp): Job {
+        val job = IdentityWork.registerLocked(
             followUp.name, followUp.scope, IdentityJobElement(token, followUp.name), WorkClass.Profile(token.scope), followUp.block,
         )
+        followUp.onCompletion?.let { handler ->
+            job.invokeOnCompletion { cause -> IdentityLocks.inCompletionHandler { handler(cause) } }
+        }
+        return job
+    }
 
     private fun startFollowUp(job: Job) {
         try {
