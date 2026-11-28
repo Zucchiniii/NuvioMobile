@@ -155,11 +155,11 @@ internal class FakeOwnerPorts(private val log: EventLog) : AddonOwnerPorts {
 /** Holds every dispatched task until [release]; after it, dispatches straight to Dispatchers.Default. */
 internal class PausedDispatcher : kotlinx.coroutines.CoroutineDispatcher() {
     private val lock = kotlinx.atomicfu.locks.SynchronizedObject()
-    private val queue = ArrayDeque<Pair<kotlin.coroutines.CoroutineContext, Runnable>>()
+    private val queue = ArrayDeque<Pair<kotlin.coroutines.CoroutineContext, kotlinx.coroutines.Runnable>>()
     private var released = false
     val queued: Int get() = kotlinx.atomicfu.locks.synchronized(lock) { queue.size }
 
-    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: kotlinx.coroutines.Runnable) {
         val now = kotlinx.atomicfu.locks.synchronized(lock) { if (released) true else { queue.addLast(context to block); false } }
         if (now) Dispatchers.Default.dispatch(context, block)
     }
