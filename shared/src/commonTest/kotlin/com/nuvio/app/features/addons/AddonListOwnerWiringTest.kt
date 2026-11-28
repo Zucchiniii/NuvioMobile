@@ -222,12 +222,17 @@ class AddonListOwnerWiringTest {
 
     // ---- 9.2.10: locks and admission ---------------------------------------------------------------
 
-    /** Opposing locks: 1,000 seeded interleavings of every entry with gate transitions, each under a 2 s watchdog. */
+    /**
+     * Opposing locks: 1,000 seeded interleavings of every entry with gate transitions and live
+     * pushes (signed in, ServerApplied), each under a 2 s watchdog, with the DEBUG lock checks off so
+     * a lock-order inversion shows as a deadlock, not as an assertion.
+     */
     @Test
     fun opposingLocksNeverDeadlock() = real {
-        val guest = AccountKey.Guest("g")
-        openAs(guest, 3, 1)
-        ports.store(3, AddonEntry(A))
+        allowSlow = true // contention, not section length, is what this test exercises
+        toServerApplied(AddonEntry(A))
+        IdentityLocks.strictLockOrder = false
+        ports.postImpl = { _, _ -> delay(1); PushOutcome.Delivered(200) }
         val random = Random(20261128)
         repeat(1_000) { i ->
             val ops = List(5) { random.nextInt(7) }
@@ -238,15 +243,19 @@ class AddonListOwnerWiringTest {
                             0 -> owner.serve()
                             1 -> owner.edit(append(if (i % 2 == 0) B else C))
                             2 -> owner.read()
-                            3 -> owner.reset()
+                            3 -> owner.edit(toggle(A, i % 3 == 0))
                             4 -> owner.checkSettled(IdentityGate.currentToken(), st().generation, st().revision)
-                            5 -> openAs(guest, 3, IdentityGate.state.value.epoch.value + 1)
+                            5 -> owner.dispatch(owner.ticket(), DispatchKind.Ordinary(st().list))
                             else -> owner.edit(ListOp { l -> l.filterNot { it.manifestUrl == B } })
                         }
                     }
                 }.awaitAll()
             }
+            // Every 100th interleaving lets the debounced push dispatch while the next ones run.
+            if (i % 100 == 99) delay(520)
         }
+        withTimeout(2_000) { owner.read() }
+        eventually { log.all().any { it.startsWith("sent 3") } }
     }
 
     /**
