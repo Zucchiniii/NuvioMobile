@@ -8,10 +8,12 @@ import com.nuvio.app.core.build.AppVersionConfig
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.annotations.SupabaseInternal
 import io.github.jan.supabase.auth.Auth
+import io.github.jan.supabase.auth.AuthConfig
 import io.github.jan.supabase.auth.SettingsSessionManager
 import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.functions.Functions
 import io.github.jan.supabase.postgrest.Postgrest
+import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.client.plugins.defaultRequest
@@ -26,7 +28,12 @@ object SupabaseProvider {
     // build a client — the loser's client would leak un-closed into long-lived collectors.
     private val clientLock = SynchronizedObject()
     private var cachedClient: SupabaseClient? = null
-    private val rateLimitCoordinator = BackendRateLimitCoordinator()
+    /** Scope identity W3a (spec 9.2.8): shared with SessionBoundRpc, which sends outside the client. */
+    internal val rateLimitCoordinator = BackendRateLimitCoordinator()
+
+    /** The User-Agent every client request carries (the raw push copies it, spec 9.2.5). */
+    internal val userAgent: String
+        get() = "NuvioMobile/${AppVersionConfig.VERSION_NAME.ifBlank { "dev" }}"
 
     @OptIn(SupabaseInternal::class)
     val client: SupabaseClient
@@ -34,19 +41,34 @@ object SupabaseProvider {
             cachedClient ?: createClient().also { cachedClient = it }
         }
 
-    @OptIn(SupabaseInternal::class)
     private fun createClient(): SupabaseClient {
         val configuration = ServerConfigurationRepository.active.value
-        val userAgent = "NuvioMobile/${AppVersionConfig.VERSION_NAME.ifBlank { "dev" }}"
+        return buildClient(configuration.backendUrl, configuration.publishableKey, rateLimitCoordinator)
+    }
+
+    /**
+     * The client exactly as the app builds it. [engine] and [configureAuth] exist for
+     * SessionBoundRpcTransportTest only (a MockEngine, and an in-memory session store).
+     */
+    @OptIn(SupabaseInternal::class)
+    internal fun buildClient(
+        backendUrl: String,
+        publishableKey: String,
+        rateLimit: BackendRateLimitCoordinator,
+        engine: HttpClientEngine? = null,
+        configureAuth: AuthConfig.() -> Unit = {},
+    ): SupabaseClient {
+        val agent = userAgent
         return createSupabaseClient(
-            supabaseUrl = configuration.backendUrl,
-            supabaseKey = configuration.publishableKey,
+            supabaseUrl = backendUrl,
+            supabaseKey = publishableKey,
         ) {
+            if (engine != null) httpEngine = engine
             httpConfig {
                 // Debug builds only (spec C6): the offline device rows without taking the box off Wi-Fi.
                 if (debugAuthNetworkDown()) install(DebugNetworkDownPlugin)
                 install(BackendRateLimitPlugin) {
-                    coordinator = rateLimitCoordinator
+                    coordinator = rateLimit
                 }
                 install(HttpRequestRetry) {
                     retryOnExceptionIf(maxRetries = 1) { request, cause ->
@@ -107,7 +129,7 @@ object SupabaseProvider {
                     }
                 }
                 defaultRequest {
-                    headers.append(HttpHeaders.UserAgent, userAgent)
+                    headers.append(HttpHeaders.UserAgent, agent)
                 }
             }
             install(Auth) {
@@ -115,9 +137,10 @@ object SupabaseProvider {
                 // app was closed, in memory only. Same store and key as the library's default.
                 if (debugAuthSessionExpired()) {
                     sessionManager = DebugExpiredSessionManager(
-                        SettingsSessionManager(key = defaultSessionSettingsKey(configuration.backendUrl)),
+                        SettingsSessionManager(key = defaultSessionSettingsKey(backendUrl)),
                     )
                 }
+                configureAuth()
             }
             install(Postgrest)
             install(Functions)

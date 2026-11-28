@@ -226,6 +226,18 @@ internal class AuthSessionDriver(
         /** Which library call a sign-out makes (a guest has no remote session to end). */
         val liveIsGuest: Boolean get() = state.live is Guest
 
+        /**
+         * Fork (scope identity W3a, spec 9.2.5): the live account session the reducer last processed,
+         * for a session-bound send. The expiry comes from the library status last fed when it carries
+         * the same access token, else it is unknown. Null for a guest, a scaffold or signed out.
+         */
+        fun liveAccountSession(): LaneSession? {
+            val account = state.live as? Account ?: return null
+            val fed = (lastFed as? SessionStatus.Authenticated)?.session
+            val expiresAt = fed?.takeIf { it.accessToken == account.accessToken }?.expiresAt
+            return LaneSession(account.accessToken, expiresAt?.toEpochMilliseconds())
+        }
+
         suspend fun send(event: AuthEvent): Sent {
             when (event) {
                 is AuthEvent.ResetStarted -> openReset = event.kind

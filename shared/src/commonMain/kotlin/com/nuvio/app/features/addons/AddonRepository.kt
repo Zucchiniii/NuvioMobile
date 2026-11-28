@@ -44,14 +44,6 @@ private data class AddonRow(
     @SerialName("sort_order") val sortOrder: Int = 0,
 )
 
-@Serializable
-private data class AddonPushItem(
-    val url: String,
-    val name: String = "",
-    val enabled: Boolean = true,
-    @SerialName("sort_order") val sortOrder: Int = 0,
-)
-
 private const val ADDON_PUSH_DEBOUNCE_MS = 500L
 
 object AddonRepository {

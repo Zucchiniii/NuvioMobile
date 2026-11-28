@@ -208,6 +208,13 @@ object AuthRepository {
         if (holds) request() else null
     }
 
+    /**
+     * Fork (scope identity W3a, spec 9.2.5): runs [block] inside the auth lane with the live account
+     * session; [block] cannot suspend, so the lane is released when it returns (SessionBoundRpc.capture).
+     */
+    internal suspend fun <T> withLaneSession(block: (LaneSession?) -> T): T =
+        driver.exclusive { block(liveAccountSession()) }
+
     fun clearError() {
         _error.value = null
         _signedOutNotice.value = null
