@@ -18,6 +18,7 @@ import com.nuvio.app.core.identity.IdentityWork
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -103,6 +104,13 @@ internal class AddonListOwner(
     private var state: ListState = ListState.Initial
     private var retryPosted = false
     private var retryEpoch: IdentityEpoch? = null
+    /**
+     * Review r1 #4: the completion handle of the reserved pull (`state.server`), created in the
+     * section that reserves it and completed when its fetch job ends (after its PullResult) or its
+     * launch is refused. A BeginPull that meets the reservation returns this handle.
+     */
+    private var pullHandle: PullHandle? = null
+    private class PullHandle(val reservation: Long, val done: CompletableJob)
 
     /** The owner's published view, read by the refresh code and the composition (9.2.5). */
     @Volatile
@@ -178,18 +186,26 @@ internal class AddonListOwner(
         fx.launches += { ports.scope.launch { serveInternal(fromRetry = true) } }
     }
 
-    /** `BeginPull` (SyncManager's pulls). Returns the started fetch job, if a pull was reserved. */
+    /**
+     * `BeginPull` (SyncManager's pulls). Returns the completion of the pull it reserved, or (review
+     * r1 #4) of the pull already reserved (the bootstrap's V2, or an earlier BeginPull), so a caller
+     * that joins it waits for that fetch and its PullResult. Null when no pull is reserved.
+     */
     fun beginPull(requestedSlot: Int? = null): Job? {
         var differs = false
+        var existing: Job? = null
         val ran = gated(
             name = "BeginPull", token = null, useNowToken = true, kind = CommitKind.Start, site = "addonBeginPull",
             followUp = false, refusedEvent = ListEvent.BeginPull,
-        ) { cur, _, _ ->
+        ) { cur, _, s ->
             differs = requestedSlot != null && requestedSlot != cur.slot
+            existing = pullHandle?.takeIf { it.reservation == s.server?.id }?.done
             ListEvent.BeginPull
         }
         if (differs) log.i { "[AddonOwner] pull requested for another slot; pulling the owner's slot" }
-        return ran.deferred.fetchJob
+        ran.deferred.fetchJob?.let { return it }
+        val outcome = ran.step.decision
+        return if (!outcome.drifted && (outcome.outcome as? ListOutcome.Row)?.row == ListRow.B2) existing else null
     }
 
     /** `Reset` (fan-out, wipe, account hook): no admission, `profileLock` only. */
@@ -441,7 +457,13 @@ internal class AddonListOwner(
                 is ListEffect.StartRefreshes -> fx.launches += { startRefreshes(effect.key, effect.list) }
                 is ListEffect.FetchServer -> {
                     val ticket = OwnerTicket(token, effect.ticket)
-                    fx.launches += { fx.fetchJob = launchFetch(ticket) }
+                    val done = Job()
+                    effect.ticket.reservation?.let { pullHandle = PullHandle(it, done) }
+                    fx.fetchJob = done
+                    fx.launches += {
+                        val job = launchFetch(ticket)
+                        if (job == null) done.complete() else job.invokeOnCompletion { done.complete() }
+                    }
                 }
                 // Registered by the follow-up factory (commitWithFollowUp), in this same section.
                 is ListEffect.MigrationPush, is ListEffect.Push -> Unit

@@ -589,6 +589,28 @@ class AddonListOwnerWiringTest {
         assertEquals(listOf(AddonEntry(A)), st().list)
     }
 
+    /**
+     * Review r1 #4: the bootstrap's fetch is held when SyncManager's ordered pull arrives. BeginPull
+     * meets the reservation and returns its completion; the ordered sync's join ends only after the
+     * held fetch's PullResult has applied.
+     */
+    @Test
+    fun orderedPullJoinsAHeldBootstrapFetch() = real {
+        ports.store(3, AddonEntry(A))
+        val hold = CompletableDeferred<Unit>()
+        ports.fetchImpl = { hold.await(); PullData.Rows(listOf(AddonEntry(B))) }
+        owner.serve()
+        eventually { ports.fetches == 1 }
+        val join = assertNotNull(owner.beginPull(), "the held bootstrap pull's completion")
+        assertFalse(join.isCompleted)
+        val ordered = ports.scope.async { join.join(); st().hydration to st().list }
+        delay(200)
+        assertFalse(ordered.isCompleted, "the ordered sync waits for the held fetch")
+        hold.complete(Unit)
+        assertEquals(Hydration.ServerApplied to listOf(AddonEntry(B)), withTimeout(2_000) { ordered.await() })
+        assertEquals(1, ports.fetches, "no second fetch")
+    }
+
     /** Disabled streaming add-on: Ready with [A enabled, B disabled] → the stream accessor returns [A] (P21h). */
     @Test
     fun streamAccessorKeepsEnabledAddonsOnly() = real {

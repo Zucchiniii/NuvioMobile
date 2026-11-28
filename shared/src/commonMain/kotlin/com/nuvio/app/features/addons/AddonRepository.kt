@@ -106,7 +106,8 @@ object AddonRepository {
 
     /**
      * BeginPull (B1): one pull of the owner's own slot, joined here so callers keep today's "the
-     * pull finished" ordering. A differing [profileId] is logged and ignored (9.2.2).
+     * pull finished" ordering. Review r1 #4: when a pull is already reserved (the bootstrap's), the
+     * join waits for that one. A differing [profileId] is logged and ignored (9.2.2).
      */
     suspend fun pullFromServer(profileId: Int) {
         owner.beginPull(requestedSlot = profileId)?.join()
