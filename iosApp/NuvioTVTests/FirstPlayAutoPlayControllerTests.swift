@@ -60,7 +60,12 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
         var unresolvable: Set<String> = []
         var networkSatisfied = true
         /// Review r4 #1: the action point's verdict on each pick, and what it was asked.
-        var listStands = true
+        /// Review r5 #1: what the action point answers (`listStands` is its list-change shorthand).
+        var pickVerdict: StreamPickVerdict = .stands
+        var listStands: Bool {
+            get { pickVerdict == .stands }
+            set { pickVerdict = newValue ? .stands : .dropped(.listChanged) }
+        }
         private(set) var pickAsks: [(stamp: StreamRequestStamp<IdentityToken?>?, what: String)] = []
         private(set) var resolveCalls: [String] = []
         private(set) var invalidated: [String] = []
@@ -110,7 +115,7 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
             deps.maxAttempts = capProvider ?? { maxAttempts }
             deps.pickStands = { [unowned self] stamp, what in
                 self.pickAsks.append((stamp, what))
-                return self.listStands
+                return self.pickVerdict
             }
             deps.now = { [unowned self] in self.clock }
             deps.resolveFresh = { [unowned self] stream in
@@ -1217,5 +1222,46 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Review r5 #1: a failover pick dropped because the identity changed while the first source
+    /// played: nothing plays, and the walk's give-up says `.identityChanged` (not `.listChanged`),
+    /// which the picker carries out silently: no list, no toast, the failed player stays. Break:
+    /// end the walk `.listChanged` for every dropped pick → the reason is wrong.
+    func testFailoverPickDroppedByAnIdentityChangeGivesUpSilently() async {
+        let harness = Harness()
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("A1", direct: true), stream("B1", direct: true)]))
+        XCTAssertEqual(harness.played.map(\.name), ["A1"])
+        harness.pickVerdict = .dropped(.identityChanged)
+        let failedKey = stream("A1", direct: true).playbackStreamKey
+        XCTAssertTrue(controller.failover(afterFailureOf: failedKey, addonId: nil))
+        XCTAssertEqual(harness.played.map(\.name), ["A1"], "nothing from the old list played")
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.identityChanged])
+        XCTAssertEqual(harness.gaveUp.map(\.1), [true])
+        XCTAssertEqual(controller.attemptsUsed, 1)
+        XCTAssertTrue(harness.rejectedByTitle.isEmpty)
+        typealias P = FirstPlayAutoPlayController.Policy
+        XCTAssertTrue(P.givingUpIsSilent(.identityChanged))
+        XCTAssertFalse(P.givingUpShowsToast(.identityChanged, duringFailover: true, listHasRows: true))
+    }
+
+    /// Review r5 #1: only an identity change is a silent give-up; it never shows the toast; the two
+    /// drop reasons map to their own give-up reasons. Break: `givingUpIsSilent` always false → the
+    /// picker would close the failed player to the list (and the episode walk open its picker).
+    func testOnlyAnIdentityChangeGivesUpSilently() {
+        typealias P = FirstPlayAutoPlayController.Policy
+        for reason in [FirstPlayAutoPlayController.GiveUpReason.noCandidates, .allFailed, .searchTimedOut, .listChanged] {
+            XCTAssertFalse(P.givingUpIsSilent(reason), "\(reason)")
+        }
+        XCTAssertTrue(P.givingUpIsSilent(.identityChanged))
+        for failover in [false, true] {
+            for rows in [false, true] {
+                XCTAssertFalse(P.givingUpShowsToast(.identityChanged, duringFailover: failover, listHasRows: rows))
+            }
+        }
+        XCTAssertEqual(P.giveUpReason(for: .listChanged), .listChanged)
+        XCTAssertEqual(P.giveUpReason(for: .identityChanged), .identityChanged)
     }
 }

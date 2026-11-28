@@ -92,6 +92,9 @@ final class FirstPlayAutoPlayController: ObservableObject {
         /// Scope identity W3a review r4 #1: the action point dropped a pick: the add-on list the
         /// candidates came from no longer stands (the owner's request reloads or ends on its own).
         case listChanged
+        /// Review r5 #1: the action point dropped a pick because the identity changed (the screens
+        /// are being replaced): the owner reports nothing and opens nothing (`Policy.givingUpIsSilent`).
+        case identityChanged
     }
 
     enum Event {
@@ -145,8 +148,9 @@ final class FirstPlayAutoPlayController: ObservableObject {
         /// Scope identity W3a review r4 #1: the action point every pick of the walk goes through at
         /// the moment it is selected (the first one at hand-over included, each failover pick, a
         /// refresh): `stamp` is the walk's (`walkStamp`). The picker wires its view model's
-        /// `heldActionStands`, the episode walk its own `EpisodeFallbackRequest.pickStands`.
-        var pickStands: @MainActor (_ stamp: StreamRequestStamp<IdentityToken?>?, _ what: String) -> Bool = { _, _ in true }
+        /// `heldPickVerdict`, the episode walk its own `EpisodeFallbackRequest.pickStands`.
+        /// Review r5 #1: a dropped pick says why (a list change, or an identity change).
+        var pickStands: @MainActor (_ stamp: StreamRequestStamp<IdentityToken?>?, _ what: String) -> StreamPickVerdict = { _, _ in .stands }
     }
 
     /// W4: why a failover is asked for.
@@ -483,16 +487,19 @@ final class FirstPlayAutoPlayController: ObservableObject {
         }
     }
 
-    /// Review r4 #1: the walk's ONE action point. A pick that it drops ends the walk (`.listChanged`;
-    /// a walk the start-up limit began stands down instead, the slow source keeps loading). Returns
-    /// whether the pick may go on.
+    /// Review r4 #1: the walk's ONE action point. A pick that it drops ends the walk with the
+    /// verdict's reason (review r5 #1: `.listChanged` or `.identityChanged`, never one for the
+    /// other; a walk the start-up limit began stands down instead, the slow source keeps loading).
+    /// Returns whether the pick may go on.
     private func pickStands(_ what: String) -> Bool {
-        guard deps.pickStands(walkStamp, what) else {
-            autoPlayLog("[AutoPlay] \(what) dropped: the add-on list the candidates came from no longer stands")
-            endWalk(.listChanged)
+        switch deps.pickStands(walkStamp, what) {
+        case .stands:
+            return true
+        case let .dropped(reason):
+            autoPlayLog("[AutoPlay] \(what) dropped: the add-on list the candidates came from no longer stands (\(reason))")
+            endWalk(Policy.giveUpReason(for: reason))
             return false
         }
-        return true
     }
 
     /// " res=… hdr=… cached=… size=…" for a pick line, or nothing when no rank facts are wired.
@@ -776,7 +783,22 @@ final class FirstPlayAutoPlayController: ObservableObject {
         /// Never when the action point dropped its pick (`.listChanged`: nothing was tried, and the
         /// list underneath is reloading, failing or clearing on its own outcome).
         static func givingUpShowsToast(_ reason: GiveUpReason, duringFailover: Bool, listHasRows: Bool) -> Bool {
-            reason != .listChanged && (duringFailover || listHasRows)
+            reason != .listChanged && !givingUpIsSilent(reason) && (duringFailover || listHasRows)
+        }
+
+        /// Review r5 #1: a give-up the owners carry out without a trace (spec 9.2.6, reversible
+        /// choice 4): an identity change during a failover leaves the failed player as it is (no
+        /// list, no picker, no toast); on a first pick the cover lifts onto the clearing list.
+        static func givingUpIsSilent(_ reason: GiveUpReason) -> Bool {
+            reason == .identityChanged
+        }
+
+        /// Review r5 #1: the ONE mapping of a dropped pick's reason to the walk's give-up reason.
+        static func giveUpReason(for reason: StreamDropReason) -> GiveUpReason {
+            switch reason {
+            case .listChanged: return .listChanged
+            case .identityChanged: return .identityChanged
+            }
         }
 
         /// Where an auto pick plays (`Event.play`).

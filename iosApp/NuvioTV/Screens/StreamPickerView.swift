@@ -123,6 +123,10 @@ struct StreamPickerView: View {
     /// second report for that context while it loads only upgrades the start-up limit to a real
     /// failure; the first frame drops a load the limit asked for.
     @State private var episodeWalkLoad: EpisodeWalkLoad?
+    /// Scope identity W3a review r5 #2: the task of that load's checked request. Every place that
+    /// drops the load cancels it (`dropEpisodeWalkLoad`), and a new load supersedes it, so a walk
+    /// that ended never starts another search.
+    @State private var episodeWalkRequestSlot = EpisodeFallbackSlot()
     /// W4 review r1/r2: what the viewer last asked for against the automatic walks
     /// (`PlayerChoiceLedger`). A choice that takes over at once (`viewerActed`), or an in-player
     /// choice that is pending until it reaches the screen or the player abandons it; each walk holds
@@ -325,9 +329,10 @@ struct StreamPickerView: View {
         // checks against the kept view model.
         var dependencies = FirstPlayAutoPlayController.Dependencies.live(
             type: type, videoId: videoId, season: season, episode: episode, entry: .firstPlay)
+        // Review r5 #1: with the reason a pick is dropped (an identity change is silent).
         dependencies.pickStands = { [weak model] stamp, what in
-            guard let model else { return false }
-            return stamp.map { model.heldActionStands($0, "auto-play \(what)") } ?? model.streamActionStands("auto-play \(what)")
+            guard let model else { return .dropped(.listChanged) }
+            return model.heldPickVerdict(stamp, "auto-play \(what)")
         }
         _autoPlay = StateObject(wrappedValue: FirstPlayAutoPlayController(titleKey: videoId, dependencies: dependencies))
     }
@@ -1808,6 +1813,15 @@ struct StreamPickerView: View {
                 autoPlayLog("[AutoPlay] walk ended (\(reason)) after the viewer's own choice — nothing closed")
                 return
             }
+            if duringFailover, FirstPlayAutoPlayController.Policy.givingUpIsSilent(reason) {
+                // Scope identity W3a review r5 #1: the identity changed under the failover's pick
+                // (the screens are being replaced): the failed player stays as it is, nothing
+                // closes, opens or is reported (spec 9.2.6, reversible choice 4).
+                ledger.walkEnded(.autoFailover)
+                autoPlayArmed = false
+                autoPlayLog("[AutoPlay] walk ended (\(reason)) during a failover — nothing closed or shown")
+                return
+            }
             if duringFailover {
                 ledger.walkEnded(.autoFailover)
                 if let failed = selected { closeFailure(failed, rejectionSettled: false) }
@@ -2175,7 +2189,7 @@ struct StreamPickerView: View {
             episodeWalk?.abandonFailover()
             if let load = episodeWalkLoad, load.contextId == ctx.id, load.failure == nil {
                 autoPlayLog("[AutoPlay] episode walk load dropped: the slow source started")
-                episodeWalkLoad = nil
+                dropEpisodeWalkLoad()
             }
         }
     }
@@ -2211,6 +2225,8 @@ struct StreamPickerView: View {
             return
         }
         let token = UUID()
+        // Review r5 #2: a load for another context is superseded (its request is cancelled below
+        // by the slot's start; its result is dropped by the token).
         episodeWalkLoad = EpisodeWalkLoad(contextId: ctx.id, videoId: ctx.videoId, token: token, failure: failure,
                                           ticket: ledger.gate.ticket)
         let season = ctx.season.map { KotlinInt(int: Int32($0)) }
@@ -2218,9 +2234,9 @@ struct StreamPickerView: View {
         autoPlayLog("[AutoPlay] episode walk: loading candidates (\(failure == nil ? "start-up limit" : "playback failed")) key=\(ctx.streamKey)")
         // Scope identity W3a review r4 #1: the candidate load is a checked request of its own
         // (settle, load, check; one reload on a change), and every pick of the walk goes through
-        // its action point.
+        // its action point. Review r5 #2: it runs in the walk's slot, cancelled with the walk.
         let request = EpisodeFallbackRequest()
-        Task { @MainActor in
+        episodeWalkRequestSlot.start { @MainActor in
             let outcome = await request.run {
                 // The `@Throws` twin: a throw means no candidates (a Kotlin exception out of the
                 // plain suspend export would abort the process).
@@ -2322,8 +2338,15 @@ struct StreamPickerView: View {
             closeFailure(current, rejectionSettled: true)
             // Not an unattended Up Next play (I15): `consecutiveAutoPlays` is the countdown's alone.
             selected = next
-        case .gaveUp:
+        case let .gaveUp(reason, _):
             episodeWalkResumeAtSec = nil
+            if FirstPlayAutoPlayController.Policy.givingUpIsSilent(reason) {
+                // Scope identity W3a review r5 #1: the identity changed under a later pick: as
+                // when it changes during the candidate load, the failed player stays as it is and
+                // nothing opens or is reported (spec 9.2.6, reversible choice 4).
+                autoPlayLog("[AutoPlay] episode walk ended (\(reason)) — nothing opened or shown")
+                return
+            }
             closeFailure(current, rejectionSettled: false)
             openEpisodePicker(for: current)
         }
@@ -2336,10 +2359,17 @@ struct StreamPickerView: View {
         episodeWalkCancellable?.cancel()
         episodeWalkCancellable = nil
         episodeWalk = nil
-        episodeWalkLoad = nil
+        dropEpisodeWalkLoad()
         episodeWalkFailedContextId = nil
         episodeWalkResumeAtSec = nil
         ledger.walkEnded(.episode)
+    }
+
+    /// Review r5 #2: the ONE way the episode walk's candidate load is dropped: its request task is
+    /// cancelled with it, so it stops before any further load, check or retry.
+    private func dropEpisodeWalkLoad() {
+        episodeWalkRequestSlot.cancel()
+        episodeWalkLoad = nil
     }
 
     /// W4 review r1/r2: a choice of the viewer's that takes over the screen (or closes the player)
@@ -2380,7 +2410,7 @@ struct StreamPickerView: View {
     private func interruptWalks(_ why: String) {
         autoPlay.abandonFailover()
         episodeWalk?.abandonFailover()
-        episodeWalkLoad = nil
+        dropEpisodeWalkLoad()
         autoFailoverContextId = nil
         autoFailoverResumeAtSec = nil
         episodeWalkFailedContextId = nil

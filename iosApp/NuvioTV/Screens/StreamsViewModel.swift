@@ -492,8 +492,21 @@ final class StreamsViewModel: ObservableObject {
     /// longer) the current result, are dropped and nothing else moves.
     @discardableResult
     func heldActionStands(_ stamp: StreamRequestStamp<IdentityToken?>, _ what: String) -> Bool {
+        heldPickVerdict(stamp, what) == .stands
+    }
+
+    /// Review r5 #1: the held action point for a walk's pick, with why a dropped pick was dropped
+    /// (`StreamActionDecision.pickVerdict`): the first-play walk's give-up then says list change or
+    /// identity change, never one for the other. `stamp` nil: the current rows' own check.
+    func heldPickVerdict(_ stamp: StreamRequestStamp<IdentityToken?>?, _ what: String) -> StreamPickVerdict {
         let check = requestSeams.check
-        return perform(request.checkHeldAction(stamp) { check($0, $1, $2) }, what) == .proceed
+        let decision: StreamActionDecision
+        if let stamp {
+            decision = perform(request.checkHeldAction(stamp) { check($0, $1, $2) }, what)
+        } else {
+            decision = actionPoint(what)
+        }
+        return decision.pickVerdict(phaseAfter: request.phase)
     }
 
     /// The request and list the current rows came from, for an action that holds them
@@ -519,8 +532,8 @@ final class StreamsViewModel: ObservableObject {
         case let .finish(outcome):
             StreamProbe.log("\(what) dropped: request end outcome=\(outcome)")
             republish()
-        case .drop:
-            StreamProbe.log("\(what) dropped: the list it was handed no longer stands")
+        case let .drop(reason):
+            StreamProbe.log("\(what) dropped: the list it was handed no longer stands (\(reason))")
         }
         return decision
     }

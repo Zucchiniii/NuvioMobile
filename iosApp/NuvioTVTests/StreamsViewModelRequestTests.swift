@@ -628,8 +628,8 @@ final class StreamsViewModelRequestTests: XCTestCase {
             directURL: { stream in let url: String? = stream.url; return url.flatMap(URL.init(string:)) },
             canResolve: { _ in false }, resolve: { _ in .failed(reason: "none", rejectsLink: false) })
         deps.pickStands = { [weak vm] stamp, what in
-            guard let vm else { return false }
-            return stamp.map { vm.heldActionStands($0, what) } ?? vm.streamActionStands(what)
+            guard let vm else { return .dropped(.listChanged) }
+            return vm.heldPickVerdict(stamp, what)
         }
         let walk = FirstPlayAutoPlayController(titleKey: "tt1:1:2", dependencies: deps)
         let sink = walk.events.sink { recorded.all.append($0) }
@@ -646,6 +646,48 @@ final class StreamsViewModelRequestTests: XCTestCase {
             XCTAssertTrue(duringFailover)
         }
         XCTAssertTrue(vm.isLoading, "the list reloads")
+        sink.cancel()
+    }
+
+    /// Review r5 #1: the same walk, but the identity changes while the handed-over source plays
+    /// (after the candidates loaded, before the failover pick): nothing plays, the walk's give-up
+    /// says `.identityChanged`, which the picker carries out silently (the failed player stays; no
+    /// list, no toast), and the request ends silently: no reload, no "Stream lookup failed.".
+    /// Break: flatten the silent outcome (`pickVerdict` maps `finish(.silent)` to `.listChanged`)
+    /// → the give-up says `.listChanged` and the picker would close to the list.
+    func testFailoverAfterAnIdentityChangeIsSilent() async {
+        let (vm, _) = await handedOver()
+        final class Events { var all: [FirstPlayAutoPlayController.Event] = [] }
+        let recorded = Events()
+        var deps = FirstPlayAutoPlayController.Dependencies(
+            expectedToken: { Self.token }, consumeAutoPlay: {}, cachedOnly: { false },
+            isCachedDebridLink: { _ in false }, rejected: { _ in [] }, reject: { _, _ in }, invalidate: { _ in },
+            directURL: { stream in let url: String? = stream.url; return url.flatMap(URL.init(string:)) },
+            canResolve: { _ in false }, resolve: { _ in .failed(reason: "none", rejectsLink: false) })
+        deps.pickStands = { [weak vm] stamp, what in
+            guard let vm else { return .dropped(.listChanged) }
+            return vm.heldPickVerdict(stamp, what)
+        }
+        let walk = FirstPlayAutoPlayController(titleKey: "tt1:1:2", dependencies: deps)
+        let sink = walk.events.sink { recorded.all.append($0) }
+        walk.arm()
+        walk.ingest(vm.autoPlayFeed)
+        guard case let .play(first, _, _, _, _)? = recorded.all.first else { return XCTFail("nothing played") }
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)   // the profile switched mid-playback
+        XCTAssertTrue(walk.failover(afterFailureOf: first.streamKey, addonId: nil))
+        XCTAssertEqual(recorded.all.count, 2)
+        if case .play? = recorded.all.last { XCTFail("a source from the old list played") }
+        guard case let .gaveUp(reason, duringFailover)? = recorded.all.last else { return XCTFail("no give-up") }
+        XCTAssertEqual(reason, .identityChanged)
+        XCTAssertTrue(duringFailover)
+        XCTAssertTrue(FirstPlayAutoPlayController.Policy.givingUpIsSilent(reason), "nothing opens")
+        XCTAssertFalse(FirstPlayAutoPlayController.Policy.givingUpShowsToast(reason, duringFailover: true,
+                                                                             listHasRows: true), "nothing is reported")
+        XCTAssertEqual(vm.request.phase, .finished(.silent))
+        XCTAssertNotEqual(vm.emptyReason, Self.fetchFailed)
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 0, "no reload")
+        XCTAssertEqual(loads, [false])
         sink.cancel()
     }
 

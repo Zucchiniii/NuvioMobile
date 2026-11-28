@@ -182,10 +182,52 @@ nonisolated enum StreamActionDecision: Equatable {
     /// the action is dropped and the request ends with that outcome (the tracker is finished).
     case finish(StreamRequestOutcome)
     /// Review r4 #1 (held actions only, `checkHeldAction`): the list the action's rows were handed
-    /// from no longer stands (changed, or the identity changed), and that list's request is not the
-    /// tracker's current result (left, superseded, or already re-settled): the action is dropped and
-    /// nothing else moves (the tracker is unchanged; its own request runs its own course).
-    case drop
+    /// from no longer stands, and that list's request is not the tracker's current result (left,
+    /// superseded, or already re-settled): the action is dropped and nothing else moves (the tracker
+    /// is unchanged; its own request runs its own course). Review r5 #1: with why (a changed list,
+    /// or a changed identity), so an identity change is never reported as a list change.
+    case drop(StreamDropReason)
+}
+
+/// Review r5 #1: why the list an action holds no longer stands.
+nonisolated enum StreamDropReason: Equatable {
+    /// The add-on list changed (generation or revision), or the rows are not the request's own.
+    case listChanged
+    /// The identity changed: the screens are being replaced; nothing is reported.
+    case identityChanged
+}
+
+/// Review r5 #1: the answer a walk's pick gets at its action point (`FirstPlayAutoPlayController
+/// .Dependencies.pickStands`): the pick goes on, or it is dropped with the reason the walk's
+/// give-up carries on (`GiveUpReason.listChanged` / `.identityChanged`).
+nonisolated enum StreamPickVerdict: Equatable {
+    case stands
+    case dropped(StreamDropReason)
+}
+
+extension StreamActionDecision {
+    /// Review r5 #1: the ONE mapping of an action-point decision to a walk pick's verdict, so a
+    /// silent outcome is never flattened into a list change. `phaseAfter`: the tracker's phase once
+    /// the decision was taken (an `.ignore` of a request that already ended silently is silent too).
+    ///
+    /// | decision                                   | verdict                    |
+    /// | proceed                                    | stands                     |
+    /// | finish(silent), drop(identityChanged)      | dropped(identityChanged)   |
+    /// | ignore while finished(silent)              | dropped(identityChanged)   |
+    /// | reload, finish(failed), drop(listChanged), | dropped(listChanged)       |
+    /// |   any other ignore                         |                            |
+    nonisolated func pickVerdict(phaseAfter: StreamRequestPhase?) -> StreamPickVerdict {
+        switch self {
+        case .proceed:
+            return .stands
+        case .finish(.silent), .drop(.identityChanged):
+            return .dropped(.identityChanged)
+        case .ignore where phaseAfter == .finished(.silent):
+            return .dropped(.identityChanged)
+        case .ignore, .reload, .finish, .drop(.listChanged):
+            return .dropped(.listChanged)
+        }
+    }
 }
 
 /// Review r4 #1: what an action holds when it acts LATER on rows it was handed earlier: a walk's
@@ -272,8 +314,8 @@ extension StreamRequestTracker {
     /// | stamp's request, same generation and revision,   | the record's     | as `checkAction(rowsAreOwn: true)`                 |
     /// |   loading or finished(loaded)                    |   (= the stamp)  |                                                    |
     /// | anything else: no request (left), another        | the stamp's      | ready            | proceed        | unchanged          |
-    /// |   request, the stamp's request re-settled or     |   token, gen,    | changed          | drop           | unchanged          |
-    /// |   reloaded since, finished silent or failed      |   revision       | identityChanged  | drop           | unchanged          |
+    /// |   request, the stamp's request re-settled or     |   token, gen,    | changed          | drop(list)     | unchanged          |
+    /// |   reloaded since, finished silent or failed      |   revision       | identityChanged  | drop(identity) | unchanged          |
     mutating func checkHeldAction(_ stamp: StreamRequestStamp<Token>,
                                   check: (Token, Int64, Int64) -> AddonSettledCheckResult) -> StreamActionDecision {
         if let now = self.stamp, now.requestId == stamp.requestId,
@@ -282,7 +324,8 @@ extension StreamRequestTracker {
         }
         switch check(stamp.token, stamp.generation, stamp.revision) {
         case .ready: return .proceed
-        case .changed, .identityChanged: return .drop
+        case .changed: return .drop(.listChanged)
+        case .identityChanged: return .drop(.identityChanged)
         }
     }
 }
@@ -313,11 +356,17 @@ final class EpisodeFallbackRequest {
 
     /// Runs the request to its terminal outcome. `load` is called once, and once more for the one
     /// reload; it returns what the episode's search holds (its own deadline bounds it).
+    /// Review r5 #2: a cancelled run (its walk ended or was superseded: `EpisodeFallbackSlot`)
+    /// stops at the next step, silently: never a load, a check or the retry's settle after it.
     func run(_ load: @MainActor () async -> [StreamItem]) async -> Outcome {
         let id = tracker.begin(token: seams.currentToken())
         var streams: [StreamItem] = []
         var action = StreamRequestAction.awaitSettle
         while true {
+            if Task.isCancelled {
+                autoPlayLog("[AutoPlay] episode walk: candidate request cancelled — stopped, nothing more loads")
+                return .silent
+            }
             switch action {
             case .awaitSettle:
                 let result = await seams.awaitSettle(tracker.token(of: id) ?? nil)
@@ -340,14 +389,50 @@ final class EpisodeFallbackRequest {
 
     /// The walk's ONE action point: a pick from the loaded candidates acts only while their list
     /// stands (`checkAction`; a loaded result is the request's own). Any other decision drops the
-    /// pick (the walk then ends; the episode's own picker loads a fresh list).
-    func pickStands(_ what: String) -> Bool {
+    /// pick, with its reason (review r5 #1): a list change ends the walk and the episode's own
+    /// picker loads a fresh list; an identity change ends it silently (the failed player stays).
+    func pickStands(_ what: String) -> StreamPickVerdict {
         let check = seams.check
         let decision = tracker.checkAction(rowsAreOwn: true) { check($0, $1, $2) }
-        if decision != .proceed {
-            autoPlayLog("[AutoPlay] episode walk \(what) dropped: the add-on list it came from no longer stands (\(decision))")
+        let verdict = decision.pickVerdict(phaseAfter: tracker.phase)
+        if verdict != .stands {
+            autoPlayLog("[AutoPlay] episode walk \(what) dropped: the add-on list it came from no longer stands (\(decision) → \(verdict))")
         }
-        return decision == .proceed
+        return verdict
+    }
+}
+
+/// Review r5 #2: the one in-flight candidate request of the picker's episode walk. Starting one
+/// cancels the one before it (a superseding walk); `cancel()` ends it with its walk (the player
+/// closed, another episode plays, the viewer acted, the slow source started). A cancelled request
+/// stops at its next step (`EpisodeFallbackRequest.run`), so a departed walk never starts a search.
+@MainActor
+final class EpisodeFallbackSlot {
+    private var task: Task<Void, Never>?
+    private var taskId: UUID?
+
+    var isRunning: Bool { task != nil }
+
+    /// Starts `work` as the slot's request, cancelling the earlier one first.
+    @discardableResult
+    func start(_ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        task?.cancel()
+        let id = UUID()
+        taskId = id
+        let started = Task { @MainActor [weak self] in
+            await work()
+            guard let self, self.taskId == id else { return }
+            self.task = nil
+            self.taskId = nil
+        }
+        task = started
+        return started
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        taskId = nil
     }
 }
 

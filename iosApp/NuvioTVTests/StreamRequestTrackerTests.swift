@@ -317,10 +317,34 @@ final class StreamRequestTrackerTests: XCTestCase {
                         (expected, nextPhase) = retried ? (.finish(.failed), .finished(.failed)) : (.reload, .settling)
                     }
                 } else {
-                    (expected, nextPhase) = (result == .ready ? .proceed : .drop, before)
+                    (expected, nextPhase) = (result == .ready ? .proceed
+                                             : .drop(result == .changed ? .listChanged : .identityChanged), before)
                 }
                 XCTAssertEqual(decision, expected, label)
                 XCTAssertEqual(t.phase, nextPhase, "\(label): the tracker moves only for its own current result")
+            }
+        }
+    }
+
+    /// Review r5 #1: the one mapping of an action-point decision to a walk pick's verdict, every
+    /// decision and phase. An identity change (`finish(.silent)`, `drop(.identityChanged)`, an
+    /// ignore of a request that already ended silently) is never reported as a list change.
+    /// Break: map `finish(.silent)` / `drop(.identityChanged)` to `.listChanged` → this fails.
+    func testPickVerdictKeepsTheIdentityReason() {
+        let phases: [StreamRequestPhase?] = [nil, .settling, .loading, .checking, .finished(.loaded),
+                                             .finished(.silent), .finished(.failed)]
+        let decisions: [StreamActionDecision] = [.proceed, .ignore, .reload, .finish(.silent), .finish(.failed),
+                                                 .finish(.loaded), .drop(.listChanged), .drop(.identityChanged)]
+        for phase in phases {
+            for decision in decisions {
+                let expected: StreamPickVerdict
+                switch decision {
+                case .proceed: expected = .stands
+                case .finish(.silent), .drop(.identityChanged): expected = .dropped(.identityChanged)
+                case .ignore where phase == .finished(.silent): expected = .dropped(.identityChanged)
+                default: expected = .dropped(.listChanged)
+                }
+                XCTAssertEqual(decision.pickVerdict(phaseAfter: phase), expected, "\(decision) \(String(describing: phase))")
             }
         }
     }
