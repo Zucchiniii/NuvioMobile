@@ -50,14 +50,15 @@ final class StreamsViewModelRequestTests: XCTestCase {
 
     private func state(token: String? = StreamsViewModelRequestTests.token, streams: [String] = [],
                        loading: Bool = false, reason: StreamsEmptyStateReason? = nil,
-                       auto: String? = nil) -> StreamsUiState {
+                       auto: String? = nil, candidates: [String]? = nil) -> StreamsUiState {
         let groups = streams.isEmpty ? [] : [AddonStreamGroup(addonName: "Add-on", addonId: "addon:a",
                                                                streams: streams.map(stream), isLoading: loading,
                                                                error: nil)]
         return StreamsUiState(
             requestToken: token, groups: groups, activeAddonIds: [], installedAddonIds: [],
             selectedFilter: nil, isAnyLoading: loading, emptyStateReason: reason,
-            autoPlayStream: auto.map(stream), autoPlayCandidates: auto.map { [stream($0)] } ?? [],
+            autoPlayStream: auto.map(stream),
+            autoPlayCandidates: (candidates ?? auto.map { [$0] } ?? []).map(stream),
             isDirectAutoPlayFlow: auto != nil, showDirectAutoPlayOverlay: false, overlayMessage: nil)
     }
 
@@ -546,6 +547,104 @@ final class StreamsViewModelRequestTests: XCTestCase {
         vm.receive(state(streams: ["A"], loading: true, auto: "A"))
         XCTAssertEqual(vm.autoPlayFeed.autoPlayStream?.name, "A", "its own candidate, checked, is handed over")
         XCTAssertEqual(owner.checks.count, 1)
+    }
+
+    // MARK: - Review r4 #1: held actions (the first-play walk, Try Next Source, an engine retry)
+
+    /// A request that handed a candidate over (settled at (1, 0), its own rows, the candidate
+    /// admitted): the feed carries the stamp the walk checks every later pick against.
+    private func handedOver() async -> (StreamsViewModel, StreamRequestStamp<IdentityToken?>) {
+        let vm = makeViewModel()
+        vm.beginRequestForTesting()
+        await settle(vm)
+        vm.receive(state(streams: ["A", "B"], auto: "A", candidates: ["A", "B"]))
+        XCTAssertEqual(vm.autoPlayFeed.autoPlayStream?.name, "A")
+        let stamp = try! XCTUnwrap(vm.autoPlayFeed.requestStamp)
+        XCTAssertEqual(stamp.generation, 1)
+        XCTAssertEqual(stamp.revision, 0)
+        return (vm, stamp)
+    }
+
+    /// The sharing setting changes between the first pick and a failover, with the picker's
+    /// request still the one the candidates came from: the failover pick is dropped and the request
+    /// runs its one reload (loading, a new settle wait). Break: drop the action point in the walk
+    /// (`FirstPlayAutoPlayController.tryNext`) → `testFailoverAfterASharingChangePlaysNothing` plays.
+    func testHeldPickAfterASharingChangeReloadsTheRequest() async {
+        let (vm, stamp) = await handedOver()
+        XCTAssertTrue(vm.heldActionStands(stamp, "failover pick"), "unchanged: the pick stands")
+        owner.generation = 2
+        XCTAssertFalse(vm.heldActionStands(stamp, "failover pick"))
+        XCTAssertTrue(vm.isLoading, "the list reloads behind the player")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 1)
+        await settle(vm)
+        XCTAssertEqual(loads, [false, true], "the request's one reload")
+    }
+
+    /// The picker left (the player's cover took it off screen, `stop()`): a held pick is checked
+    /// against its own list directly; it stands while that list stands, and is dropped (nothing
+    /// else moves: no reload, no settle wait) once it changed. Break: drop the direct check in
+    /// `checkHeldAction` → the pick after the change proceeds.
+    func testHeldPickAfterThePickerLeftIsCheckedAgainstItsOwnList() async {
+        let (vm, stamp) = await handedOver()
+        vm.endRequestForTesting()
+        XCTAssertTrue(vm.heldActionStands(stamp, "failover pick"))
+        owner.generation = 2
+        XCTAssertFalse(vm.heldActionStands(stamp, "failover pick"))
+        owner.generation = 1
+        owner.currentToken = AddonRequestTestOwner.token(epoch: 2)
+        XCTAssertFalse(vm.heldActionStands(stamp, "failover pick"), "the identity changed")
+        await drainMainActor()
+        XCTAssertEqual(owner.pendingSettles, 0)
+        XCTAssertEqual(loads, [false])
+    }
+
+    /// A newer request (a stale-link reload) does not make the held list wrong by itself: an
+    /// unchanged list stands; a changed one is dropped without touching the new request.
+    func testHeldPickAcrossANewerRequest() async {
+        let (vm, stamp) = await handedOver()
+        vm.beginRequestForTesting(reload: true)
+        await drainMainActor()
+        XCTAssertTrue(vm.heldActionStands(stamp, "failover pick"))
+        owner.revision = 1
+        XCTAssertFalse(vm.heldActionStands(stamp, "failover pick"))
+        XCTAssertEqual(vm.request.phase, .settling, "the new request is untouched")
+        XCTAssertEqual(owner.pendingSettles, 1, "only the new request's own settle wait")
+    }
+
+    /// End to end with the real walk: the candidate is handed over and plays; the sharing setting
+    /// changes while it plays; the player fails: nothing from the old list plays, the walk ends
+    /// `.listChanged` during the failover (the picker shows the list, no toast), and the list
+    /// reloads. Break: drop the action point in `tryNext` → B plays.
+    func testFailoverAfterASharingChangePlaysNothing() async {
+        let (vm, _) = await handedOver()
+        final class Events { var all: [FirstPlayAutoPlayController.Event] = [] }
+        let recorded = Events()
+        var deps = FirstPlayAutoPlayController.Dependencies(
+            expectedToken: { Self.token }, consumeAutoPlay: {}, cachedOnly: { false },
+            isCachedDebridLink: { _ in false }, rejected: { _ in [] }, reject: { _, _ in }, invalidate: { _ in },
+            directURL: { stream in let url: String? = stream.url; return url.flatMap(URL.init(string:)) },
+            canResolve: { _ in false }, resolve: { _ in .failed(reason: "none", rejectsLink: false) })
+        deps.pickStands = { [weak vm] stamp, what in
+            guard let vm else { return false }
+            return stamp.map { vm.heldActionStands($0, what) } ?? vm.streamActionStands(what)
+        }
+        let walk = FirstPlayAutoPlayController(titleKey: "tt1:1:2", dependencies: deps)
+        let sink = walk.events.sink { recorded.all.append($0) }
+        walk.arm()
+        walk.ingest(vm.autoPlayFeed)
+        guard case let .play(first, _, _, _, _)? = recorded.all.first else { return XCTFail("nothing played") }
+        XCTAssertEqual(first.stream.name, "A")
+        owner.generation = 2                               // the sharing setting changed mid-playback
+        XCTAssertTrue(walk.failover(afterFailureOf: first.streamKey, addonId: nil))
+        XCTAssertEqual(recorded.all.count, 2)
+        if case .play? = recorded.all.last { XCTFail("a source from the old list played") }
+        if case let .gaveUp(reason, duringFailover)? = recorded.all.last {
+            XCTAssertEqual(reason, .listChanged)
+            XCTAssertTrue(duringFailover)
+        }
+        XCTAssertTrue(vm.isLoading, "the list reloads")
+        sink.cancel()
     }
 
     /// A deduplicated request publishes nothing new: the value the load left is judged at once.

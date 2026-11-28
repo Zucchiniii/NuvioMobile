@@ -59,6 +59,9 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
         var cachedOnly = false
         var unresolvable: Set<String> = []
         var networkSatisfied = true
+        /// Review r4 #1: the action point's verdict on each pick, and what it was asked.
+        var listStands = true
+        private(set) var pickAsks: [(stamp: StreamRequestStamp<IdentityToken?>?, what: String)] = []
         private(set) var resolveCalls: [String] = []
         private(set) var invalidated: [String] = []
         private(set) var consumed = 0
@@ -105,6 +108,10 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
                 networkSatisfied: { [unowned self] in self.networkSatisfied }
             )
             deps.maxAttempts = capProvider ?? { maxAttempts }
+            deps.pickStands = { [unowned self] stamp, what in
+                self.pickAsks.append((stamp, what))
+                return self.listStands
+            }
             deps.now = { [unowned self] in self.clock }
             deps.resolveFresh = { [unowned self] stream in
                 let name = stream.name ?? ""
@@ -1102,5 +1109,113 @@ final class FirstPlayAutoPlayControllerTests: XCTestCase {
                                          stream("Z", addon: "addon:z")]))
         await waitUntil { !harness.played.isEmpty }
         XCTAssertEqual(harness.resolveCalls, ["X0", "Z"])
+    }
+
+    // MARK: - Scope identity W3a review r4 #1: every pick through the action point
+
+    private static let stamp = StreamRequestStamp<IdentityToken?>(
+        requestId: UUID(), token: AddonRequestTestOwner.token(epoch: 1), generation: 3, revision: 2)
+
+    /// Each pick is asked about at the moment it is selected (the first one at hand-over, then one
+    /// per candidate the walk moves to), with the stamp the feed handed over.
+    func testEveryPickIsAskedWithTheWalksStamp() async {
+        let harness = Harness()
+        harness.plans = ["T1": .fail, "T2": .fail, "T3": .succeed]
+        let controller = harness.makeController()
+        controller.arm()
+        var handed = feed(settled: [stream("T1"), stream("T2"), stream("T3")])
+        handed.requestStamp = Self.stamp
+        controller.ingest(handed)
+        await waitUntil { harness.played.count == 1 }
+        XCTAssertEqual(harness.played.map(\.name), ["T3"])
+        XCTAssertEqual(harness.pickAsks.count, 3, "one ask per pick")
+        XCTAssertTrue(harness.pickAsks.allSatisfy { $0.stamp == Self.stamp })
+        XCTAssertEqual(controller.walkStamp, Self.stamp)
+    }
+
+    /// A failover after the list changed mid-playback (a sharing change while the first source
+    /// played): the next candidate is never played; the walk ends `.listChanged` during the
+    /// failover, nothing is counted or remembered. Break: drop the action point in `tryNext` → B1
+    /// (from the old list) plays.
+    func testFailoverPickIsDroppedWhenTheListChangedMidPlayback() async {
+        let harness = Harness()
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("A1", direct: true), stream("B1", direct: true)]))
+        XCTAssertEqual(harness.played.map(\.name), ["A1"])
+        harness.listStands = false
+        let failedKey = stream("A1", direct: true).playbackStreamKey
+        XCTAssertTrue(controller.failover(afterFailureOf: failedKey, addonId: nil))
+        XCTAssertEqual(harness.played.map(\.name), ["A1"], "the old list's next candidate played")
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.listChanged])
+        XCTAssertEqual(harness.gaveUp.map(\.1), [true])
+        XCTAssertEqual(controller.phase, .exhausted)
+        XCTAssertEqual(controller.attemptsUsed, 1, "a dropped pick uses no attempt")
+        XCTAssertTrue(harness.rejectedByTitle.isEmpty)
+    }
+
+    /// The first pick at hand-over dropped: nothing resolves or plays; the walk gives up
+    /// `.listChanged` (not during a failover). Break: as above → T1 resolves.
+    func testFirstPickDroppedResolvesNothing() async {
+        let harness = Harness()
+        harness.listStands = false
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("T1"), stream("T2")]))
+        await drainMainActor()
+        XCTAssertTrue(harness.resolveCalls.isEmpty)
+        XCTAssertTrue(harness.played.isEmpty)
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.listChanged])
+        XCTAssertEqual(harness.gaveUp.map(\.1), [false])
+    }
+
+    /// A start-up-limit walk whose pick is dropped stands down: the slow source keeps loading (no
+    /// give-up event, settled). Break: as above → B1 plays.
+    func testStartupLimitWalkStandsDownOnADroppedPick() async {
+        let harness = Harness()
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("A1", direct: true), stream("B1", direct: true)]))
+        harness.listStands = false
+        let slowKey = stream("A1", direct: true).playbackStreamKey
+        XCTAssertTrue(controller.failover(afterFailureOf: slowKey, addonId: nil, reason: .startupLimit))
+        XCTAssertEqual(harness.played.map(\.name), ["A1"])
+        XCTAssertTrue(harness.gaveUp.isEmpty)
+        XCTAssertEqual(controller.phase, .done)
+    }
+
+    /// A refresh selects the failed source again: through the action point too. Break: drop the
+    /// action point before `beginRefresh` → the fresh resolve runs and D1 plays again.
+    func testRefreshIsDroppedWhenTheListChanged() async {
+        let harness = Harness()
+        harness.freshPlans = ["D1": .newLink]
+        let controller = harness.makeController()
+        controller.arm()
+        controller.ingest(feed(settled: [stream("D1"), stream("D2")]))
+        await waitUntil { harness.played.count == 1 }
+        harness.clock += 61
+        harness.listStands = false
+        let d1 = FirstPlayAutoPlayController.Candidate(stream: stream("D1"))
+        XCTAssertTrue(controller.failover(afterFailureOf: d1.streamKey, addonId: nil, refreshFirst: d1,
+                                          failedURL: URL(string: "https://resolved.example/D1")))
+        await drainMainActor()
+        XCTAssertTrue(harness.freshCalls.isEmpty)
+        XCTAssertEqual(harness.played.count, 1)
+        XCTAssertEqual(harness.gaveUp.map(\.0), [.listChanged])
+    }
+
+    /// The picker says nothing about a walk the action point ended (nothing was tried); every other
+    /// give-up keeps today's toast rule. Break: drop the `.listChanged` clause → a toast.
+    func testAListChangeGivesUpWithoutTheToast() {
+        typealias P = FirstPlayAutoPlayController.Policy
+        for failover in [false, true] {
+            for rows in [false, true] {
+                XCTAssertFalse(P.givingUpShowsToast(.listChanged, duringFailover: failover, listHasRows: rows))
+                for reason in [FirstPlayAutoPlayController.GiveUpReason.noCandidates, .allFailed, .searchTimedOut] {
+                    XCTAssertEqual(P.givingUpShowsToast(reason, duringFailover: failover, listHasRows: rows),
+                                   failover || rows)
+                }
+            }
+        }
     }
 }

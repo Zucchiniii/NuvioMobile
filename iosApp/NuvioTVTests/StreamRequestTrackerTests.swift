@@ -228,4 +228,100 @@ final class StreamRequestTrackerTests: XCTestCase {
         XCTAssertEqual(t.checkAction(rowsAreOwn: false) { token, g, _ in XCTAssertEqual(token, 4); XCTAssertEqual(g, 2); return .changed },
                        .finish(.failed), "a loaded result is checked whatever produced the rows")
     }
+
+    // MARK: - Review r4 #1: held actions
+
+    /// The stamp exists exactly while the request has rows to act on, and names them.
+    func testStampOnlyWhileTheRequestHasAResult() {
+        let phases: [StreamRequestPhase] = [.settling, .loading, .checking,
+                                            .finished(.loaded), .finished(.silent), .finished(.failed)]
+        for phase in phases {
+            let (t, id) = tracker(in: phase)
+            switch phase {
+            case .loading, .finished(.loaded):
+                XCTAssertEqual(t.stamp?.requestId, id, "\(phase)")
+                XCTAssertEqual(t.stamp?.token, 1, "\(phase)")
+                XCTAssertEqual(t.stamp?.generation, 2, "\(phase)")
+                XCTAssertEqual(t.stamp?.revision, 1, "\(phase)")
+            default:
+                XCTAssertNil(t.stamp, "\(phase)")
+            }
+        }
+        XCTAssertNil(Tracker().stamp)
+    }
+
+    /// Every tracker state a held stamp can meet (its own request in every phase, first try and
+    /// after the retry; its request re-settled and reloaded at other values; another request; no
+    /// request) × every check result: the decision, what the check was asked with, the next phase.
+    /// Break: drop the direct check in `checkHeldAction` (proceed when the stamp is not the current
+    /// result) → a held pick of a list that changed after its request was left proceeds.
+    func testHeldActionExhaustive() {
+        enum Where: CustomStringConvertible {
+            case own(StreamRequestPhase, retried: Bool)
+            case reloadedSince
+            case anotherRequest
+            case noRequest
+            var description: String {
+                switch self {
+                case let .own(phase, retried): return "own \(phase) retried=\(retried)"
+                case .reloadedSince: return "reloaded since"
+                case .anotherRequest: return "another request"
+                case .noRequest: return "no request"
+                }
+            }
+        }
+        var places: [Where] = [.reloadedSince, .anotherRequest, .noRequest]
+        for phase in [StreamRequestPhase.settling, .loading, .checking, .finished(.loaded),
+                      .finished(.silent), .finished(.failed)] {
+            places.append(.own(phase, retried: false))
+            if phase == .loading || phase == .finished(.loaded) { places.append(.own(phase, retried: true)) }
+        }
+        let held = StreamRequestStamp(requestId: UUID(), token: 1, generation: 2, revision: 1)
+        for place in places {
+            for result in [AddonSettledCheckResult.ready, .changed, .identityChanged] {
+                var t = Tracker()
+                var stamp = held
+                var matchesCurrent = false
+                switch place {
+                case let .own(phase, retried):
+                    let (fixture, id) = tracker(in: phase, retried: retried)
+                    t = fixture
+                    // The stamp the rows were handed under: the request's own (2, 1) read.
+                    stamp = StreamRequestStamp(requestId: id, token: 1, generation: 2, revision: 1)
+                    matchesCurrent = phase == .loading || phase == .finished(.loaded)
+                case .reloadedSince:
+                    let id = t.begin(token: 1)
+                    stamp = StreamRequestStamp(requestId: id, token: 1, generation: 2, revision: 1)
+                    _ = t.handle(.settle(.settled(generation: 3, revision: 0)), requestId: id)
+                case .anotherRequest:
+                    let id = t.begin(token: 1)
+                    _ = t.handle(.settle(.settled(generation: 2, revision: 1)), requestId: id)
+                case .noRequest:
+                    break
+                }
+                let before = t.phase
+                var asked: [(Int, Int64, Int64)] = []
+                let decision = t.checkHeldAction(stamp) { token, g, r in asked.append((token, g, r)); return result }
+                let label = "\(place) \(result)"
+                XCTAssertEqual(asked.count, 1, "\(label): asked exactly once")
+                XCTAssertEqual(asked.first?.1, 2, label)
+                XCTAssertEqual(asked.first?.2, 1, label)
+                let retried: Bool = { if case let .own(_, r) = place { return r }; return false }()
+                let expected: StreamActionDecision
+                let nextPhase: StreamRequestPhase?
+                if matchesCurrent {
+                    switch result {
+                    case .ready: (expected, nextPhase) = (.proceed, before)
+                    case .identityChanged: (expected, nextPhase) = (.finish(.silent), .finished(.silent))
+                    case .changed:
+                        (expected, nextPhase) = retried ? (.finish(.failed), .finished(.failed)) : (.reload, .settling)
+                    }
+                } else {
+                    (expected, nextPhase) = (result == .ready ? .proceed : .drop, before)
+                }
+                XCTAssertEqual(decision, expected, label)
+                XCTAssertEqual(t.phase, nextPhase, "\(label): the tracker moves only for its own current result")
+            }
+        }
+    }
 }

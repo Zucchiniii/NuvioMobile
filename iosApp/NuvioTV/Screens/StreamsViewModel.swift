@@ -405,6 +405,14 @@ final class StreamsViewModel: ObservableObject {
         request.cancel()
     }
 
+    /// Review r4 #4: the ONE start of the request's one reload (from its completion check or an
+    /// action point): the rows shown stop counting as its own until the reload's load is issued,
+    /// and it awaits the settle again.
+    private func reSettle(_ id: UUID) {
+        rawIsCurrentLoad = false
+        awaitSettle(id)
+    }
+
     private func awaitSettle(_ id: UUID) {
         guard request.isCurrent(id) else { return }
         let token = request.token(of: id) ?? nil
@@ -425,8 +433,7 @@ final class StreamsViewModel: ObservableObject {
             return
         case .awaitSettle:
             StreamProbe.log("request changed id=\(id.uuidString.prefix(8)) — re-settling for one reload")
-            rawIsCurrentLoad = false
-            awaitSettle(id)
+            reSettle(id)
         case let .load(retry):
             rawIsCurrentLoad = false
             loadSeams.load(retry || requestIsReload, type, videoId, parentMetaId, season, episode, requestManual)
@@ -477,12 +484,29 @@ final class StreamsViewModel: ObservableObject {
     @discardableResult
     func streamActionStands(_ what: String) -> Bool { actionPoint(what) == .proceed }
 
+    /// Review r4 #1: the same action point for an action on rows HELD since an earlier moment (the
+    /// first-play walk's every pick, the list "Try Next Source" kept at the press, an engine retry
+    /// of the failed source): `stamp` is the request and list those rows came from
+    /// (`StreamRequestTracker.checkHeldAction`). Rows of the current result run the request's
+    /// outcomes as above; rows of a list that no longer stands, from a request that is not (or no
+    /// longer) the current result, are dropped and nothing else moves.
+    @discardableResult
+    func heldActionStands(_ stamp: StreamRequestStamp<IdentityToken?>, _ what: String) -> Bool {
+        let check = requestSeams.check
+        return perform(request.checkHeldAction(stamp) { check($0, $1, $2) }, what) == .proceed
+    }
+
+    /// The request and list the current rows came from, for an action that holds them
+    /// (`heldActionStands`); nil while the request has no result to act on.
+    var requestStamp: StreamRequestStamp<IdentityToken?>? { request.stamp }
+
     private func actionPoint(_ what: String) -> StreamActionDecision {
         let check = requestSeams.check
-        let id = request.currentId
-        let decision = request.checkAction(rowsAreOwn: rowsAreOwn) { token, generation, revision in
-            check(token, generation, revision)
-        }
+        return perform(request.checkAction(rowsAreOwn: rowsAreOwn) { check($0, $1, $2) }, what)
+    }
+
+    /// The ONE place an action point's decision is carried out (both kinds of action).
+    private func perform(_ decision: StreamActionDecision, _ what: String) -> StreamActionDecision {
         switch decision {
         case .proceed:
             break
@@ -490,12 +514,13 @@ final class StreamsViewModel: ObservableObject {
             StreamProbe.log("\(what) ignored: the rows are not the current request's own")
         case .reload:
             StreamProbe.log("\(what) dropped: the add-on list changed — re-settling for one reload")
-            rawIsCurrentLoad = false
-            if let id { awaitSettle(id) }
+            if let id = request.currentId { reSettle(id) }
             republish()
         case let .finish(outcome):
             StreamProbe.log("\(what) dropped: request end outcome=\(outcome)")
             republish()
+        case .drop:
+            StreamProbe.log("\(what) dropped: the list it was handed no longer stands")
         }
         return decision
     }
@@ -525,7 +550,7 @@ final class StreamsViewModel: ObservableObject {
             switch actionPoint("auto-play candidate") {
             case .proceed:
                 break
-            case .ignore:
+            case .ignore, .drop:
                 presented = Self.loadingView(presented, force: true)
             case .reload, .finish:
                 return // the action point republished the request's new phase
@@ -764,7 +789,10 @@ final class StreamsViewModel: ObservableObject {
             autoPlayCandidates: state.autoPlayCandidates,
             isDirectAutoPlayFlow: state.isDirectAutoPlayFlow,
             isAnyLoading: state.isAnyLoading,
-            hasOutcome: !state.groups.isEmpty || state.emptyStateReason != nil
+            hasOutcome: !state.groups.isEmpty || state.emptyStateReason != nil,
+            // Review r4 #1: the list a candidate handed over here came from; the walk checks every
+            // later pick against it.
+            requestStamp: autoStream != nil || !state.autoPlayCandidates.isEmpty ? request.stamp : nil
         )
         if feed != autoPlayFeed { autoPlayFeed = feed }
     }

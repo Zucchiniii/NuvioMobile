@@ -907,6 +907,9 @@ final class NextEpisodeEngine: ObservableObject {
             case let .finish(outcome):
                 print("[UpNext] \(what) dropped: source list ended \(outcome)")
                 if let id { performSourceListAction(.finish(outcome), id, generation: sourceLoadGeneration) }
+            case .drop:
+                // Never from `checkAction` (held actions only); dropped like an ignored one.
+                print("[UpNext] \(what) dropped")
             }
             return false
         case let .search(immediate):
@@ -919,25 +922,13 @@ final class NextEpisodeEngine: ObservableObject {
                 print("[UpNext] \(what) ignored: the search's request has no result to act on")
             case .reload:
                 print("[UpNext] \(what) dropped: the add-on list changed — the search reloads once")
-                endResolveWalk()
-                countdownTask?.cancel()
-                countdownTask = nil
-                endPickWatch()
-                selectedStream = nil
-                sourceName = nil
-                immediatePlay = immediate
-                takeFlowFromSourceList()
-                phase = .searching
-                if let id { performSearchAction(.awaitSettle, id) }
-            case .finish(.silent):
-                endResolveWalk()
-                endSearchSilently()
-            case .finish(.failed), .finish(.loaded):
-                print("[UpNext] \(what) dropped: the add-on list changed again — nothing found")
-                endResolveWalk()
-                endPickWatch()
-                selectedStream = nil
-                concludeWithoutStream()
+                if let id, let seams = hooks.addonRequest { beginSearchRetry(id, seams: seams, immediate: immediate) }
+            case let .finish(outcome):
+                print("[UpNext] \(what) dropped: the search ended \(outcome)")
+                if let id { performSearchAction(.finish(outcome == .loaded ? .failed : outcome), id) }
+            case .drop:
+                // Never from `checkAction` (held actions only); dropped like an ignored one.
+                print("[UpNext] \(what) dropped")
             }
             return false
         }
@@ -992,6 +983,7 @@ final class NextEpisodeEngine: ObservableObject {
         // dropped press changes nothing on screen but what its outcome shows (the list reloading,
         // or ending); the panel stays open (false).
         guard actionStands(.sourceList, "source pick") else { return false }
+        let stamp = sourceListRequest.stamp
         // W4 review r1: the viewer's own pick, told to the host before any resolve starts.
         beginViewerChoice(upNext: false)
         supersedeSourceSwitch()
@@ -1012,7 +1004,7 @@ final class NextEpisodeEngine: ObservableObject {
         let videoId = context.videoId
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty, let url = URL(string: direct) {
-            switchToSource(stream: stream, url: url, listed: stream)
+            switchToSource(stream: stream, url: url, listed: stream, stamp: stamp)
             return true
         }
         // Batch D U2 (upstream 94976222): a ytId-only source resolves on the device first, like a
@@ -1037,7 +1029,7 @@ final class NextEpisodeEngine: ObservableObject {
                     self.abandonViewerChoice("YouTube resolve failed")
                     return
                 }
-                self.switchToSource(stream: resolved, url: url, listed: stream)
+                self.switchToSource(stream: resolved, url: url, listed: stream, stamp: stamp)
             }
             return true
         }
@@ -1080,7 +1072,7 @@ final class NextEpisodeEngine: ObservableObject {
                 self.abandonViewerChoice("the source resolved without a playable link")
                 return
             }
-            self.switchToSource(stream: success.stream, url: url, listed: stream)
+            self.switchToSource(stream: success.stream, url: url, listed: stream, stamp: stamp)
         }
         return true
     }
@@ -1099,11 +1091,13 @@ final class NextEpisodeEngine: ObservableObject {
 
     /// `listed` is the stream as the source list showed it (pre-resolve): its key is what a failure
     /// is remembered under. The viewer chose it, so the context is `.manual`.
-    private func switchToSource(stream: StreamItem, url: URL, listed: StreamItem) {
+    /// `stamp` (review r4 #1): the source list's request at the pick's action point.
+    private func switchToSource(stream: StreamItem, url: URL, listed: StreamItem,
+                                stamp: StreamRequestStamp<IdentityToken?>?) {
         Self.consecutiveAutoPlays = 0
         supersedeSourceSwitch()
 
-        let switched = PlaybackContext(
+        var switched = PlaybackContext(
             url: url,
             title: context.title,
             contentType: context.contentType,
@@ -1138,6 +1132,7 @@ final class NextEpisodeEngine: ObservableObject {
             // Batch D U2: a link resolved from a ytId expires within hours — session-only.
             sessionOnlySourceUrl: StreamPickerView.isYouTubeResolved(listed)
         )
+        switched.requestStamp = stamp
         handOff(switched)
     }
 
@@ -1535,16 +1530,8 @@ final class NextEpisodeEngine: ObservableObject {
         case .ignore, .finish(.loaded):
             return
         case .awaitSettle:
-            // The one reload: drop what this request saw, keep the card on "Finding source…".
             print("[UpNext] search: add-on list changed — one reload")
-            searchGeneration += 1
-            streamsWatcher?.cancel()
-            streamsWatcher = nil
-            timeoutTask?.cancel()
-            timeoutTask = nil
-            latestStreamsState = nil
-            searchOwnsFlow = true
-            awaitSearchSettle(id, seams: seams)
+            beginSearchRetry(id, seams: seams, immediate: nil)
         case let .load(retry):
             guard let next = nextVideo, let settings, let videoId = searchVideoId else { return }
             if retry {
@@ -1563,8 +1550,37 @@ final class NextEpisodeEngine: ObservableObject {
             endSearchSilently()
         case .finish(.failed):
             print("[UpNext] search: add-on list never settled for this request — nothing found")
+            // A pick in hand (an action point found the second change) is undone first.
+            endResolveWalk()
+            endPickWatch()
+            selectedStream = nil
             concludeWithoutStream()
         }
+    }
+
+    /// Review r4 #4: the ONE start of the search's one reload, from its completion check or from an
+    /// action point (`immediate`: the dropped advance was one the viewer waits on; nil keeps it).
+    /// Everything a pick set up is undone here (its resolve walk, countdown and pick watch, the
+    /// picked stream and its name), the search takes the flow back, the card stays on "Finding
+    /// source…", and what this request saw is dropped before it awaits the settle again.
+    private func beginSearchRetry(_ id: UUID, seams: AddonRequestSeams, immediate: Bool?) {
+        endResolveWalk()
+        countdownTask?.cancel()
+        countdownTask = nil
+        endPickWatch()
+        selectedStream = nil
+        sourceName = nil
+        if let immediate { immediatePlay = immediate }
+        takeFlowFromSourceList()
+        phase = .searching
+        searchGeneration += 1
+        streamsWatcher?.cancel()
+        streamsWatcher = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        latestStreamsState = nil
+        searchOwnsFlow = true
+        awaitSearchSettle(id, seams: seams)
     }
 
     /// The search's completion point (spec 9.2.6: its list settling or its deadline), reached by
@@ -2598,6 +2614,8 @@ final class NextEpisodeEngine: ObservableObject {
             listedStream: listed
         )
         nextContext.sourceFallback = sourceFallback
+        // Review r4 #1: the list the stream was admitted from (the search's), for a later retry.
+        nextContext.requestStamp = searchRequest.stamp
         return nextContext
     }
 

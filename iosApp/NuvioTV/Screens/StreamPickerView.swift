@@ -136,6 +136,9 @@ struct StreamPickerView: View {
     @State private var pendingManualFailureAlert: ManualFailureAlert?
     /// The list as it was when the viewer picked a row: "Try Next Source" walks this order.
     @State private var manualFailoverList: [StreamItem] = []
+    /// Review r4 #1: the request and list `manualFailoverList` came from (set with it, in
+    /// `holdListForTryNext`).
+    @State private var manualFailoverStamp: StreamRequestStamp<IdentityToken?>?
     /// Keys of links that failed recently for this title (row caption), re-read at the moments
     /// they can change — `RejectedStreamLinks` itself keeps no cache.
     @State private var rejectedKeys: Set<String> = []
@@ -312,21 +315,31 @@ struct StreamPickerView: View {
         }
         // BUG-183: decided here, not in `onAppear` — the cover must be in the first frame.
         _autoPlayArmed = State(initialValue: !forceManual && Self.firstStreamAutoPlayOn())
-        _model = StateObject(wrappedValue: StreamsViewModel(
+        let model = StreamsViewModel(
             type: type, videoId: videoId, parentMetaId: parentMetaId, season: season, episode: episode
-        ))
-        _autoPlay = StateObject(wrappedValue: FirstPlayAutoPlayController(
-            titleKey: videoId,
-            dependencies: .live(type: type, videoId: videoId, season: season, episode: episode, entry: .firstPlay)
-        ))
+        )
+        _model = StateObject(wrappedValue: model)
+        // Scope identity W3a review r4 #1: every pick of the first-play walk (the first one, each
+        // failover pick, a refresh) goes through this view model's action point, against the list
+        // the candidates came from. The pair is created together, so the kept controller always
+        // checks against the kept view model.
+        var dependencies = FirstPlayAutoPlayController.Dependencies.live(
+            type: type, videoId: videoId, season: season, episode: episode, entry: .firstPlay)
+        dependencies.pickStands = { [weak model] stamp, what in
+            guard let model else { return false }
+            return stamp.map { model.heldActionStands($0, "auto-play \(what)") } ?? model.streamActionStands("auto-play \(what)")
+        }
+        _autoPlay = StateObject(wrappedValue: FirstPlayAutoPlayController(titleKey: videoId, dependencies: dependencies))
     }
 
     /// `listedStream` is the stream as the list shows it (pre-resolve) and `streamKey` its
     /// `playbackStreamKey`; both empty for the test stream. "Start Over" carries over until a
-    /// playback has honoured it (`startOverHonoured`).
+    /// playback has honoured it (`startOverHonoured`). `requestStamp` (review r4 #1): the list the
+    /// stream was admitted from at its action point (nil only for the test stream).
     private func context(url: URL, stream: StreamItem?, listedStream: StreamItem? = nil, streamKey: String = "",
-                         launchSource: PlaybackLaunchSource = .manual, attempt: Int = 0) -> PlaybackContext {
-        PlaybackContext(
+                         launchSource: PlaybackLaunchSource = .manual, attempt: Int = 0,
+                         requestStamp: StreamRequestStamp<IdentityToken?>? = nil) -> PlaybackContext {
+        var built = PlaybackContext(
             url: url,
             title: title,
             contentType: type,
@@ -364,6 +377,8 @@ struct StreamPickerView: View {
             // within hours — never persisted as the entry's last source URL.
             sessionOnlySourceUrl: Self.isYouTubeResolved(listedStream)
         )
+        built.requestStamp = requestStamp
+        return built
     }
 
     /// Series launch paths that don't carry the episode list (Home continue-watching, Detail's
@@ -521,6 +536,9 @@ struct StreamPickerView: View {
                         manualFailureAlert = nil
                         // The link is being retried on the other engine: it is not dead yet (a retry
                         // that works but closes before 300 s must not leave it flagged for 8 h).
+                        // Review r4 #1: the same source again, from the list it was admitted from:
+                        // through the action point first (nothing is kept or acted on if it drops).
+                        if let stamp = retry.requestStamp, !model.heldActionStands(stamp, "engine retry") { return }
                         RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
                         rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
                         viewerActed("engine retry")
@@ -534,9 +552,13 @@ struct StreamPickerView: View {
                         manualFailureAlert = nil
                         // Let the alert finish dismissing before the player cover presents.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            // Scope identity W3a review r3: a listed stream, so through the action point.
-                            guard model.streamActionStands("Try Next Source") else { return }
-                            internalPlay(next, rowKey: Self.failoverRowKey, attempt: alert.attempt)
+                            // Scope identity W3a review r3/r4 #1: a listed stream, so through the
+                            // action point: against the list held at the press, else the live rows.
+                            let stands = next.stamp.map { model.heldActionStands($0, "Try Next Source") }
+                                ?? model.streamActionStands("Try Next Source")
+                            guard stands else { return }
+                            internalPlay(next.stream, rowKey: Self.failoverRowKey, attempt: alert.attempt,
+                                         stamp: next.stamp ?? model.requestStamp)
                         }
                     }
                 }
@@ -1248,21 +1270,31 @@ struct StreamPickerView: View {
     /// Select on a row: the viewer's default player (`play`).
     private func selectRow(_ key: String) {
         guard let stream = liveStream(forRowKey: key) else { return }
-        manualFailoverList = model.groups.flatMap(\.streams)
-        play(stream, rowKey: key)
+        let stamp = model.requestStamp
+        holdListForTryNext(stamp)
+        play(stream, rowKey: key, stamp: stamp)
     }
 
     /// Long-press → "Play in NuvioTV Player" (the escape hatch back from an external default).
     private func playRowInBuiltInPlayer(_ key: String) {
         guard let stream = liveStream(forRowKey: key) else { return }
+        let stamp = model.requestStamp
+        holdListForTryNext(stamp)
+        internalPlay(stream, rowKey: key, stamp: stamp)
+    }
+
+    /// Review r4 #1: "Try Next Source" walks the list as it was at this press; it keeps the list and
+    /// the stamp of the request it came from together (one place), so the alert's pick is checked
+    /// against that list (`heldActionStands`), not against whatever the picker shows by then.
+    private func holdListForTryNext(_ stamp: StreamRequestStamp<IdentityToken?>?) {
         manualFailoverList = model.groups.flatMap(\.streams)
-        internalPlay(stream, rowKey: key)
+        manualFailoverStamp = stamp
     }
 
     /// Long-press → another installed player.
     private func playRowExternally(_ key: String, playerId: String) {
         guard let stream = liveStream(forRowKey: key) else { return }
-        externalPlay(stream, rowKey: key, playerId: playerId)
+        externalPlay(stream, rowKey: key, playerId: playerId, stamp: model.requestStamp)
     }
 
     // MARK: - Playback / debrid resolve
@@ -1278,18 +1310,20 @@ struct StreamPickerView: View {
     /// Select on a stream row. Routes to the user's default player (Settings → Player):
     /// external default ⇒ hand off (with automatic fallback to the built-in player if the
     /// handoff fails), otherwise the built-in pipeline.
-    private func play(_ stream: StreamItem, rowKey: String) {
+    private func play(_ stream: StreamItem, rowKey: String, stamp: StreamRequestStamp<IdentityToken?>?) {
         viewerActed("source picked in the list")
         if let defaultPlayer = activeDefaultExternalPlayer {
-            externalPlay(stream, rowKey: rowKey, playerId: defaultPlayer.id, fallbackToInternal: true)
+            externalPlay(stream, rowKey: rowKey, playerId: defaultPlayer.id, fallbackToInternal: true, stamp: stamp)
             return
         }
-        internalPlay(stream, rowKey: rowKey)
+        internalPlay(stream, rowKey: rowKey, stamp: stamp)
     }
 
     /// A built-in-player playback the viewer chose (a row, the long-press menu, "Try Next Source",
-    /// whose `attempt` counts the failed tries before it). Always `.manual`.
-    private func internalPlay(_ stream: StreamItem, rowKey: String, attempt: Int = 0) {
+    /// whose `attempt` counts the failed tries before it). Always `.manual`. `stamp`: the list the
+    /// stream was admitted from at its action point (the context carries it, review r4 #1).
+    private func internalPlay(_ stream: StreamItem, rowKey: String, attempt: Int = 0,
+                              stamp: StreamRequestStamp<IdentityToken?>?) {
         viewerActed("source picked")
         let streamKey = stream.playbackStreamKey
         let direct: String? = stream.playableDirectUrl
@@ -1297,7 +1331,7 @@ struct StreamPickerView: View {
             // A manual stream pick is user interaction — reset the Still Watching run.
             NextEpisodeEngine.consecutiveAutoPlays = 0
             selected = context(url: url, stream: stream, listedStream: stream, streamKey: streamKey,
-                               launchSource: .manual, attempt: attempt)
+                               launchSource: .manual, attempt: attempt, requestStamp: stamp)
             return
         }
 
@@ -1326,7 +1360,7 @@ struct StreamPickerView: View {
                 }
                 NextEpisodeEngine.consecutiveAutoPlays = 0
                 selected = context(url: url, stream: resolved, listedStream: stream, streamKey: streamKey,
-                                   launchSource: .manual, attempt: attempt)
+                                   launchSource: .manual, attempt: attempt, requestStamp: stamp)
             }
             return
         }
@@ -1357,7 +1391,7 @@ struct StreamPickerView: View {
                 if let resolvedUrl, !resolvedUrl.isEmpty, let url = URL(string: resolvedUrl) {
                     NextEpisodeEngine.consecutiveAutoPlays = 0
                     selected = context(url: url, stream: success.stream, listedStream: stream, streamKey: streamKey,
-                                       launchSource: .manual, attempt: attempt)
+                                       launchSource: .manual, attempt: attempt, requestStamp: stamp)
                     return
                 }
             }
@@ -1443,12 +1477,13 @@ struct StreamPickerView: View {
     /// would strand a user whose Select no longer plays anything, so it degrades to the built-in
     /// player. The explicit long-press route keeps the honest failure toast instead — the user
     /// asked for Infuse specifically, silently playing elsewhere would be surprising.
-    private func externalPlay(_ stream: StreamItem, rowKey: String, playerId: String, fallbackToInternal: Bool = false) {
+    private func externalPlay(_ stream: StreamItem, rowKey: String, playerId: String, fallbackToInternal: Bool = false,
+                              stamp: StreamRequestStamp<IdentityToken?>?) {
         viewerActed("source picked for an external player")
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty {
             openExternally(urlString: direct, stream: stream, listed: stream, playerId: playerId,
-                           rowKey: rowKey, fallbackToInternal: fallbackToInternal)
+                           rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp)
             return
         }
 
@@ -1472,7 +1507,7 @@ struct StreamPickerView: View {
                     return
                 }
                 openExternally(urlString: resolvedUrl, stream: resolved, listed: stream, playerId: playerId,
-                               rowKey: rowKey, fallbackToInternal: fallbackToInternal)
+                               rowKey: rowKey, fallbackToInternal: fallbackToInternal, requestStamp: stamp)
             }
             return
         }
@@ -1506,7 +1541,8 @@ struct StreamPickerView: View {
                         listed: stream,
                         playerId: playerId,
                         rowKey: rowKey,
-                        fallbackToInternal: fallbackToInternal
+                        fallbackToInternal: fallbackToInternal,
+                        requestStamp: stamp
                     )
                     return
                 }
@@ -1554,7 +1590,8 @@ struct StreamPickerView: View {
     /// auto path always did), so coming back from the external player lands on the page the viewer
     /// started from.
     private func openExternally(urlString: String, stream: StreamItem, listed: StreamItem, playerId: String,
-                                rowKey: String? = nil, fallbackToInternal: Bool = false, autoAttempt: Int? = nil) {
+                                rowKey: String? = nil, fallbackToInternal: Bool = false, autoAttempt: Int? = nil,
+                                requestStamp: StreamRequestStamp<IdentityToken?>?) {
         // Review r1 (P2): one hand-off at a time. The subtitle wait makes this asynchronous, so a
         // second Select during it would otherwise open the external player twice.
         guard !externalHandOffInFlight else { return }
@@ -1579,13 +1616,14 @@ struct StreamPickerView: View {
             }
             openExternallyNow(urlString: urlString, stream: stream, listed: listed, playerId: playerId,
                               addonSubtitles: addonSubtitles, fallbackToInternal: fallbackToInternal,
-                              autoAttempt: autoAttempt)
+                              autoAttempt: autoAttempt, requestStamp: requestStamp)
         }
     }
 
     /// `openExternally` once the add-on subtitles are in hand.
     private func openExternallyNow(urlString: String, stream: StreamItem, listed: StreamItem, playerId: String,
-                                   addonSubtitles: [AddonSubtitle], fallbackToInternal: Bool, autoAttempt: Int?) {
+                                   addonSubtitles: [AddonSubtitle], fallbackToInternal: Bool, autoAttempt: Int?,
+                                   requestStamp: StreamRequestStamp<IdentityToken?>?) {
         let progress = WatchProgressRepository.shared.progressForVideo(
             videoId: videoId,
             parentMetaId: parentMetaId,
@@ -1677,10 +1715,10 @@ struct StreamPickerView: View {
             if let autoAttempt {
                 autoPlayLog("[AutoPlay] external player \(playerId) did not open — attempt #\(autoAttempt) plays in NuvioTV")
                 selected = context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
-                                   launchSource: .autoPlay, attempt: autoAttempt - 1)
+                                   launchSource: .autoPlay, attempt: autoAttempt - 1, requestStamp: requestStamp)
             } else {
                 selected = context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
-                                   launchSource: .manual)
+                                   launchSource: .manual, requestStamp: requestStamp)
             }
         } else {
             // An auto pick's cover was held for the hand-off: the list shows with the toast.
@@ -1750,12 +1788,14 @@ struct StreamPickerView: View {
                 // handoff that does not open plays in NuvioTV as this same auto start.
                 autoPlayLog("[AutoPlay] attempt #\(attempt) to external player \(playerId) key=\(candidate.streamKey)")
                 openExternally(urlString: url.absoluteString, stream: resolved, listed: candidate.stream,
-                               playerId: playerId, fallbackToInternal: true, autoAttempt: attempt)
+                               playerId: playerId, fallbackToInternal: true, autoAttempt: attempt,
+                               requestStamp: autoPlay.walkStamp)
                 return
             }
             // Set straight from the event: during a failover this swaps the open player in place.
             var next = context(url: url, stream: resolved, listedStream: candidate.stream,
-                               streamKey: candidate.streamKey, launchSource: .autoPlay, attempt: attempt - 1)
+                               streamKey: candidate.streamKey, launchSource: .autoPlay, attempt: attempt - 1,
+                               requestStamp: autoPlay.walkStamp)
             if let resumeAtSec {
                 // W4 (Q4a): the failed source had started: the next one goes on from there.
                 next.resumeAtSec = resumeAtSec
@@ -1788,7 +1828,8 @@ struct StreamPickerView: View {
             coverHold = false
             let listedStreams = model.groups.reduce(0) { $0 + $1.streams.count }
             autoPlayLog("[AutoPlay] walk ended (\(reason)) — showing the list: groups=\(model.groups.count) streams=\(listedStreams) rejected=\(rejectedKeys.count) failover=\(duringFailover)")
-            if duringFailover || !model.groups.isEmpty {
+            if FirstPlayAutoPlayController.Policy.givingUpShowsToast(reason, duringFailover: duringFailover,
+                                                                     listHasRows: !model.groups.isEmpty) {
                 showToast(String(localized: "No source could start. Choose one below."))
             }
             focusListAfterAutoPlay()
@@ -2175,17 +2216,22 @@ struct StreamPickerView: View {
         let season = ctx.season.map { KotlinInt(int: Int32($0)) }
         let episode = ctx.episode.map { KotlinInt(int: Int32($0)) }
         autoPlayLog("[AutoPlay] episode walk: loading candidates (\(failure == nil ? "start-up limit" : "playback failed")) key=\(ctx.streamKey)")
+        // Scope identity W3a review r4 #1: the candidate load is a checked request of its own
+        // (settle, load, check; one reload on a change), and every pick of the walk goes through
+        // its action point.
+        let request = EpisodeFallbackRequest()
         Task { @MainActor in
-            // The `@Throws` twin: a throw means no candidates (a Kotlin exception out of the
-            // plain suspend export would abort the process).
-            let streams: [StreamItem]
-            do {
-                streams = try await PlayerSourceFallbackCandidates.shared.loadChecked(
-                    type: ctx.contentType, videoId: ctx.videoId, season: season, episode: episode,
-                    timeoutMs: Self.episodeCandidatesTimeoutMs)
-            } catch {
-                autoPlayLog("[AutoPlay] episode walk: candidate load failed (\(error.localizedDescription))")
-                streams = []
+            let outcome = await request.run {
+                // The `@Throws` twin: a throw means no candidates (a Kotlin exception out of the
+                // plain suspend export would abort the process).
+                do {
+                    return try await PlayerSourceFallbackCandidates.shared.loadChecked(
+                        type: ctx.contentType, videoId: ctx.videoId, season: season, episode: episode,
+                        timeoutMs: Self.episodeCandidatesTimeoutMs)
+                } catch {
+                    autoPlayLog("[AutoPlay] episode walk: candidate load failed (\(error.localizedDescription))")
+                    return []
+                }
             }
             guard let load = episodeWalkLoad, load.token == token else {
                 autoPlayLog("[AutoPlay] episode walk: candidates landed after the walk was dropped")
@@ -2196,16 +2242,34 @@ struct StreamPickerView: View {
                 autoPlayLog("[AutoPlay] episode walk: candidates landed after the viewer moved on — dropped")
                 return
             }
+            let streams: [StreamItem]
+            let stamp: StreamRequestStamp<IdentityToken?>?
+            switch outcome {
+            case let .loaded(loaded, loadedStamp):
+                streams = loaded
+                stamp = loadedStamp
+            case .failed:
+                // The settle timed out, or the list changed again after the one reload: no
+                // candidates (a real failure opens the episode's own picker below).
+                autoPlayLog("[AutoPlay] episode walk: the add-on list did not settle or changed again — no candidates")
+                streams = []
+                stamp = nil
+            case .silent:
+                // The identity changed: nothing is reported (the screens are being replaced).
+                autoPlayLog("[AutoPlay] episode walk: the identity changed — dropped, nothing shown")
+                return
+            }
             // Stage B review finding 4: only a real failure excludes the playing torrent's other
             // copies from its add-on; a start-up limit (slow, not failed) does not.
             let candidates = EpisodeFallbackCandidates.ranked(streams: streams, context: ctx,
                                                               settings: livePlayerSettingsSnapshot(), tried: tried,
                                                               failed: load.failure == nil ? nil : ctx.listedStream)
-            let walk = FirstPlayAutoPlayController(
-                titleKey: ctx.videoId,
-                dependencies: .live(type: ctx.contentType, videoId: ctx.videoId, season: ctx.season,
-                                    episode: ctx.episode, entry: .nextEpisode))
-            walk.seed(candidates: candidates, alreadyTried: tried, playing: ctx.listedStream)
+            var dependencies = FirstPlayAutoPlayController.Dependencies.live(
+                type: ctx.contentType, videoId: ctx.videoId, season: ctx.season, episode: ctx.episode,
+                entry: .nextEpisode)
+            dependencies.pickStands = { _, what in request.pickStands(what) }
+            let walk = FirstPlayAutoPlayController(titleKey: ctx.videoId, dependencies: dependencies)
+            walk.seed(candidates: candidates, alreadyTried: tried, playing: ctx.listedStream, stamp: stamp)
             episodeWalk = walk
             episodeWalkCancellable = walk.events.sink { [weak walk] event in
                 guard let walk else { return }
@@ -2253,7 +2317,7 @@ struct StreamPickerView: View {
         case let .play(candidate, resolved, url, _, _):
             let next = current.replacingSource(stream: resolved, url: url, listed: candidate.stream,
                                                attempt: current.attempt + 1, sourceFallback: walk.fallbackTried,
-                                               resumeAtSec: episodeWalkResumeAtSec)
+                                               resumeAtSec: episodeWalkResumeAtSec, requestStamp: walk.walkStamp)
             episodeWalkResumeAtSec = nil
             closeFailure(current, rejectionSettled: true)
             // Not an unattended Up Next play (I15): `consecutiveAutoPlays` is the countdown's alone.
@@ -2340,15 +2404,17 @@ struct StreamPickerView: View {
 
     /// The stream "Try Next Source" plays after `ctx`'s: the list as it was when the viewer picked
     /// (falling back to the live list), after the failed one, same add-on first, failed links skipped.
-    private func nextManualStream(after ctx: PlaybackContext) -> StreamItem? {
-        let list = manualFailoverList.isEmpty ? model.groups.flatMap(\.streams) : manualFailoverList
+    /// Review r4 #1: with the list's stamp (nil for the live list: then the current rows' check).
+    private func nextManualStream(after ctx: PlaybackContext) -> (stream: StreamItem, stamp: StreamRequestStamp<IdentityToken?>?)? {
+        let held = !manualFailoverList.isEmpty
+        let list = held ? manualFailoverList : model.groups.flatMap(\.streams)
         guard let index = PlaybackFailoverPolicy.nextManualIndex(
             streams: list,
             failedKey: ctx.streamKey,
             failedAddonId: ctx.providerAddonId,
             rejected: RejectedStreamLinks.rejected(for: videoId)
         ) else { return nil }
-        return list[index]
+        return (list[index], held ? manualFailoverStamp : nil)
     }
 
     /// What the closing player leads to (BUG-174): the queued alert, the queued Up Next failover
@@ -2513,7 +2579,8 @@ struct StreamPickerView: View {
     private struct ManualFailureAlert: Identifiable {
         let id = UUID()
         let reason: String
-        let next: StreamItem?
+        /// "Try Next Source": the stream, and the list it is held from (nil: the live list).
+        let next: (stream: StreamItem, stamp: StreamRequestStamp<IdentityToken?>?)?
         /// `PlaybackContext.attempt` for the next try.
         let attempt: Int
         /// The same stream on the other engine ("Try with mpv" / "Try Native Player"); nil when

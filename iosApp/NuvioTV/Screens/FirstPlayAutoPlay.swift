@@ -17,6 +17,9 @@ struct FirstPlayAutoPlayFeed: Equatable {
     /// on its way in (`StreamsUiState(requestToken)` and the tmdb→IMDb remap's loading state),
     /// which must not read as "the auto-play flow ended with nothing".
     var hasOutcome: Bool
+    /// Scope identity W3a review r4 #1: the request and list the candidates came from (nil with no
+    /// candidate, or no request to check); the walk checks every pick against it.
+    var requestStamp: StreamRequestStamp<IdentityToken?>? = nil
 
     static var empty: FirstPlayAutoPlayFeed {
         FirstPlayAutoPlayFeed(
@@ -86,6 +89,9 @@ final class FirstPlayAutoPlayController: ObservableObject {
         case allFailed
         /// The repository never settled within the search deadline.
         case searchTimedOut
+        /// Scope identity W3a review r4 #1: the action point dropped a pick: the add-on list the
+        /// candidates came from no longer stands (the owner's request reloads or ends on its own).
+        case listChanged
     }
 
     enum Event {
@@ -136,6 +142,11 @@ final class FirstPlayAutoPlayController: ObservableObject {
         }
         /// W4: the clock for the "resolved in this walk less than a minute ago" refresh rule.
         var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        /// Scope identity W3a review r4 #1: the action point every pick of the walk goes through at
+        /// the moment it is selected (the first one at hand-over included, each failover pick, a
+        /// refresh): `stamp` is the walk's (`walkStamp`). The picker wires its view model's
+        /// `heldActionStands`, the episode walk its own `EpisodeFallbackRequest.pickStands`.
+        var pickStands: @MainActor (_ stamp: StreamRequestStamp<IdentityToken?>?, _ what: String) -> Bool = { _, _ in true }
     }
 
     /// W4: why a failover is asked for.
@@ -165,6 +176,9 @@ final class FirstPlayAutoPlayController: ObservableObject {
 
     /// Snapshot of the eligible candidates, in the repository's order.
     private(set) var candidates: [Candidate] = []
+    /// Review r4 #1: the request and list `candidates` came from (the feed's at hand-over, or the
+    /// episode walk's seed). Every pick is checked against it; playback contexts carry it on.
+    private(set) var walkStamp: StreamRequestStamp<IdentityToken?>?
     private(set) var attemptsUsed = 0
     /// W4: attempts allowed for this walk (the first start included), read at `arm()` / `seed`.
     private(set) var attemptCap: Int
@@ -248,6 +262,7 @@ final class FirstPlayAutoPlayController: ObservableObject {
         case .walk:
             let streams = Policy.snapshot(feed)
             deps.consumeAutoPlay()
+            walkStamp = feed.requestStamp
             startWalk(streams.map(Candidate.init(stream:)))
         }
     }
@@ -333,6 +348,8 @@ final class FirstPlayAutoPlayController: ObservableObject {
         let why = reason == .startupLimit ? "start-up limit passed" : "playback failed"
         autoPlayLog("[AutoPlay] \(why) key=\(streamKey) — failover (\(attemptsUsed)/\(attemptCap) used)")
         if let refresh = refreshFirst, reason == .playbackFailed, willRefreshBeforeMovingOn(streamKey: refresh.streamKey) {
+            // Review r4 #1: a refresh selects the failed source again: through the action point.
+            guard pickStands("refresh key=\(refresh.streamKey)") else { return true }
             beginRefresh(refresh, failedURL: failedURL)
             return true
         }
@@ -355,9 +372,12 @@ final class FirstPlayAutoPlayController: ObservableObject {
     /// `alreadyTried` from `PlaybackContext.sourceFallback`, `playing` the listed stream that is
     /// playing (or failed). Leaves the controller in `.done` with `isFailoverWalk`, ready for
     /// `failover(...)`; `attemptsUsed` continues Up Next's count, so the budget is per episode.
-    func seed(candidates snapshot: [StreamItem], alreadyTried: PlayerSourceFallbackTried, playing: StreamItem?) {
+    /// `stamp` (review r4 #1): the list the candidates came from (the episode walk's own request).
+    func seed(candidates snapshot: [StreamItem], alreadyTried: PlayerSourceFallbackTried, playing: StreamItem?,
+              stamp: StreamRequestStamp<IdentityToken?>? = nil) {
         guard phase == .idle else { return }
         attemptCap = deps.maxAttempts()
+        walkStamp = stamp
         candidates = snapshot.map(Candidate.init(stream:))
         tried = alreadyTried
         if let playing {
@@ -433,6 +453,9 @@ final class FirstPlayAutoPlayController: ObservableObject {
                 return
             }
             let candidate = candidates[index]
+            // Review r4 #1: the pick is selected now, so it goes through the action point now (a
+            // resolve it starts finishes it). Before anything is counted or marked tried.
+            guard pickStands("pick key=\(candidate.streamKey)") else { return }
             let triedBefore = tried
             triedIndices.insert(index)
             tried = tried.including(stream: candidate.stream)
@@ -458,6 +481,18 @@ final class FirstPlayAutoPlayController: ObservableObject {
             beginResolve(candidate)
             return
         }
+    }
+
+    /// Review r4 #1: the walk's ONE action point. A pick that it drops ends the walk (`.listChanged`;
+    /// a walk the start-up limit began stands down instead, the slow source keeps loading). Returns
+    /// whether the pick may go on.
+    private func pickStands(_ what: String) -> Bool {
+        guard deps.pickStands(walkStamp, what) else {
+            autoPlayLog("[AutoPlay] \(what) dropped: the add-on list the candidates came from no longer stands")
+            endWalk(.listChanged)
+            return false
+        }
+        return true
     }
 
     /// " res=… hdr=… cached=… size=…" for a pick line, or nothing when no rank facts are wired.
@@ -735,6 +770,13 @@ final class FirstPlayAutoPlayController: ObservableObject {
             StreamAutoPlaySelector.shared.isCachedDebridLink(
                 stream: stream, debridEnabled: debridEnabled, activeResolverProviderId: activeResolverProviderId
             )
+        }
+
+        /// Review r4 #1: whether a walk that gave up says "No source could start. Choose one below."
+        /// Never when the action point dropped its pick (`.listChanged`: nothing was tried, and the
+        /// list underneath is reloading, failing or clearing on its own outcome).
+        static func givingUpShowsToast(_ reason: GiveUpReason, duringFailover: Bool, listHasRows: Bool) -> Bool {
+            reason != .listChanged && (duringFailover || listHasRows)
         }
 
         /// Where an auto pick plays (`Event.play`).

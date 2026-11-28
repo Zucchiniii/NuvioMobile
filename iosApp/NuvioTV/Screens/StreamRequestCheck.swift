@@ -181,7 +181,25 @@ nonisolated enum StreamActionDecision: Equatable {
     /// The identity changed (`.silent`), or the list changed again after the one reload (`.failed`):
     /// the action is dropped and the request ends with that outcome (the tracker is finished).
     case finish(StreamRequestOutcome)
+    /// Review r4 #1 (held actions only, `checkHeldAction`): the list the action's rows were handed
+    /// from no longer stands (changed, or the identity changed), and that list's request is not the
+    /// tracker's current result (left, superseded, or already re-settled): the action is dropped and
+    /// nothing else moves (the tracker is unchanged; its own request runs its own course).
+    case drop
 }
+
+/// Review r4 #1: what an action holds when it acts LATER on rows it was handed earlier: a walk's
+/// next pick (the first-play failover, the episode walk), "Try Next Source" on the list kept at the
+/// press, an engine retry of the source that failed. The request those rows came from, the token it
+/// captured, and the generation and revision its reads saw (`StreamRequestTracker.stamp`).
+nonisolated struct StreamRequestStamp<Token> {
+    let requestId: UUID
+    let token: Token
+    let generation: Int64
+    let revision: Int64
+}
+
+extension StreamRequestStamp: Equatable where Token: Equatable {}
 
 extension StreamRequestTracker {
     /// The one action-point check (pure; `check` is the owner's synchronous
@@ -232,6 +250,104 @@ extension StreamRequestTracker {
         }
         current = record
         return decision
+    }
+
+    /// The stamp of the current request's result: its id, token, generation and revision while it
+    /// has rows to act on (loading, or finished with a loaded result); nil otherwise.
+    var stamp: StreamRequestStamp<Token>? {
+        guard let record = current, let generation = record.generation, let revision = record.revision else { return nil }
+        switch record.phase {
+        case .loading, .finished(.loaded):
+            return StreamRequestStamp(requestId: record.requestId, token: record.token,
+                                      generation: generation, revision: revision)
+        case .settling, .checking, .finished(.silent), .finished(.failed):
+            return nil
+        }
+    }
+
+    /// Review r4 #1: the action point of a HELD action (pure; `check` as in `checkAction`, called
+    /// exactly once). Rows held under `stamp` were the request's own when they were handed over.
+    ///
+    /// | the tracker now                                  | check asked with | result           | decision       | next phase         |
+    /// | stamp's request, same generation and revision,   | the record's     | as `checkAction(rowsAreOwn: true)`                 |
+    /// |   loading or finished(loaded)                    |   (= the stamp)  |                                                    |
+    /// | anything else: no request (left), another        | the stamp's      | ready            | proceed        | unchanged          |
+    /// |   request, the stamp's request re-settled or     |   token, gen,    | changed          | drop           | unchanged          |
+    /// |   reloaded since, finished silent or failed      |   revision       | identityChanged  | drop           | unchanged          |
+    mutating func checkHeldAction(_ stamp: StreamRequestStamp<Token>,
+                                  check: (Token, Int64, Int64) -> AddonSettledCheckResult) -> StreamActionDecision {
+        if let now = self.stamp, now.requestId == stamp.requestId,
+           now.generation == stamp.generation, now.revision == stamp.revision {
+            return checkAction(rowsAreOwn: true, check: check)
+        }
+        switch check(stamp.token, stamp.generation, stamp.revision) {
+        case .ready: return .proceed
+        case .changed, .identityChanged: return .drop
+        }
+    }
+}
+
+/// Review r4 #1: the stream picker's Up Next episode walk (`StreamPickerView.startEpisodeFallback`)
+/// as a checked request of its own (spec 9.2.6, P21g): its candidate load waits for the add-on list
+/// to settle under the token captured when the fallback starts, loads, and at its completion point
+/// (the load returning: its own deadline bounds it) asks the owner whether the list is still the one
+/// it settled at; the first change reloads once, a second one fails, an identity change is silent.
+/// Every pick the walk later makes from the candidates goes through `pickStands` (the action point).
+@MainActor
+final class EpisodeFallbackRequest {
+    enum Outcome: Equatable {
+        /// The candidates stand; `stamp` is the list they came from.
+        case loaded([StreamItem], stamp: StreamRequestStamp<IdentityToken?>?)
+        /// The identity changed (or the request was cancelled): report nothing.
+        case silent
+        /// The settle timed out, or the list changed again after the one reload: no candidates.
+        case failed
+    }
+
+    private(set) var tracker = StreamRequestTracker<IdentityToken?>()
+    private let seams: AddonRequestSeams
+
+    init(seams: AddonRequestSeams = .live) {
+        self.seams = seams
+    }
+
+    /// Runs the request to its terminal outcome. `load` is called once, and once more for the one
+    /// reload; it returns what the episode's search holds (its own deadline bounds it).
+    func run(_ load: @MainActor () async -> [StreamItem]) async -> Outcome {
+        let id = tracker.begin(token: seams.currentToken())
+        var streams: [StreamItem] = []
+        var action = StreamRequestAction.awaitSettle
+        while true {
+            switch action {
+            case .awaitSettle:
+                let result = await seams.awaitSettle(tracker.token(of: id) ?? nil)
+                action = tracker.handle(.settle(Task.isCancelled ? .cancelled : result), requestId: id)
+            case .load:
+                streams = await load()
+                action = tracker.handle(.completed, requestId: id)
+            case let .check(generation, revision):
+                let token = tracker.token(of: id) ?? nil
+                action = tracker.handle(.check(seams.check(token, generation, revision)), requestId: id)
+            case .finish(.loaded):
+                return .loaded(streams, stamp: tracker.stamp)
+            case .finish(.failed):
+                return .failed
+            case .finish(.silent), .ignore:
+                return .silent
+            }
+        }
+    }
+
+    /// The walk's ONE action point: a pick from the loaded candidates acts only while their list
+    /// stands (`checkAction`; a loaded result is the request's own). Any other decision drops the
+    /// pick (the walk then ends; the episode's own picker loads a fresh list).
+    func pickStands(_ what: String) -> Bool {
+        let check = seams.check
+        let decision = tracker.checkAction(rowsAreOwn: true) { check($0, $1, $2) }
+        if decision != .proceed {
+            autoPlayLog("[AutoPlay] episode walk \(what) dropped: the add-on list it came from no longer stands (\(decision))")
+        }
+        return decision == .proceed
     }
 }
 

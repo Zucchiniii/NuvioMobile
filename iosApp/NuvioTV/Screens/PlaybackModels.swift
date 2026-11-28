@@ -182,6 +182,11 @@ struct PlaybackContext: Identifiable {
     /// entry's `lastSourceUrl` (the field mobile's "reuse last link" reads back), see
     /// `persistedSourceUrl`. The stream's identity for the failover memory is its `yt:` key.
     var sessionOnlySourceUrl: Bool = false
+    /// Scope identity W3a review r4 #1: the request and add-on list this playback's stream was
+    /// admitted from (the action point's stamp). nil for a launch with no checked list (the test
+    /// stream, Library, smoke tests). An action that plays this source again later (an engine retry
+    /// from the failure alert) is checked against it. Not part of `id`.
+    var requestStamp: StreamRequestStamp<IdentityToken?>? = nil
 
     /// What the progress writers store as `lastSourceUrl`: the playing URL, or nil for a
     /// session-only link (`sessionOnlySourceUrl`).
@@ -238,8 +243,10 @@ extension PlaybackContext {
     /// artwork, Start Over and launch source stay. `resumeAtSec` is where the replacement starts
     /// (nil keeps this context's own rule: saved progress, or Start Over); `attempt` keeps the two
     /// contexts' ids apart, so the player is rebuilt even when both resolve to one URL.
+    /// `requestStamp` (review r4 #1): the list the new source was admitted from.
     func replacingSource(stream: StreamItem, url: URL, listed: StreamItem, attempt: Int,
-                         sourceFallback: PlayerSourceFallbackTried?, resumeAtSec: Double?) -> PlaybackContext {
+                         sourceFallback: PlayerSourceFallbackTried?, resumeAtSec: Double?,
+                         requestStamp: StreamRequestStamp<IdentityToken?>? = nil) -> PlaybackContext {
         var next = PlaybackContext(
             url: url,
             title: title,
@@ -278,6 +285,7 @@ extension PlaybackContext {
         )
         next.sourceFallback = sourceFallback
         next.resumeAtSec = resumeAtSec ?? self.resumeAtSec
+        next.requestStamp = requestStamp
         return next
     }
 }
