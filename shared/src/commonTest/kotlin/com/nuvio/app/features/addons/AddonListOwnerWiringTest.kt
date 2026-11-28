@@ -565,6 +565,30 @@ class AddonListOwnerWiringTest {
         assertTrue(log.all().none { it.startsWith("post start") })
     }
 
+    /**
+     * Review r1 #2: a sharing secondary whose stored slot-1 list is non-empty and whose pull finds
+     * the primary's server list empty settles without a migration: no capture, no send (P20j).
+     */
+    @Test
+    fun sharingSecondaryEmptyPullNeverMigrates() = real {
+        ports.ctx.slotOf = { 3 }
+        ports.ctx.indexOf = { 3 }
+        ports.ctx.sharing = true
+        ports.store(1, AddonEntry(A))
+        ports.fetchImpl = { PullData.Empty }
+        var captures = 0
+        ports.captureImpl = { t -> captures++; ports.gatedCapture(t) }
+        owner.serve()
+        eventually { owner.serverPullSettled.value }
+        assertEquals(1, st().key?.id?.slot, "the effective slot")
+        assertEquals(PullOutcome.Empty, st().lastPull)
+        assertFalse(st().hydration is Hydration.Migrating)
+        delay(700)
+        assertEquals(0, captures, "no migration follow-up")
+        assertTrue(log.all().none { it.startsWith("post start") }, "${log.all()}")
+        assertEquals(listOf(AddonEntry(A)), st().list)
+    }
+
     /** Disabled streaming add-on: Ready with [A enabled, B disabled] → the stream accessor returns [A] (P21h). */
     @Test
     fun streamAccessorKeepsEnabledAddonsOnly() = real {

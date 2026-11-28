@@ -281,7 +281,12 @@ class AddonListModelTest {
             } else {
                 val h = base.hydration
                 assertTrue(h is Hydration.Migrating && dispatch.ticket.reservation == h.id, "H2: a migration Send without a matching Migrating id: $ctx")
+                assertTrue(!w.readOnly, "H2 (review r1 #2): a migration Send while read-only: $ctx")
             }
+        }
+        // H2 (review r1 #2): no migration is admitted while read-only (P20j).
+        if (w.readOnly) {
+            assertTrue(st.effects.none { it is ListEffect.MigrationPush }, "H2: a migration admitted while read-only: $ctx")
         }
         // H3: a pull reserved before an edit made while ServerApplied never replaces it.
         if (row == ListRow.P1 && base.hydration == Hydration.ServerApplied) {
@@ -680,6 +685,26 @@ class AddonListModelTest {
         assertEquals(listA, sim.storage[1])
         assertTrue(sim.pushesScheduled.isEmpty() && sim.sent.isEmpty())
         assertEquals(listA, sim.state.list)
+    }
+
+    /**
+     * Review r1 #2: a sharing secondary with a stored slot-1 list and an empty server pull settles
+     * (P5, lastPull Empty) without a migration or any send; the primary's emptied list stays empty.
+     */
+    @Test
+    fun scenarioSharingSecondaryEmptyPullSettlesWithoutAMigration() {
+        val sim = Sim(ListId(acct, 1, "secondary"), readOnly = true)
+        sim.storage[1] = listA
+        sim.serve()
+        assertEquals(Hydration.Local, sim.state.hydration)
+        val st = sim.completePull()
+        assertEquals(ListOutcome.Row(ListRow.P5), outcome(st))
+        assertEquals(PullOutcome.Empty, sim.state.lastPull)
+        assertTrue(AddonListRules.serverPullSettled(sim.state))
+        assertTrue(sim.migrations.isEmpty(), "no migration admitted")
+        assertEquals(listA, sim.state.list, "never a wipe")
+        assertTrue(sim.sent.isEmpty())
+        assertTrue(sim.server[1].isNullOrEmpty())
     }
 
     @Test

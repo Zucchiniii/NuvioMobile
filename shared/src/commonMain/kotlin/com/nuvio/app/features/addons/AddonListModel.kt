@@ -386,7 +386,7 @@ internal object AddonListModel {
     private fun admitted(s: ListState, adm: ListAdmission.Admitted, event: ListEvent): ListStep = when (event) {
         is ListEvent.Serve -> serve(s, adm.cur, event.stored)
         ListEvent.BeginPull -> beginPull(s, adm.cur)
-        is ListEvent.PullResult -> pullResult(s, event.ticket, event.data)
+        is ListEvent.PullResult -> pullResult(s, adm.readOnly, event.ticket, event.data)
         is ListEvent.MigrationDone -> migrationDone(s, event.ticket, event.outcome)
         is ListEvent.Edit -> edit(s, adm.readOnly, event)
         is ListEvent.Dispatch -> dispatch(s, adm.readOnly, event)
@@ -427,7 +427,7 @@ internal object AddonListModel {
         return ListStep(next, listOf(ListEffect.FetchServer(ListTicket(key, s.nextId))), null, row(ListRow.B1))
     }
 
-    private fun pullResult(s: ListState, t: ListTicket, raw: PullData): ListStep {
+    private fun pullResult(s: ListState, readOnly: Boolean, t: ListTicket, raw: PullData): ListStep {
         if (!R.pullMatches(s, t)) return stale(s, null)
         val reserved = s.server!!
         val key = s.key!!
@@ -447,7 +447,8 @@ internal object AddonListModel {
             PullData.Empty -> when {
                 s.list.isEmpty() ->
                     ListStep(c.copy(hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, row(ListRow.P3))
-                s.hydration == Hydration.Local ->
+                // W3a review r1 #2: a sharing secondary never migrates (P20j); its empty pull is P5.
+                s.hydration == Hydration.Local && !readOnly ->
                     ListStep(
                         c.copy(hydration = Hydration.Migrating(s.nextId), nextId = s.nextId + 1),
                         listOf(ListEffect.MigrationPush(ListTicket(key, s.nextId))),
@@ -509,7 +510,12 @@ internal object AddonListModel {
         if (!matched) return stale(s, ListResult.Drop)
         if (R.isFenced(s)) return closed(s, ListRow.D3, ListResult.Drop)
         return when (val k = e.kind) {
-            DispatchKind.Migration -> ListStep(s, emptyList(), ListResult.Send(s.list, s.revision), row(ListRow.D1))
+            DispatchKind.Migration ->
+                if (!readOnly) {
+                    ListStep(s, emptyList(), ListResult.Send(s.list, s.revision), row(ListRow.D1))
+                } else {
+                    ListStep(s, emptyList(), ListResult.Drop, row(ListRow.D3))
+                }
             is DispatchKind.Ordinary ->
                 if (s.hydration == Hydration.ServerApplied && !readOnly) {
                     ListStep(s, emptyList(), ListResult.Send(k.snapshot, null), row(ListRow.D2))
@@ -720,7 +726,8 @@ internal object AddonListTable {
             ListStep(c.s.copy(server = null, hydration = Hydration.ServerApplied, lastPull = PullOutcome.Empty), emptyList(), null, d(ListRow.P3))
         },
         Line("P4", { c ->
-            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() && c.h == Hydration.Local
+            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() && c.h == Hydration.Local &&
+                !c.readOnly
         }) { c ->
             ListStep(
                 c.s.copy(server = null, hydration = Hydration.Migrating(c.s.nextId), nextId = c.s.nextId + 1),
@@ -728,7 +735,8 @@ internal object AddonListTable {
             )
         },
         Line("P5", { c ->
-            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() && c.h == Hydration.ServerApplied
+            c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Empty && c.s.list.isNotEmpty() &&
+                (c.h == Hydration.ServerApplied || (c.h == Hydration.Local && c.readOnly))
         }) { c -> ListStep(c.s.copy(server = null, lastPull = PullOutcome.Empty), emptyList(), null, d(ListRow.P5)) },
         Line("P6", { c -> c.isAdm && pullMatched(c) && !c.fenced && pdata(c) == PullData.Failed }) { c ->
             ListStep(c.s.copy(server = null, lastPull = c.s.lastPull ?: PullOutcome.Failed), emptyList(), null, d(ListRow.P6))
@@ -797,7 +805,7 @@ internal object AddonListTable {
         Line("S5a.Dispatch", { c -> c.isAdm && dispMatched(c) && c.fenced }) { c ->
             ListStep(c.s, emptyList(), ListResult.Drop, ListDecision(false, ListOutcome.Closed(ListRow.D3)))
         },
-        Line("D1", { c -> c.isAdm && dispMatched(c) && !c.fenced && dispOf(c)!!.kind == DispatchKind.Migration }) { c ->
+        Line("D1", { c -> c.isAdm && dispMatched(c) && !c.fenced && dispOf(c)!!.kind == DispatchKind.Migration && !c.readOnly }) { c ->
             ListStep(c.s, emptyList(), ListResult.Send(c.s.list, c.s.revision), d(ListRow.D1))
         },
         Line("D2", { c ->
@@ -805,8 +813,10 @@ internal object AddonListTable {
                 c.h == Hydration.ServerApplied && !c.readOnly
         }) { c -> ListStep(c.s, emptyList(), ListResult.Send((dispOf(c)!!.kind as DispatchKind.Ordinary).snapshot, null), d(ListRow.D2)) },
         Line("D3", { c ->
-            c.isAdm && dispMatched(c) && !c.fenced && dispOf(c)!!.kind is DispatchKind.Ordinary &&
-                !(c.h == Hydration.ServerApplied && !c.readOnly)
+            c.isAdm && dispMatched(c) && !c.fenced && (
+                (dispOf(c)!!.kind is DispatchKind.Ordinary && !(c.h == Hydration.ServerApplied && !c.readOnly)) ||
+                    (dispOf(c)!!.kind == DispatchKind.Migration && c.readOnly)
+                )
         }) { c -> ListStep(c.s, emptyList(), ListResult.Drop, d(ListRow.D3)) },
 
         // ---- reads, the settle check, release ----
