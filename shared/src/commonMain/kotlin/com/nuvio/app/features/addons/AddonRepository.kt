@@ -433,8 +433,14 @@ object AddonRepository {
     }
 
     /** Declared last: collects the gate's Open emissions once every property is initialised (9.2.3). */
-    init {
-        owner.start()
+    private val gateCollector: Job = owner.start()
+
+    /**
+     * Tests only: the process-wide owner stops serving on gate emissions, so identity tests that
+     * never use add-ons do not get its bootstrap pulls registered as profile work in their drains.
+     */
+    internal fun stopGateCollectionForTest() {
+        gateCollector.cancel()
     }
 }
 
