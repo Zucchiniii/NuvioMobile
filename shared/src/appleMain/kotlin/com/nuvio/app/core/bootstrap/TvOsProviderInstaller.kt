@@ -262,7 +262,22 @@ private fun installIdentityBarrier() {
         IdentityBarrier.debugHoldMs = { NSUserDefaults.standardUserDefaults.integerForKey("debug.identityHoldMs") }
         // W3b (8.5, 9.1.3): `-debug.cloudRefreshHoldMs <ms>`; Release and composeApp leave it null.
         CloudLibraryRepository.debugHoldMs = NSUserDefaults.standardUserDefaults.integerForKey("debug.cloudRefreshHoldMs").takeIf { it > 0 }
+        // W3a (8.5): `-debug.consoleMirror YES` copies the device-row line families to stdout with a
+        // wall-clock time (Kermit's own writer never reaches the devicectl console).
+        if (NSUserDefaults.standardUserDefaults.boolForKey("debug.consoleMirror")) installConsoleMirror()
     }
+}
+
+/** DEBUG only (see the knob above): [ConsoleMirrorFilter]'s lines, `HH:mm:ss.SSS <message>`, to stdout. */
+private fun installConsoleMirror() {
+    val clock = platform.Foundation.NSDateFormatter().apply { dateFormat = "HH:mm:ss.SSS" }
+    Logger.addLogWriter(object : co.touchlab.kermit.LogWriter() {
+        override fun log(severity: co.touchlab.kermit.Severity, message: String, tag: String, throwable: Throwable?) {
+            if (com.nuvio.app.core.observability.ConsoleMirrorFilter.shouldMirror(tag, message)) {
+                println("${clock.stringFromDate(platform.Foundation.NSDate())} $message")
+            }
+        }
+    })
 }
 
 private fun restoreBootProfileCache() {
