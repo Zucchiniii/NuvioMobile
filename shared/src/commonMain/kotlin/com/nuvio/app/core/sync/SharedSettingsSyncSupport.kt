@@ -40,10 +40,37 @@ internal data class CachedSharedSettings(
     val settingsJson: JsonObject,
 )
 
+/**
+ * W4 seam only (no behaviour change): test hooks for the auth state and the active slot as the
+ * four sync services ([ProfileSettingsSync], [ProviderCredentialSync], the home-catalog and
+ * tracking-source services) read them. Null in production, where the reads are exactly
+ * `AuthRepository.state.value` and `ProfileRepository.activeProfileId`; only tests install them.
+ */
+internal object SettingsSyncTestHooks {
+    @kotlin.concurrent.Volatile
+    var authStateForTest: (() -> AuthState)? = null
+
+    @kotlin.concurrent.Volatile
+    var activeSlotForTest: (() -> Int)? = null
+
+    fun resetForTest() {
+        authStateForTest = null
+        activeSlotForTest = null
+    }
+}
+
+/** `AuthRepository.state.value`, or the test hook. */
+internal fun settingsSyncAuthState(): AuthState =
+    SettingsSyncTestHooks.authStateForTest?.invoke() ?: AuthRepository.state.value
+
+/** `ProfileRepository.activeProfileId`, or the test hook. */
+internal fun settingsSyncActiveSlot(): Int =
+    SettingsSyncTestHooks.activeSlotForTest?.invoke() ?: ProfileRepository.activeProfileId
+
 internal fun currentSettingsPullToken(
-    profileId: Int = ProfileRepository.activeProfileId,
+    profileId: Int = settingsSyncActiveSlot(),
 ): SettingsPullToken? {
-    val authState = AuthRepository.state.value
+    val authState = settingsSyncAuthState()
     if (authState !is AuthState.Authenticated || authState.isAnonymous) return null
     return SettingsPullToken(
         userId = authState.userId,

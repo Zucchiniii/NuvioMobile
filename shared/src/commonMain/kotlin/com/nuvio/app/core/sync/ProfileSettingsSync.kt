@@ -71,6 +71,34 @@ private const val PUSH_DEBOUNCE_MS = 1500L
 object ProfileSettingsSync {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + uncaughtCoroutineLogger("ProfileSettingsSync"))
     private val log = Logger.withTag("ProfileSettingsSync")
+
+    /**
+     * W4 seam only (no behaviour change): this file's two RPCs. Production sends through
+     * [LibraryRemote], today's library calls moved verbatim; a test installs [remoteForTest].
+     * The sanitise rewrite is a push (`rewriteLegacyBlobSanitized` → `pushToRemoteLocked`).
+     */
+    internal interface Remote {
+        suspend fun pullSettingsJson(profileId: Int, platform: String): JsonObject?
+        suspend fun push(parameters: JsonObject)
+    }
+
+    internal var remoteForTest: Remote? = null
+    private val remote: Remote get() = remoteForTest ?: LibraryRemote
+
+    private object LibraryRemote : Remote {
+        override suspend fun pullSettingsJson(profileId: Int, platform: String): JsonObject? {
+            val params = buildJsonObject {
+                put("p_profile_id", profileId)
+                put("p_platform", platform)
+            }
+            val result = SupabaseProvider.client.postgrest.rpc("sync_pull_profile_settings_blob", params)
+            return result.decodeList<SettingsBlobResponse>().firstOrNull()?.settingsJson
+        }
+
+        override suspend fun push(parameters: JsonObject) {
+            SupabaseProvider.client.postgrest.rpc("sync_push_profile_settings_blob", parameters)
+        }
+    }
     private val syncMutex = Mutex()
     private val json = Json {
         ignoreUnknownKeys = true
@@ -217,7 +245,7 @@ object ProfileSettingsSync {
     suspend fun pull(profileId: Int): Boolean {
         ensureRepositoriesLoaded()
         return syncMutex.withLock {
-            if (ProfileRepository.activeProfileId != profileId) {
+            if (settingsSyncActiveSlot() != profileId) {
                 log.d { "pull(profileId=$profileId) — skipped because profile is no longer active" }
                 return@withLock false
             }
@@ -239,11 +267,11 @@ object ProfileSettingsSync {
             isServerSyncInFlight = true
             try {
                 val localBlob = exportSettingsBlob()
-                if (ProfileRepository.activeProfileId != profileId) return@withLock false
+                if (settingsSyncActiveSlot() != profileId) return@withLock false
                 val localSignature = buildSignature(localBlob)
 
                 val remoteJson = fetchRemoteSettingsJson(profileId, SyncPlatformProvider.platform)
-                if (ProfileRepository.activeProfileId != profileId) return@withLock false
+                if (settingsSyncActiveSlot() != profileId) return@withLock false
 
                 if (remoteJson == null) {
                     // BUG-20: no blob under our own namespace yet — one-shot migration seed from
@@ -274,7 +302,7 @@ object ProfileSettingsSync {
                         return@withLock false
                     }
 
-                    if (ProfileRepository.activeProfileId != profileId) return@withLock false
+                    if (settingsSyncActiveSlot() != profileId) return@withLock false
                     if (!applyRemoteBlob(remoteBlob, remoteJson)) {
                         log.w { "pull(profileId=$profileId) — remote blob has no features object; preserving local" }
                         return@withLock false
@@ -296,14 +324,8 @@ object ProfileSettingsSync {
         }
     }
 
-    private suspend fun fetchRemoteSettingsJson(profileId: Int, platform: String): JsonObject? {
-        val params = buildJsonObject {
-            put("p_profile_id", profileId)
-            put("p_platform", platform)
-        }
-        val result = SupabaseProvider.client.postgrest.rpc("sync_pull_profile_settings_blob", params)
-        return result.decodeList<SettingsBlobResponse>().firstOrNull()?.settingsJson
-    }
+    private suspend fun fetchRemoteSettingsJson(profileId: Int, platform: String): JsonObject? =
+        remote.pullSettingsJson(profileId, platform)
 
     /**
      * BUG-20 migration: called (under [syncMutex]) when [SyncPlatformProvider.platform] has no
@@ -327,7 +349,7 @@ object ProfileSettingsSync {
                     legacyLookupInconclusive = true
                     null
                 } ?: continue
-            if (ProfileRepository.activeProfileId != profileId) return false
+            if (settingsSyncActiveSlot() != profileId) return false
 
             val legacyBlob = runCatching {
                 json.decodeFromJsonElement(MobileProfileSettingsBlob.serializer(), legacyJson)
@@ -391,9 +413,9 @@ object ProfileSettingsSync {
         ensureRepositoriesLoaded()
         return syncMutex.withLock {
             runCatching {
-                val profileId = ProfileRepository.activeProfileId
+                val profileId = settingsSyncActiveSlot()
                 val blob = exportSettingsBlob()
-                if (ProfileRepository.activeProfileId != profileId) return@runCatching false
+                if (settingsSyncActiveSlot() != profileId) return@runCatching false
                 pushToRemoteLocked(profileId, blob)
                 true
             }.onFailure { error ->
@@ -439,7 +461,7 @@ object ProfileSettingsSync {
                 .drop(1)
                 .debounce(PUSH_DEBOUNCE_MS)
                 .collect { signature ->
-                    val authState = AuthRepository.state.value
+                    val authState = settingsSyncAuthState()
                     if (authState !is AuthState.Authenticated || authState.isAnonymous) return@collect
                     // Addon-wipe class guard (docs/addon-wipe-investigation-2026-08-28.md): the profile fan-out
                     // mutates these 17 flows automatically, so an emission arriving before this (user, profile)'s
@@ -497,7 +519,7 @@ object ProfileSettingsSync {
      */
     internal suspend fun rewriteLegacyBlobSanitized(profileId: Int) {
         syncMutex.withLock {
-            if (ProfileRepository.activeProfileId != profileId) return@withLock
+            if (settingsSyncActiveSlot() != profileId) return@withLock
             runCatching { pushToRemoteLocked(profileId, exportSettingsBlob()) }
                 .onFailure { error ->
                     log.w(error) { "rewriteLegacyBlobSanitized(profileId=$profileId) failed — next pull retries" }
@@ -512,7 +534,7 @@ object ProfileSettingsSync {
             put("p_settings_json", json.encodeToJsonElement(MobileProfileSettingsBlob.serializer(), blob))
             putSyncOriginClientId()
         }
-        SupabaseProvider.client.postgrest.rpc("sync_push_profile_settings_blob", params)
+        remote.push(params)
         log.d { "pushToRemoteLocked(profileId=$profileId) — success" }
     }
 
@@ -584,7 +606,7 @@ object ProfileSettingsSync {
             extractLegacyCredentials(PROFILE_TMDB_SETTINGS_FEATURE, blob.features.tmdbSettings) +
             extractLegacyCredentials(PROFILE_MDBLIST_SETTINGS_FEATURE, blob.features.mdbListSettings)
         if (legacy.isNotEmpty()) {
-            ProviderCredentialSync.stageLegacyBlobCredentials(ProfileRepository.activeProfileId, legacy)
+            ProviderCredentialSync.stageLegacyBlobCredentials(settingsSyncActiveSlot(), legacy)
         }
 
         if (has("theme_settings")) {

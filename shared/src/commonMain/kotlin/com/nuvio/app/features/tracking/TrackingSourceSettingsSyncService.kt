@@ -108,6 +108,33 @@ object TrackingSourceSettingsSyncService {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + uncaughtCoroutineLogger("TrackingSourceSettingsSync"))
     private val log = Logger.withTag("TrackingSourceSettingsSyncService")
 
+    /**
+     * W4 seam only (no behaviour change): this file's two RPCs. Production sends through
+     * [LibraryRemote], today's library calls moved verbatim; a test installs [remoteForTest].
+     */
+    internal interface Remote {
+        suspend fun pullSettingsJson(profileId: Int): JsonObject?
+        suspend fun push(parameters: JsonObject)
+    }
+
+    internal var remoteForTest: Remote? = null
+    private val remote: Remote get() = remoteForTest ?: LibraryRemote
+
+    private object LibraryRemote : Remote {
+        override suspend fun pullSettingsJson(profileId: Int): JsonObject? {
+            val params = buildJsonObject {
+                put("p_profile_id", profileId)
+                put("p_platform", TRACKING_SOURCE_SHARED_SYNC_PLATFORM)
+            }
+            val result = SupabaseProvider.client.postgrest.rpc("sync_pull_profile_settings_blob", params)
+            return result.decodeList<SupabaseTrackingSourceSettingsBlob>().firstOrNull()?.settingsJson
+        }
+
+        override suspend fun push(parameters: JsonObject) {
+            SupabaseProvider.client.postgrest.rpc("sync_push_profile_settings_blob", parameters)
+        }
+    }
+
     @Volatile
     var isSyncingFromRemote: Boolean = false
 
@@ -342,7 +369,7 @@ object TrackingSourceSettingsSyncService {
                 put("p_settings_json", jsonElement)
                 putSyncOriginClientId()
             }
-            SupabaseProvider.client.postgrest.rpc("sync_push_profile_settings_blob", params)
+            remote.push(params)
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             if (failedPush?.token == token) failedPush = null
             log.d { "pushToRemote — success" }
@@ -396,14 +423,7 @@ object TrackingSourceSettingsSyncService {
         }
     }
 
-    private suspend fun fetchRemoteSettingsJson(profileId: Int): JsonObject? {
-        val params = buildJsonObject {
-            put("p_profile_id", profileId)
-            put("p_platform", TRACKING_SOURCE_SHARED_SYNC_PLATFORM)
-        }
-        val result = SupabaseProvider.client.postgrest.rpc("sync_pull_profile_settings_blob", params)
-        return result.decodeList<SupabaseTrackingSourceSettingsBlob>().firstOrNull()?.settingsJson
-    }
+    private suspend fun fetchRemoteSettingsJson(profileId: Int): JsonObject? = remote.pullSettingsJson(profileId)
 
     private fun cachedRemoteSelection(token: SettingsPullToken): TrackingSourceSelection? {
         val cached = cachedSharedSettings?.takeIf { it.token == token }?.settingsJson ?: return null

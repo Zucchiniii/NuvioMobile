@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -65,6 +66,45 @@ object ProviderCredentialSync {
         SupervisorJob() + Dispatchers.Default + uncaughtCoroutineLogger("ProviderCredentialSync"),
     )
     private val log = Logger.withTag("ProviderCredentialSync")
+
+    /**
+     * W4 seam only (no behaviour change): this file's three RPCs. Production sends through
+     * [LibraryRemote], today's library calls moved verbatim (same function, parameters, client,
+     * retry and thrown error); a test installs [remoteForTest].
+     */
+    internal interface Remote {
+        suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential>
+        suspend fun seed(parameters: JsonObject)
+        suspend fun push(parameters: JsonObject)
+    }
+
+    internal var remoteForTest: Remote? = null
+    private val remote: Remote get() = remoteForTest ?: LibraryRemote
+
+    private object LibraryRemote : Remote {
+        override suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential> {
+            val params = buildJsonObject {
+                put("p_profile_id", profileId)
+            }
+            return SupabaseProvider.client.postgrest
+                .rpc("sync_pull_provider_credentials", params)
+                .decodeList()
+        }
+
+        override suspend fun seed(parameters: JsonObject) {
+            SupabaseProvider.client.postgrest.rpc(
+                function = "sync_seed_provider_credentials",
+                parameters = parameters,
+            )
+        }
+
+        override suspend fun push(parameters: JsonObject) {
+            SupabaseProvider.client.postgrest.rpc(
+                function = "sync_push_provider_credentials",
+                parameters = parameters,
+            )
+        }
+    }
     private val syncMutex = Mutex()
     private val stateLock = SynchronizedObject()
     private val observedSnapshots = mutableMapOf<Int, ProviderCredentialSnapshot>()
@@ -193,7 +233,7 @@ object ProviderCredentialSync {
     internal fun onProfileChanged() {
         if (observeJob?.isActive != true) return
         ensureRepositoriesLoaded()
-        val profileId = ProfileRepository.activeProfileId
+        val profileId = settingsSyncActiveSlot()
         val snapshot = currentSnapshot(profileId)
         val credentialScope = currentScope(profileId)
         synchronized(stateLock) {
@@ -442,28 +482,15 @@ object ProviderCredentialSync {
     }
 
     private suspend fun seedSnapshot(snapshot: ProviderCredentialSnapshot) {
-        SupabaseProvider.client.postgrest.rpc(
-            function = "sync_seed_provider_credentials",
-            parameters = credentialParams(snapshot),
-        )
+        remote.seed(credentialParams(snapshot))
     }
 
     private suspend fun pushSnapshot(snapshot: ProviderCredentialSnapshot) {
-        SupabaseProvider.client.postgrest.rpc(
-            function = "sync_push_provider_credentials",
-            parameters = credentialParams(snapshot),
-        )
+        remote.push(credentialParams(snapshot))
         log.d { "Pushed ${snapshot.values.size} credentials for profile ${snapshot.profileId}" }
     }
 
-    private suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential> {
-        val params = buildJsonObject {
-            put("p_profile_id", profileId)
-        }
-        return SupabaseProvider.client.postgrest
-            .rpc("sync_pull_provider_credentials", params)
-            .decodeList()
-    }
+    private suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential> = remote.pullRows(profileId)
 
     private fun credentialParams(snapshot: ProviderCredentialSnapshot) = buildJsonObject {
         put("p_profile_id", snapshot.profileId)
@@ -487,7 +514,7 @@ object ProviderCredentialSync {
         PlayerSettingsRepository.uiState,
     ) { _, debrid, tmdb, mdbList, player ->
         buildSnapshot(
-            profileId = ProfileRepository.activeProfileId,
+            profileId = settingsSyncActiveSlot(),
             debrid = debrid,
             tmdb = tmdb,
             mdbList = mdbList,
@@ -496,7 +523,7 @@ object ProviderCredentialSync {
     }
 
     private fun currentSnapshot(profileId: Int): ProviderCredentialSnapshot {
-        check(ProfileRepository.activeProfileId == profileId)
+        check(settingsSyncActiveSlot() == profileId)
         val snapshot = buildSnapshot(
             profileId = profileId,
             debrid = DebridSettingsRepository.snapshot(),
@@ -504,7 +531,7 @@ object ProviderCredentialSync {
             mdbList = MdbListSettingsRepository.snapshot(),
             player = PlayerSettingsRepository.uiState.value,
         )
-        check(ProfileRepository.activeProfileId == profileId)
+        check(settingsSyncActiveSlot() == profileId)
         return snapshot
     }
 
@@ -582,7 +609,7 @@ object ProviderCredentialSync {
             // Upstream 1854dfc3: the debounced emission may have been produced under a profile
             // that is no longer active, or superseded by a newer local state while it waited on
             // this mutex — pushing either would write stale values over good remote rows.
-            if (ProfileRepository.activeProfileId != snapshot.profileId) return@withLock
+            if (settingsSyncActiveSlot() != snapshot.profileId) return@withLock
             // Fork: runCatching — currentSnapshot() `check`s the active profile, and a switch
             // racing the line above would otherwise throw out of the collector and kill
             // observeJob for the rest of the session (upstream lets it throw).
@@ -665,8 +692,8 @@ object ProviderCredentialSync {
         copy(values = values.filter { it.provider !in BACKEND_UNSUPPORTED_PROVIDERS })
 
     private fun currentScope(profileId: Int): ProviderCredentialScope? {
-        val state = AuthRepository.state.value as? AuthState.Authenticated ?: return null
-        if (state.isAnonymous || ProfileRepository.activeProfileId != profileId) return null
+        val state = settingsSyncAuthState() as? AuthState.Authenticated ?: return null
+        if (state.isAnonymous || settingsSyncActiveSlot() != profileId) return null
         return ProviderCredentialScope(state.userId, profileId)
     }
 

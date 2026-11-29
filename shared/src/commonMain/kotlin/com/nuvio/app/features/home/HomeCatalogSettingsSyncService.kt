@@ -54,7 +54,7 @@ data class SyncHomeCatalogPayload(
 )
 
 @Serializable
-private data class SupabaseHomeCatalogSettingsBlob(
+internal data class SupabaseHomeCatalogSettingsBlob(
     @SerialName("profile_id") val profileId: Int = 1,
     @SerialName("settings_json") val settingsJson: JsonObject = buildJsonObject { },
 )
@@ -109,6 +109,33 @@ internal fun decodeHomeCatalogPayloadPreservingLocalDefaults(
 object HomeCatalogSettingsSyncService {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + uncaughtCoroutineLogger("HomeCatalogSettingsSync"))
     private val log = Logger.withTag("HomeCatalogSettingsSyncService")
+
+    /**
+     * W4 seam only (no behaviour change): this file's two RPCs. Production sends through
+     * [LibraryRemote], today's library calls moved verbatim; a test installs [remoteForTest].
+     */
+    internal interface Remote {
+        suspend fun pullBlob(profileId: Int): SupabaseHomeCatalogSettingsBlob?
+        suspend fun push(parameters: JsonObject)
+    }
+
+    internal var remoteForTest: Remote? = null
+    private val remote: Remote get() = remoteForTest ?: LibraryRemote
+
+    private object LibraryRemote : Remote {
+        override suspend fun pullBlob(profileId: Int): SupabaseHomeCatalogSettingsBlob? {
+            val params = buildJsonObject {
+                put("p_profile_id", profileId)
+                put("p_platform", HOME_CATALOG_SHARED_SYNC_PLATFORM)
+            }
+            val result = SupabaseProvider.client.postgrest.rpc("sync_pull_home_catalog_settings", params)
+            return result.decodeList<SupabaseHomeCatalogSettingsBlob>().firstOrNull()
+        }
+
+        override suspend fun push(parameters: JsonObject) {
+            SupabaseProvider.client.postgrest.rpc("sync_push_home_catalog_settings", parameters)
+        }
+    }
 
     @Volatile
     var isSyncingFromRemote: Boolean = false
@@ -278,7 +305,7 @@ object HomeCatalogSettingsSyncService {
                 put("p_settings_json", jsonElement)
                 putSyncOriginClientId()
             }
-            SupabaseProvider.client.postgrest.rpc("sync_push_home_catalog_settings", params)
+            remote.push(params)
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             log.d { "pushToRemote — success" }
         }.fold(
@@ -365,14 +392,7 @@ object HomeCatalogSettingsSyncService {
 
     private suspend fun fetchRemoteBlob(
         profileId: Int,
-    ): SupabaseHomeCatalogSettingsBlob? {
-        val params = buildJsonObject {
-            put("p_profile_id", profileId)
-            put("p_platform", HOME_CATALOG_SHARED_SYNC_PLATFORM)
-        }
-        val result = SupabaseProvider.client.postgrest.rpc("sync_pull_home_catalog_settings", params)
-        return result.decodeList<SupabaseHomeCatalogSettingsBlob>().firstOrNull()
-    }
+    ): SupabaseHomeCatalogSettingsBlob? = remote.pullBlob(profileId)
 
     private fun mergedSharedPayloadJson(
         token: SettingsPullToken,
