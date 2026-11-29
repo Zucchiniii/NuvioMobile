@@ -5,6 +5,10 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.core.deeplink.buildMetaDeepLinkUrl
 import com.nuvio.app.core.i18n.StringKey
 import com.nuvio.app.core.i18n.resourceString
+import com.nuvio.app.core.identity.BoundScope
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.FollowUp
+import com.nuvio.app.core.identity.IdentityGate
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.features.library.LibraryItem
@@ -113,6 +117,40 @@ object EpisodeReleaseNotificationsRepository {
         scope.launch {
             refreshScheduledNotifications()
         }
+    }
+
+    /**
+     * W4 (docs/batch-scope-identity-spec.md, 10.4 path (i), 10.6): [applyFromSyncEnabled] as the
+     * settings pull's apply section calls it, on that section's [bound] stamp (never the public
+     * `currentToken()`). The same state write; the refresh job is admitted on the stamp, so inside
+     * the section it is registered there and started after the outermost unlock. Base mode
+     * (composeApp): the write, then a plain launch on [scope], as [applyFromSyncEnabled] does.
+     */
+    internal fun applyFromSyncEnabled(enabled: Boolean, bound: BoundScope) {
+        IdentityGate.commitBoundWithFollowUp(
+            stamp = bound.stamp,
+            kind = CommitKind.LocalWrite,
+            site = "notificationsSyncApply",
+            block = { _ ->
+                ensureLoaded()
+                if (_uiState.value.isEnabled == enabled) {
+                    false
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        isEnabled = enabled,
+                        isLoading = false,
+                        isSendingTest = false,
+                        statusMessage = null,
+                        errorMessage = null,
+                    )
+                    persist()
+                    true
+                }
+            },
+            followUp = { changed, _ ->
+                if (changed) FollowUp(name = "notificationsSyncRefresh", scope = scope) { refreshScheduledNotifications() } else null
+            },
+        )
     }
 
     fun setEnabled(enabled: Boolean) {

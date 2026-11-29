@@ -4,6 +4,17 @@ import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
+import com.nuvio.app.core.auth.PushOutcome
+import com.nuvio.app.core.auth.SessionBoundRpc
+import com.nuvio.app.core.auth.SessionRpc
+import com.nuvio.app.core.build.AppBuildConfig
+import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.core.identity.BoundScope
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.IdentityScope
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.core.poster.CustomPosterScreen
 import com.nuvio.app.core.poster.CustomPosterUrlRepository
@@ -43,6 +54,8 @@ import com.nuvio.app.features.watchprogress.ContinueWatchingPreferencesRepositor
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.rpc
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -99,6 +112,14 @@ object ProfileSettingsSync {
             SupabaseProvider.client.postgrest.rpc("sync_push_profile_settings_blob", parameters)
         }
     }
+    /**
+     * W4 (10.4 path (ii)): on tvOS (`IdentityGate.barrierMode`) every settings write is sent with
+     * the session captured for its stamp, through this sender; a test installs [sessionRpcForTest].
+     * Base mode (composeApp) sends through [remote] exactly as before.
+     */
+    internal var sessionRpcForTest: SessionBoundRpc? = null
+    private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
+
     private val syncMutex = Mutex()
     private val json = Json {
         ignoreUnknownKeys = true
@@ -146,6 +167,59 @@ object ProfileSettingsSync {
     private fun KeyedSignature?.valueFor(token: SettingsPullToken): String? =
         this?.takeIf { it.token == token }?.signature
 
+    /** W4 (10.4): barrier mode, whether [stamp] names [token]'s (account, slot). Base mode: always. */
+    private fun stampMatches(stamp: WorkStamp, token: SettingsPullToken): Boolean =
+        !IdentityGate.barrierMode || stamp.token.scope == IdentityScope(AccountKey.Account(token.userId), token.profileId)
+
+    /** W4 (10.4): barrier mode, whether [stamp]'s slot is [profileId]. Base mode: always. */
+    private fun stampSlotIs(stamp: WorkStamp, profileId: Int): Boolean =
+        !IdentityGate.barrierMode || stamp.token.scope.slot == profileId
+
+    /** W4 (10.3): barrier mode, a core failure handler rethrows cancellation before handling it. */
+    private fun rethrowIfCancelled(error: Throwable) {
+        if (IdentityGate.barrierMode && error is CancellationException) throw error
+    }
+
+    private fun <T> CommitResult<T>.valueOrNull(): T? = (this as? CommitResult.Committed<T>)?.value
+
+    /** W4 (10.4): a section refused on its stamp; one console line, no value, key, token or URL. */
+    private fun logRefused(what: String, profileId: Int, result: CommitResult<*>) {
+        if (result is CommitResult.Rejected) log.i { "[SettingsSync] $what refused slot=$profileId reason=${result.reason}" }
+    }
+
+    /** W4 (10.6, row X5): DEBUG only, how long an apply section held the commit lock. */
+    private fun logApplyHeld(heldMs: Long, profileId: Int) {
+        if (IdentityGate.barrierMode && AppBuildConfig.IS_DEBUG_BUILD && heldMs >= 0) {
+            log.i { "[SettingsSync] apply held=$heldMs slot=$profileId" }
+        }
+    }
+
+    /** One apply section on [stamp], timed; the block's result, or the refusal. */
+    private fun <T> applySection(stamp: WorkStamp, site: String, profileId: Int, block: (BoundScope) -> T): CommitResult<T> {
+        var heldMs = -1L
+        val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site) { bound ->
+            val started = TimeSource.Monotonic.markNow()
+            try {
+                block(bound)
+            } finally {
+                heldMs = started.elapsedNow().inWholeMilliseconds
+            }
+        }
+        logApplyHeld(heldMs, profileId)
+        logRefused("apply", profileId, result)
+        return result
+    }
+
+    /**
+     * W4 (10.4): barrier mode only. A push owed to [token] that could not run for it stays owed
+     * to it (unless a newer pending was recorded meanwhile).
+     */
+    private fun keepOwed(token: SettingsPullToken, owed: String?) {
+        if (IdentityGate.barrierMode && owed != null && pendingGatedPushSignature == null) {
+            pendingGatedPushSignature = KeyedSignature(token, owed)
+        }
+    }
+
     /// Settles the gate with the identity the pull STARTED under — and only if that identity is
     /// still current on BOTH axes: `currentSettingsPullToken()` reads the live user AND the live
     /// active profile, so a mid-pull account switch or profile switch (the pull suspends across
@@ -192,26 +266,56 @@ object ProfileSettingsSync {
         // that gap, and pushCurrentProfileToRemote() exports whatever profile is active at push
         // time — so the push must be pinned to the settled token and revalidated under the mutex
         // (Codex 2026-08-28 P1 round 6), or a profile switched to mid-gap would be pushed unpulled.
-        scope.launch { pushProfileToRemoteIfCurrent(token) }
+        scope.launch { pushProfileToRemoteIfCurrent(token, owed = pending) }
     }
 
     /// pushCurrentProfileToRemote(), but only if the given settled identity is STILL the live
     /// (user, profile) once the mutex is held — the deferred-push path's guard against pushing a
     /// namespace that was never pulled.
-    private suspend fun pushProfileToRemoteIfCurrent(token: SettingsPullToken): Boolean {
+    ///
+    /// W4 (10.4, a push owed to one identity): it runs on a fresh stamp, only if that stamp names
+    /// the owed (account, slot); the payload is re-read in the stamped export section and sent with
+    /// the session captured for the stamp. Otherwise it stays owed to [token] ([owed], barrier mode).
+    private suspend fun pushProfileToRemoteIfCurrent(token: SettingsPullToken, owed: String?): Boolean {
         ensureRepositoriesLoaded()
         return syncMutex.withLock {
             if (token != currentSettingsPullToken()) {
                 log.d { "deferred push skipped — identity changed before it ran (profile ${token.profileId})" }
+                keepOwed(token, owed)
+                return@withLock false
+            }
+            val stamp = IdentityGate.stamp()?.takeIf { stampMatches(it, token) } ?: run {
+                log.i { "[SettingsSync] push refused slot=${token.profileId} reason=notOpen" }
+                keepOwed(token, owed)
                 return@withLock false
             }
             runCatching {
-                pushToRemoteLocked(token.profileId, exportSettingsBlob())
-                true
+                val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "settingsDeferredPushExport") { _ ->
+                    exportSettingsBlob()
+                }
+                logRefused("push export", token.profileId, export)
+                val blob = export.valueOrNull() ?: run {
+                    keepOwed(token, owed)
+                    return@runCatching false
+                }
+                pushToRemoteLocked(token.profileId, blob, stamp)
+                pushResultSection(stamp, token.profileId)
             }.onFailure { error ->
+                rethrowIfCancelled(error)
                 log.e(error) { "deferred push for profile ${token.profileId} FAILED" }
             }.getOrDefault(false)
         }
+    }
+
+    /**
+     * W4 (10.4 path (ii)): a push's result section, on the push's stamp. The settings pushes keep
+     * no bookkeeping of their own after a delivered send (the base only logs), so it holds none;
+     * a refusal means the identity changed after the send, and nothing more is done for it.
+     */
+    private fun pushResultSection(stamp: WorkStamp, profileId: Int): Boolean {
+        val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "settingsPushResult") { _ -> true }
+        logRefused("push result", profileId, result)
+        return result.valueOrNull() ?: false
     }
 
     private var observeJob: Job? = null
@@ -268,6 +372,13 @@ object ProfileSettingsSync {
                 log.d { "pull(profileId=$profileId) — skipped: no signed-in non-anonymous account" }
                 return@withLock false
             }
+            // W4 (10.4 path (i)): the stamp every section of this pull decides on, taken at its
+            // entry, before the request (the request itself stays on the library client). Barrier
+            // mode: null unless Open, and it must name the pull's (account, slot).
+            val pullStamp = IdentityGate.stamp()?.takeIf { stampMatches(it, pullToken) } ?: run {
+                log.i { "[SettingsSync] pull refused slot=$profileId reason=notOpen" }
+                return@withLock false
+            }
             // A skip signature is only meaningful for the identity whose apply produced it: left
             // global, a stale value could (on an exact composite-signature collision) swallow a
             // DIFFERENT profile's deferred push in maybeRetryGatedPush (Codex 2026-08-28 P2
@@ -289,16 +400,40 @@ object ProfileSettingsSync {
                 if (remoteJson == null) {
                     // BUG-20: no blob under our own namespace yet — one-shot migration seed from
                     // the legacy scope(s) this client used to share with other apps.
-                    return@withLock seedFromLegacyPlatformsLocked(profileId, pullToken)
+                    return@withLock seedFromLegacyPlatformsLocked(profileId, pullToken, pullStamp)
                 }
 
+                // W4 (10.4 path (i)): the response is applied in ONE section on the pull's stamp: the
+                // check, every setter and the apply-time bookkeeping (the skip marker and the settle).
+                val applied = applySection(pullStamp, "settingsPullApply", profileId) { bound ->
+                    applyPulledBlobLocked(profileId, pullToken, remoteJson, localSignature, bound)
+                }
+                applied.valueOrNull() ?: false
+            } catch (error: Exception) {
+                rethrowIfCancelled(error)
+                log.e(error) { "pull(profileId=$profileId) — FAILED" }
+                false
+            } finally {
+                isServerSyncInFlight = false
+            }
+        }
+    }
+
+    /** The pull's apply, moved whole into its section (W4, 10.4 path (i)); [bound] is the pull's stamp. */
+    private fun applyPulledBlobLocked(
+        profileId: Int,
+        pullToken: SettingsPullToken,
+        remoteJson: JsonObject,
+        localSignature: String,
+        bound: BoundScope,
+    ): Boolean {
                 isApplyingRemoteBlob = true
                 try {
                     val remoteBlob = runCatching {
                         json.decodeFromJsonElement(MobileProfileSettingsBlob.serializer(), remoteJson)
                     }.getOrElse { error ->
                         log.e(error) { "pull(profileId=$profileId) — failed to decode remote settings blob" }
-                        return@withLock false
+                        return false
                     }
                     // Compare CREDENTIAL-STRIPPED signatures: the local export is always
                     // sanitized now, so a legacy remote blob still carrying credentials would
@@ -312,13 +447,13 @@ object ProfileSettingsSync {
                     if (remoteSignature == localSignature && !blobCarriesCredentials(remoteBlob)) {
                         markInitialPullComplete(pullToken)
                         log.d { "pull(profileId=$profileId) — remote matches local" }
-                        return@withLock false
+                        return false
                     }
 
-                    if (settingsSyncActiveSlot() != profileId) return@withLock false
-                    if (!applyRemoteBlob(remoteBlob, remoteJson)) {
+                    if (settingsSyncActiveSlot() != profileId) return false
+                    if (!applyRemoteBlob(remoteBlob, remoteJson, bound)) {
                         log.w { "pull(profileId=$profileId) — remote blob has no features object; preserving local" }
-                        return@withLock false
+                        return false
                     }
                     skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
                 } finally {
@@ -327,14 +462,7 @@ object ProfileSettingsSync {
 
                 markInitialPullComplete(pullToken)
                 log.i { "pull(profileId=$profileId) — applied remote settings blob" }
-                true
-            } catch (error: Exception) {
-                log.e(error) { "pull(profileId=$profileId) — FAILED" }
-                false
-            } finally {
-                isServerSyncInFlight = false
-            }
-        }
+                return true
     }
 
     private suspend fun fetchRemoteSettingsJson(profileId: Int, platform: String): JsonObject? =
@@ -347,7 +475,11 @@ object ProfileSettingsSync {
      * carry), and immediately writes the seeded state to our OWN namespace so later pulls find
      * it there. The legacy scope is never written: other clients keep their blob untouched.
      */
-    private suspend fun seedFromLegacyPlatformsLocked(profileId: Int, pullToken: SettingsPullToken): Boolean {
+    ///
+    /// W4 (10.4): every section here decides on the pull's [pullStamp]. The seed carries data
+    /// captured in this operation (the export plus `legacyBlob`'s credentials), so it keeps that
+    /// stamp and is refused whole if the stamp no longer commits.
+    private suspend fun seedFromLegacyPlatformsLocked(profileId: Int, pullToken: SettingsPullToken, pullStamp: WorkStamp): Boolean {
         // A legacy fetch that THREW is inconclusive — that namespace may hold a migratable blob we
         // simply couldn't reach, and settling anyway would let the observer create our own-platform
         // blob from defaults, after which pulls never consult the legacy namespace again and the
@@ -358,6 +490,7 @@ object ProfileSettingsSync {
         for (legacyPlatform in SyncPlatformProvider.legacySettingsPlatforms) {
             val legacyJson = runCatching { fetchRemoteSettingsJson(profileId, legacyPlatform) }
                 .getOrElse { error ->
+                    rethrowIfCancelled(error)
                     log.e(error) { "pull(profileId=$profileId) — legacy '$legacyPlatform' fetch FAILED" }
                     legacyLookupInconclusive = true
                     null
@@ -371,23 +504,35 @@ object ProfileSettingsSync {
                 continue
             }
 
-            isApplyingRemoteBlob = true
-            try {
-                if (!applyRemoteBlob(legacyBlob, legacyJson)) {
-                    log.w { "pull(profileId=$profileId) — legacy '$legacyPlatform' blob has no features object; skipping" }
-                    continue
+            // W4 (10.4 path (i)): the legacy apply, in one section on the pull's stamp.
+            val legacyApplied = applySection(pullStamp, "settingsLegacyApply", profileId) { bound ->
+                isApplyingRemoteBlob = true
+                try {
+                    if (!applyRemoteBlob(legacyBlob, legacyJson, bound)) {
+                        log.w { "pull(profileId=$profileId) — legacy '$legacyPlatform' blob has no features object; skipping" }
+                        false
+                    } else {
+                        skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
+                        true
+                    }
+                } finally {
+                    isApplyingRemoteBlob = false
                 }
-                skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
-            } finally {
-                isApplyingRemoteBlob = false
+            }
+            when (legacyApplied.valueOrNull()) {
+                null -> return false
+                false -> continue
+                true -> Unit
             }
 
             // The seeded blob must keep the legacy blob's credentials (see
             // restoringLegacyCredentials): once this push lands, later pulls never consult the
             // legacy namespace again, so a credential-stripped seed would leave the in-memory
             // migration stash as their only copy — one process death away from losing them.
+            // W4 (10.4): the export runs in a section on the pull's stamp; refused, nothing is sent.
+            val seedExport = IdentityGate.commitBound(pullStamp, CommitKind.Publish, "settingsLegacySeedExport") { _ ->
             val export = exportSettingsBlob()
-            val seeded = export.copy(
+            export.copy(
                 features = export.features.copy(
                     playerSettings = restoringLegacyCredentials(PROFILE_PLAYER_SETTINGS_FEATURE, export.features.playerSettings, legacyBlob.features.playerSettings),
                     debridSettings = restoringLegacyCredentials(PROFILE_DEBRID_SETTINGS_FEATURE, export.features.debridSettings, legacyBlob.features.debridSettings),
@@ -397,14 +542,23 @@ object ProfileSettingsSync {
                     mdbListSettings = restoringLegacyCredentials(PROFILE_MDBLIST_SETTINGS_FEATURE, export.features.mdbListSettings, legacyBlob.features.mdbListSettings),
                 ),
             )
-            runCatching { pushToRemoteLocked(profileId, seeded) }
+            }
+            logRefused("legacy seed export", profileId, seedExport)
+            val seeded = seedExport.valueOrNull() ?: return false
+            runCatching { pushToRemoteLocked(profileId, seeded, pullStamp) }
                 .onFailure { error ->
+                    rethrowIfCancelled(error)
                     // Seed push failed — settings applied locally; the next pull retries the
                     // migration (our namespace is still empty), which is safe to repeat.
                     log.e(error) { "pull(profileId=$profileId) — seed push to '${SyncPlatformProvider.platform}' FAILED" }
                 }
 
-            markInitialPullComplete(pullToken)
+            // W4 (10.4): the seed's result bookkeeping, in a section on the pull's stamp.
+            val seedResult = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "settingsLegacySeedResult") { _ ->
+                markInitialPullComplete(pullToken)
+            }
+            logRefused("legacy seed result", profileId, seedResult)
+            if (seedResult !is CommitResult.Committed) return false
             log.i { "pull(profileId=$profileId) — seeded '${SyncPlatformProvider.platform}' settings from legacy '$legacyPlatform'" }
             return true
         }
@@ -417,21 +571,37 @@ object ProfileSettingsSync {
         // namespace either — this account's settings namespace is provably empty, not unread.
         // Without marking here a brand-new account could never pass the observer's gate and
         // would be unable to push settings for the very first time.
-        markInitialPullComplete(pullToken)
+        // W4 (10.4 path (i)): the settle is apply-time bookkeeping, in a section on the pull's stamp.
+        val settled = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "settingsPullEmpty") { _ ->
+            markInitialPullComplete(pullToken)
+        }
+        logRefused("empty pull settle", profileId, settled)
         log.i { "pull(profileId=$profileId) — no remote settings blob found" }
         return false
     }
 
+    /// W4 (10.4, a fresh-stamp push): the payload is re-read in a section stamped when the push
+    /// runs and sent with the session captured for that stamp. The trigger carries no data: fired
+    /// after a switch, it pushes the new identity's stored settings as that identity.
     suspend fun pushCurrentProfileToRemote(): Boolean {
         ensureRepositoriesLoaded()
         return syncMutex.withLock {
+            val stamp = IdentityGate.stamp() ?: run {
+                log.i { "[SettingsSync] push refused reason=notOpen" }
+                return@withLock false
+            }
             runCatching {
+                val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "settingsPushExport") { _ ->
                 val profileId = settingsSyncActiveSlot()
                 val blob = exportSettingsBlob()
-                if (settingsSyncActiveSlot() != profileId) return@runCatching false
-                pushToRemoteLocked(profileId, blob)
-                true
+                if (settingsSyncActiveSlot() != profileId || !stampSlotIs(stamp, profileId)) null else profileId to blob
+                }
+                logRefused("push export", stamp.token.scope.slot, export)
+                val (profileId, blob) = export.valueOrNull() ?: return@runCatching false
+                pushToRemoteLocked(profileId, blob, stamp)
+                pushResultSection(stamp, profileId)
             }.onFailure { error ->
+                rethrowIfCancelled(error)
                 log.e(error) { "pushCurrentProfileToRemote() — FAILED" }
             }.getOrDefault(false)
         }
@@ -530,26 +700,57 @@ object ProfileSettingsSync {
      * (Codex round 10). A failed rewrite is safe: the next pull re-applies + re-stages from the
      * unchanged blob, the (insert-if-absent) re-seed no-ops, and the rewrite is retried.
      */
-    internal suspend fun rewriteLegacyBlobSanitized(profileId: Int) {
+    ///
+    /// W4 (10.4): it carries the stamp of the credential migration that authorised it, runs its
+    /// export section and send under that stamp, and is refused whole if the stamp no longer
+    /// commits (treated as a failed rewrite: the next pull retries). Null stamp (barrier mode, not
+    /// Open): refused.
+    internal suspend fun rewriteLegacyBlobSanitized(profileId: Int, stamp: WorkStamp?) {
         syncMutex.withLock {
             if (settingsSyncActiveSlot() != profileId) return@withLock
-            runCatching { pushToRemoteLocked(profileId, exportSettingsBlob()) }
+            runCatching {
+                val bound = stamp?.takeIf { stampSlotIs(it, profileId) } ?: throw SettingsPushNotSent("no stamp")
+                val export = IdentityGate.commitBound(bound, CommitKind.Publish, "settingsSanitiseExport") { _ -> exportSettingsBlob() }
+                logRefused("sanitise export", profileId, export)
+                val blob = export.valueOrNull() ?: throw SettingsPushNotSent("export refused")
+                pushToRemoteLocked(profileId, blob, bound)
+                pushResultSection(bound, profileId)
+            }
                 .onFailure { error ->
+                    rethrowIfCancelled(error)
                     log.w(error) { "rewriteLegacyBlobSanitized(profileId=$profileId) failed — next pull retries" }
                 }
         }
     }
 
-    private suspend fun pushToRemoteLocked(profileId: Int, blob: MobileProfileSettingsBlob) {
+    /**
+     * W4 (10.4 path (ii)): barrier mode sends with the session captured for [stamp]
+     * (`SessionBoundRpc.capture` + `post`, error classification off: the base does not report a
+     * settings push failure). A refused capture or an undelivered send throws [SettingsPushNotSent],
+     * so every call site handles it exactly as a failed library send. Base mode: [remote], as before.
+     */
+    private suspend fun pushToRemoteLocked(profileId: Int, blob: MobileProfileSettingsBlob, stamp: WorkStamp) {
         val params = buildJsonObject {
             put("p_profile_id", profileId)
             put("p_platform", SyncPlatformProvider.platform)
             put("p_settings_json", json.encodeToJsonElement(MobileProfileSettingsBlob.serializer(), blob))
             putSyncOriginClientId()
         }
-        remote.push(params)
+        if (!IdentityGate.barrierMode) {
+            remote.push(params)
+        } else {
+            val capture = sessionRpc.capture(stamp.token) ?: run {
+                log.i { "[SettingsSync] push refused slot=$profileId reason=capture" }
+                throw SettingsPushNotSent("capture refused")
+            }
+            val outcome = sessionRpc.post(capture, SessionRpc.PushProfileSettingsBlob, params, label = "slot=$profileId")
+            if (outcome !is PushOutcome.Delivered) throw SettingsPushNotSent("not delivered")
+        }
         log.d { "pushToRemoteLocked(profileId=$profileId) — success" }
     }
+
+    /** W4: a bound settings push that was not sent or not delivered (no value, key, token or URL). */
+    private class SettingsPushNotSent(reason: String) : Exception(reason)
 
     private fun exportSettingsBlob(): MobileProfileSettingsBlob {
         ensureRepositoriesLoaded()
@@ -605,7 +806,7 @@ object ProfileSettingsSync {
      *
      * @return false (nothing applied) when [remoteJson] carries no `features` object at all.
      */
-    private fun applyRemoteBlob(blob: MobileProfileSettingsBlob, remoteJson: JsonObject): Boolean {
+    private fun applyRemoteBlob(blob: MobileProfileSettingsBlob, remoteJson: JsonObject, bound: BoundScope): Boolean {
         val rawFeatures = remoteJson["features"] as? JsonObject ?: return false
         fun has(key: String) = rawFeatures.containsKey(key)
 
@@ -830,8 +1031,10 @@ object ProfileSettingsSync {
                 current = EpisodeReleaseNotificationsRepository.uiState.value.isEnabled,
                 incoming = blob.features.notificationsSettings.episodeReleaseAlertsEnabled,
                 apply = {
+                    // W4 (10.4 path (i)): the nested call runs on the apply section's stamp.
                     EpisodeReleaseNotificationsRepository.applyFromSyncEnabled(
                         blob.features.notificationsSettings.episodeReleaseAlertsEnabled,
+                        bound,
                     )
                 },
                 notifyChanged = {},

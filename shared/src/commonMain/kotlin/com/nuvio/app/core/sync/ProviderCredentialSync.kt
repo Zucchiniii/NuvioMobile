@@ -464,7 +464,8 @@ object ProviderCredentialSync {
                 legacyBlobCredentials.remove(profileId)
             }
             if (staged.isNotEmpty()) {
-                ProfileSettingsSync.rewriteLegacyBlobSanitized(profileId)
+                // W4 stage 2b: this stamp must become the credential pull's stamp (spec 10.4).
+                ProfileSettingsSync.rewriteLegacyBlobSanitized(profileId, com.nuvio.app.core.identity.IdentityGate.stamp())
             }
             log.d {
                 "Synchronized ${finalSnapshot.values.size} credentials for profile $profileId " +
