@@ -110,8 +110,18 @@ class ProfileSettingsSyncIdentityTest {
     /** Records each raw settings push: platform, profile, the bearer it carried, and two settings. */
     private class Transport : PushTransport {
         val sent = mutableListOf<String>()
+        /** The settings blob the last push carried. */
+        @Volatile var lastSettings: JsonObject? = null
+        /** Scripted requests that outlive the sender's timeout (an ordinary timeout). */
+        @Volatile var hangNext = 0
         override suspend fun post(url: String, headers: Map<String, String>, body: String): RawHttpResponse {
             val parameters = Json.parseToJsonElement(body).jsonObject
+            lastSettings = parameters["p_settings_json"]!!.jsonObject
+            if (hangNext > 0) {
+                hangNext--
+                sent += "timed out"
+                delay(5_000)
+            }
             val features = parameters["p_settings_json"]!!.jsonObject["features"]!!.jsonObject
             val comments = features["trakt_comments_settings"]?.jsonObject?.decodeSyncBoolean("comments_enabled")
             val key = features["mdblist_settings"]?.jsonObject?.decodeSyncString("mdblist_api_key")
@@ -168,6 +178,7 @@ class ProfileSettingsSyncIdentityTest {
             rateLimit = BackendRateLimitCoordinator(),
             endpoint = { PushEndpoint("https://backend.invalid/rest/v1/", "publishable") },
             userAgent = { "test" },
+            timeoutMs = 1_000,
         )
         ProviderCredentialSync.remoteForTest = credentials
         TrackingSourceSettingsSyncService.remoteForTest = SilentTrackingRemote()
@@ -500,6 +511,98 @@ class ProfileSettingsSyncIdentityTest {
             listOf("push own p$slot $b2 comments=true mdblistKey=-", "push own p$slot ${bearer(userA, 3)} comments=true mdblistKey=-"),
             transport.sent,
         )
+        assertTrue(ProfileSettingsSync.pushDebtForTest().tokens.isEmpty())
+    }
+
+    /**
+     * Review C2 r2 finding 1 (P1): an ordinary timeout with no identity change spends the debt, as
+     * the base spent its single slot on the attempt; the next settle (the namespace still empty)
+     * sends nothing. Break: classify a same-identity non-delivery as identity unavailable.
+     */
+    @Test
+    fun deferredDebt_anOrdinaryTimeoutIsSpentAndNotResentAtTheNextSettle() = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce() // deferred for A
+        transport.hangNext = 1
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles; the owed push times out")
+        eventually("the timed-out push reported") { ProfileSettingsSync.pushDebtForTest().tokens.isEmpty() }
+        assertFalse(ProfileSettingsSync.pull(slot), "the next settle, still empty")
+        afterDebounce()
+        assertEquals(listOf("timed out"), transport.sent, "spent: never resent")
+    }
+
+    /**
+     * Review C2 r2 finding 4: a confirmed 2xx whose (empty) result section is then refused by a
+     * switch is delivered: B pulls, A returns and its pull matches the delivered blob → nothing is
+     * resent (the base made one write). Break: tie Delivered to the result section.
+     */
+    @Test
+    fun deferredDebt_aConfirmedDeliveryWithARefusedResultSectionIsNotResent() = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce() // deferred for A
+        val paused = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        ProfileSettingsSync.gatePauseForTest = { at ->
+            if (at == "beforePushResult" && !paused.isCompleted) {
+                paused.complete(Unit)
+                release.await()
+            }
+        }
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles; its owed push is launched")
+        paused.await() // the send was delivered; the result section has not run
+        openAs(userB, serial = 2)
+        release.complete(Unit)
+        eventually("the push reported") { ProfileSettingsSync.pushDebtForTest().tokens.isEmpty() }
+        assertFalse(ProfileSettingsSync.pull(slot), "B pulls (another identity)")
+        openAs(userA, serial = 3)
+        remote.blobs[SyncPlatformProvider.platform] = transport.lastSettings
+        ProfileSettingsSync.pull(slot) // A's pull matches the delivered blob
+        afterDebounce()
+        assertEquals(listOf("push own p$slot $a1 comments=false mdblistKey=-"), transport.sent, "one write")
+    }
+
+    /**
+     * Review C2 r2 finding 3: A's deferred capture is refused after a switch, A is current again,
+     * and A's pull is waiting on the sync mutex; the outcome is recorded before the mutex is
+     * released, so that pull's settle (held to run before the push coroutine continues past the
+     * unlock) spends the debt and sends it. Break: report the outcome after the unlock.
+     */
+    @Test
+    fun deferredDebt_theOutcomeIsRecordedBeforeAWaitingPullTakesTheMutex() = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce() // deferred for A
+        val atCapture = CompletableDeferred<Unit>()
+        val releaseCapture = CompletableDeferred<Unit>()
+        val afterUnlock = CompletableDeferred<Unit>()
+        val releaseUnlock = CompletableDeferred<Unit>()
+        ProfileSettingsSync.gatePauseForTest = { at ->
+            if (at == "beforeCapture" && !atCapture.isCompleted) {
+                atCapture.complete(Unit)
+                releaseCapture.await()
+            }
+            if (at == "afterDeferredPushUnlocked" && !afterUnlock.isCompleted) {
+                afterUnlock.complete(Unit)
+                releaseUnlock.await()
+            }
+        }
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles; its owed push is launched")
+        atCapture.await() // the export ran under A's first stamp
+        openAs(userB, serial = 2)
+        openAs(userA, serial = 3) // A is current again, on a new epoch: the old stamp no longer commits
+        val waiting = async { ProfileSettingsSync.pull(slot) } // queued on the mutex
+        delay(300)
+        releaseCapture.complete(Unit) // the capture is refused; the push reports and unlocks
+        assertFalse(waiting.await(), "A's waiting pull settles while the push coroutine is held after the unlock")
+        afterDebounce()
+        releaseUnlock.complete(Unit)
+        afterDebounce()
+        assertEquals(listOf("push own p$slot ${bearer(userA, 3)} comments=false mdblistKey=-"), transport.sent)
         assertTrue(ProfileSettingsSync.pushDebtForTest().tokens.isEmpty())
     }
 

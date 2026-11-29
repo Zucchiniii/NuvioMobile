@@ -8,18 +8,23 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 /**
- * W4 (review C2 r1 findings 2 and 3): [SettingsPushDebt], exhaustively. Two identities (A and B,
- * two accounts on one slot) × the event set — record, consume (the settle), delivered and notSent
- * on each identity's latest and previous ticket, clearAccount per account, clearAll — every
- * sequence up to [DEPTH] events. After every step:
- *  1. a recorded edit is either delivered or still owed: the entry carries the latest signature
- *     recorded since the last clear, or there is no entry and that signature was delivered;
+ * W4 (review C2 r1 findings 2 and 3, r2 findings 1, 3 and 4): [SettingsPushDebt], exhaustively.
+ * Two identities (A and B, two accounts on one slot) × the event set — record, consume (the
+ * settle), a report with each of the three outcomes on each identity's latest and previous ticket,
+ * clearAccount per account, clearAll — every sequence up to [DEPTH] events. After every step:
+ *  1. a recorded edit is either spent or still owed: the entry carries the latest signature
+ *     recorded since the last clear, or there is no entry and that signature was spent by a
+ *     Delivered or NotDeliveredSameIdentity report;
  *  2. one identity's events never change the other identity's entry;
- *  3. a newer record supersedes an in-flight one: a ticket's report leaves a newer record Owed;
+ *  3. a newer record supersedes an in-flight one: any report on an older ticket leaves it Owed;
  *  4. nothing is owed to an account after its clearAccount (or after clearAll);
- *  5. consume hands out a ticket exactly when the entry was Owed, and marks it in flight.
- * Break (each shown failing): notSent always re-owes; record clears the other identity; consume of
- * an in-flight entry hands out a second ticket.
+ *  5. consume hands out a ticket exactly when the entry was Owed, marks it in flight, and never
+ *     hands out a signature already spent (no later settle resends a spent push);
+ *  6. on the ticket's own in-flight entry: Delivered and NotDeliveredSameIdentity leave nothing
+ *     owed; IdentityUnavailable leaves its signature Owed.
+ * Breaks (each shown failing): IdentityUnavailable spends; NotDeliveredSameIdentity re-owes; a
+ * report re-owes whatever the entry; record clears the other identity; consume of an in-flight
+ * entry hands out a second ticket.
  */
 class SettingsPushDebtTest {
 
@@ -30,8 +35,7 @@ class SettingsPushDebtTest {
     private sealed interface Event {
         data class Record(val token: SettingsPullToken) : Event
         data class Consume(val token: SettingsPullToken) : Event
-        data class Delivered(val token: SettingsPullToken, val previous: Boolean) : Event
-        data class NotSent(val token: SettingsPullToken, val previous: Boolean) : Event
+        data class Report(val token: SettingsPullToken, val previous: Boolean, val outcome: SettingsPushDebt.Outcome) : Event
         data class ClearAccount(val userId: String) : Event
         data object ClearAll : Event
     }
@@ -40,10 +44,10 @@ class SettingsPushDebtTest {
         tokens.forEach { t ->
             add(Event.Record(t))
             add(Event.Consume(t))
-            add(Event.Delivered(t, previous = false))
-            add(Event.Delivered(t, previous = true))
-            add(Event.NotSent(t, previous = false))
-            add(Event.NotSent(t, previous = true))
+            SettingsPushDebt.Outcome.entries.forEach { outcome ->
+                add(Event.Report(t, previous = false, outcome = outcome))
+                add(Event.Report(t, previous = true, outcome = outcome))
+            }
         }
         add(Event.ClearAccount(a.userId))
         add(Event.ClearAccount(b.userId))
@@ -55,7 +59,7 @@ class SettingsPushDebtTest {
         val debt: SettingsPushDebt = SettingsPushDebt(),
         /** Per token: the latest signature recorded since the last clear of its account. */
         val latestRecorded: Map<SettingsPullToken, String> = emptyMap(),
-        /** Per token: the signatures a delivered report carried since the last clear. */
+        /** Per token: the signatures a spending report carried since the last clear. */
         val deliveredSignatures: Map<SettingsPullToken, Set<String>> = emptyMap(),
         /** Per token: issued tickets, newest last. */
         val tickets: Map<SettingsPullToken, List<SettingsPushDebt.Ticket>> = emptyMap(),
@@ -96,6 +100,7 @@ class SettingsPushDebtTest {
                     check(ticket != null && ticket.signature == wasOwed.signature && ticket.token == event.token, "consume spends the owed signature")
                     check(consumed.debt.entryFor(event.token) is SettingsPushDebt.Entry.InFlight, "consume marks it in flight")
                     check(consumed.debt.owedTo(event.token) == null, "in flight is not owed")
+                    check(ticket!!.signature !in h.deliveredSignatures[event.token].orEmpty(), "a spent push is never handed out again")
                 }
                 h.copy(
                     debt = consumed.debt,
@@ -103,29 +108,28 @@ class SettingsPushDebtTest {
                     trace = trace,
                 )
             }
-            is Event.Delivered -> {
+            is Event.Report -> {
                 val ticket = h.ticketFor(event.token, event.previous) ?: return h.copy(trace = trace)
-                val after = before.delivered(ticket)
-                val newerRecorded = before.entryFor(event.token) is SettingsPushDebt.Entry.Owed
-                if (newerRecorded) check(after.entryFor(event.token) == before.entryFor(event.token), "a newer record survives a delivered report")
-                val delivered = after.entryFor(event.token) == null && before.entryFor(event.token) != null
+                val after = before.report(ticket, event.outcome)
+                val entry = before.entryFor(event.token)
+                val own = entry is SettingsPushDebt.Entry.InFlight && entry.generation == ticket.generation
+                if (!own) check(after == before, "a report on a ticket that is not in flight changes nothing")
+                if (own) when (event.outcome) {
+                    SettingsPushDebt.Outcome.Delivered, SettingsPushDebt.Outcome.NotDeliveredSameIdentity ->
+                        check(after.entryFor(event.token) == null, "a spending report leaves nothing owed")
+                    SettingsPushDebt.Outcome.IdentityUnavailable ->
+                        check(after.entryFor(event.token) == SettingsPushDebt.Entry.Owed(ticket.signature), "identity unavailable stays owed")
+                }
+                val spent = own && event.outcome != SettingsPushDebt.Outcome.IdentityUnavailable
                 h.copy(
                     debt = after,
-                    deliveredSignatures = if (delivered) {
+                    deliveredSignatures = if (spent) {
                         h.deliveredSignatures + (event.token to h.deliveredSignatures[event.token].orEmpty() + ticket.signature)
                     } else {
                         h.deliveredSignatures
                     },
                     trace = trace,
                 )
-            }
-            is Event.NotSent -> {
-                val ticket = h.ticketFor(event.token, event.previous) ?: return h.copy(trace = trace)
-                val after = before.notSent(ticket)
-                if (before.entryFor(event.token) is SettingsPushDebt.Entry.Owed) {
-                    check(after.entryFor(event.token) == before.entryFor(event.token), "a newer record wins over a not-sent report")
-                }
-                h.copy(debt = after, trace = trace)
             }
             is Event.ClearAccount -> {
                 val after = before.clearAccount(event.userId)
@@ -149,8 +153,7 @@ class SettingsPushDebtTest {
     private fun touches(event: Event, token: SettingsPullToken): Boolean = when (event) {
         is Event.Record -> event.token == token
         is Event.Consume -> event.token == token
-        is Event.Delivered -> event.token == token
-        is Event.NotSent -> event.token == token
+        is Event.Report -> event.token == token
         is Event.ClearAccount -> event.userId == token.userId
         Event.ClearAll -> true
     }
@@ -193,42 +196,50 @@ class SettingsPushDebtTest {
     @Test
     fun everySequenceUpToTheBoundKeepsTheProperties() {
         explore(History(), DEPTH)
-        // 15 events, sequences of length 0..5: 1 + 15 + 15^2 + ... + 15^5 states visited.
+        // 19 events, sequences of length 0..5: 1 + 19 + 19^2 + ... + 19^5 states visited.
         assertEquals((0..DEPTH).sumOf { pow(events.size.toLong(), it) }, visited)
-        assertEquals(15, events.size)
+        assertEquals(19, events.size)
     }
 
     private fun pow(base: Long, exponent: Int): Long = (1..exponent).fold(1L) { acc, _ -> acc * base }
 
     // ---- the named cases the service relies on
 
+    private fun inFlight(sig: String = "s") = SettingsPushDebt().record(a, sig).consume(a)
+
     @Test
-    fun aRecordedEditIsSpentByItsSettleAndSettledWhenDelivered() {
-        val consumed = SettingsPushDebt().record(a, "s").consume(a)
-        val ticket = assertNotNull(consumed.ticket)
-        assertNull(consumed.debt.owedTo(a))
-        assertTrue(consumed.debt.delivered(ticket).tokens.isEmpty())
+    fun aDeliveredPushLeavesNothingOwed() {
+        val consumed = inFlight()
+        assertTrue(consumed.debt.report(assertNotNull(consumed.ticket), SettingsPushDebt.Outcome.Delivered).tokens.isEmpty())
     }
 
     @Test
-    fun aNotSentPushIsOwedAgain() {
-        val consumed = SettingsPushDebt().record(a, "s").consume(a)
-        assertEquals("s", consumed.debt.notSent(assertNotNull(consumed.ticket)).owedTo(a))
+    fun aSameIdentityFailureIsSpentAndNoLaterSettleResendsIt() {
+        val consumed = inFlight()
+        val after = consumed.debt.report(assertNotNull(consumed.ticket), SettingsPushDebt.Outcome.NotDeliveredSameIdentity)
+        assertNull(after.owedTo(a))
+        assertNull(after.consume(a).ticket)
     }
 
     @Test
-    fun aNewerRecordSupersedesAnInFlightOneOnEitherReport() {
-        val consumed = SettingsPushDebt().record(a, "old").consume(a)
-        val ticket = assertNotNull(consumed.ticket)
+    fun anUnavailableIdentityKeepsItOwed() {
+        val consumed = inFlight()
+        assertEquals("s", consumed.debt.report(assertNotNull(consumed.ticket), SettingsPushDebt.Outcome.IdentityUnavailable).owedTo(a))
+    }
+
+    @Test
+    fun aNewerRecordSupersedesAnInFlightOneOnEveryOutcome() {
+        val consumed = inFlight("old")
         val newer = consumed.debt.record(a, "new")
-        assertEquals("new", newer.notSent(ticket).owedTo(a))
-        assertEquals("new", newer.delivered(ticket).owedTo(a))
+        SettingsPushDebt.Outcome.entries.forEach { outcome ->
+            assertEquals("new", newer.report(assertNotNull(consumed.ticket), outcome).owedTo(a), "$outcome")
+        }
     }
 
     @Test
     fun anotherIdentitysRecordNeverReplacesADebt() {
-        val consumed = SettingsPushDebt().record(a, "a").consume(a)
-        val both = consumed.debt.record(b, "b").notSent(assertNotNull(consumed.ticket))
+        val consumed = inFlight("a")
+        val both = consumed.debt.record(b, "b").report(assertNotNull(consumed.ticket), SettingsPushDebt.Outcome.IdentityUnavailable)
         assertEquals("a", both.owedTo(a))
         assertEquals("b", both.owedTo(b))
         assertNull(both.consume(b).debt.owedTo(b))
@@ -237,9 +248,10 @@ class SettingsPushDebtTest {
 
     @Test
     fun aReportAfterTheWipeOwesNothing() {
-        val consumed = SettingsPushDebt().record(a, "a").consume(a)
-        assertTrue(consumed.debt.clearAccount(a.userId).notSent(assertNotNull(consumed.ticket)).tokens.isEmpty())
-        assertTrue(consumed.debt.clearAll().notSent(consumed.ticket!!).tokens.isEmpty())
+        val consumed = inFlight("a")
+        val ticket = assertNotNull(consumed.ticket)
+        assertTrue(consumed.debt.clearAccount(a.userId).report(ticket, SettingsPushDebt.Outcome.IdentityUnavailable).tokens.isEmpty())
+        assertTrue(consumed.debt.clearAll().report(ticket, SettingsPushDebt.Outcome.IdentityUnavailable).tokens.isEmpty())
     }
 
     private companion object {

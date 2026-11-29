@@ -15,16 +15,32 @@ package com.nuvio.app.core.sync
  *    signature, whatever it was (a newer record supersedes an older Owed or an in-flight one).
  *  - [consume]: the token's settle. An Owed entry becomes InFlight and its [Ticket] is returned;
  *    anything else returns no ticket and changes nothing.
- *  - [delivered]: the ticket's push reached the server (or the settle decided it is not needed).
- *    The entry is removed if it is still that ticket's in-flight entry; a newer record stays owed.
- *  - [notSent]: ANY failure after [consume] (refused before export, refused or failed at capture,
- *    an undelivered send, a refused result section, a cancellation). The entry is Owed again with
- *    the ticket's signature if it is still that ticket's in-flight entry; a newer record wins.
+ *  - [report]: the ticket's push finished with one classified [Outcome] (review C2 r2 findings 1,
+ *    3, 4). Only the ticket's own in-flight entry is touched; a newer record always stays Owed.
+ *      - [Outcome.Delivered]: settled (removed).
+ *      - [Outcome.NotDeliveredSameIdentity]: spent (removed), exactly as the base's single slot was
+ *        spent on the attempt: no retry, no duplicate write.
+ *      - [Outcome.IdentityUnavailable]: Owed again with the ticket's signature (10.4: a push owed to
+ *        one identity that could not run or complete for it stays owed to it).
  *  - [clearAccount] / [clearAll]: the account wipe; nothing of that account (or anything) is owed.
  *
- * Another token's events never touch a token's entry. With one identity in play this is exactly
- * the single `KeyedSignature` slot it replaces: record sets it, the settle reads and clears it, a
- * barrier-mode failure puts it back unless a newer one was recorded, the wipe clears it.
+ * Production exits of `ProfileSettingsSync.pushProfileToRemoteIfCurrent` → outcome (the single
+ * mapping is `ProfileSettingsSync.deferredPushOutcome`; base mode maps every non-delivered exit to
+ * [Outcome.NotDeliveredSameIdentity], as the base never re-owed):
+ *  - the identity changed before it ran, the gate was not Open (no stamp naming the token), or the
+ *    export section was refused → [Outcome.IdentityUnavailable];
+ *  - the send returned a confirmed 2xx → [Outcome.Delivered], whatever its (empty) result section does;
+ *  - after the export: a refused capture, an undelivered send (failure, timeout, non-2xx) or a
+ *    cancellation → [Outcome.NotDeliveredSameIdentity] if the ticket's stamp still commits when the
+ *    outcome is reported (an expired-token capture refusal is this case), else
+ *    [Outcome.IdentityUnavailable];
+ *  - cancelled before it held the sync mutex (no attempt) → [Outcome.NotDeliveredSameIdentity].
+ * Every exit that holds the sync mutex reports before releasing it, so the next pull that takes it
+ * sees the outcome (review C2 r2 finding 3).
+ *
+ * Another token's events never touch a token's entry. With one identity in play and base mode this
+ * is exactly the single `KeyedSignature` slot it replaces: record sets it, the settle spends it,
+ * the wipe clears it.
  */
 internal data class SettingsPushDebt(
     private val entries: Map<SettingsPullToken, Entry> = emptyMap(),
@@ -37,6 +53,9 @@ internal data class SettingsPushDebt(
 
         data class InFlight(override val signature: String, val generation: Long) : Entry
     }
+
+    /** How a spent debt's push finished; see the class doc for which exits map to which. */
+    enum class Outcome { Delivered, NotDeliveredSameIdentity, IdentityUnavailable }
 
     /** One spent debt: the push that carries it reports back with this. */
     data class Ticket(
@@ -71,11 +90,13 @@ internal data class SettingsPushDebt(
         )
     }
 
-    fun delivered(ticket: Ticket): SettingsPushDebt =
-        if (isInFlight(ticket)) copy(entries = entries - ticket.token) else this
-
-    fun notSent(ticket: Ticket): SettingsPushDebt =
-        if (isInFlight(ticket)) copy(entries = entries + (ticket.token to Entry.Owed(ticket.signature))) else this
+    fun report(ticket: Ticket, outcome: Outcome): SettingsPushDebt {
+        if (!isInFlight(ticket)) return this
+        return when (outcome) {
+            Outcome.Delivered, Outcome.NotDeliveredSameIdentity -> copy(entries = entries - ticket.token)
+            Outcome.IdentityUnavailable -> copy(entries = entries + (ticket.token to Entry.Owed(ticket.signature)))
+        }
+    }
 
     fun clearAccount(userId: String): SettingsPushDebt =
         copy(entries = entries.filterKeys { it.userId != userId })

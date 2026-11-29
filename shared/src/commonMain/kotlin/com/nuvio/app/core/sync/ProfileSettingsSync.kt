@@ -231,18 +231,46 @@ object ProfileSettingsSync {
         return result
     }
 
-    /**
-     * W4 (10.4; review C2 r1 finding 2): the outcome of a spent debt's push. Delivered: settled.
-     * Anything else, barrier mode: owed to its identity again unless a newer edit was recorded for
-     * it meanwhile ([SettingsPushDebt.notSent]). Base mode: the base never re-owed a spent push, so
-     * the entry is settled either way.
-     */
-    private fun reportDeferredPush(ticket: SettingsPushDebt.Ticket, delivered: Boolean) {
-        withDebt { debt ->
-            val next = if (delivered || !IdentityGate.barrierMode) debt.delivered(ticket) else debt.notSent(ticket)
-            next to Unit
-        }
+    /** W4 (review C2 r2): records a spent debt's [outcome] ([SettingsPushDebt.report]). */
+    private fun reportDeferredPush(ticket: SettingsPushDebt.Ticket, outcome: SettingsPushDebt.Outcome) {
+        withDebt { debt -> debt.report(ticket, outcome) to Unit }
     }
+
+    /** W4 (review C2 r2): how a deferred push ended, before it is classified ([deferredPushOutcome]). */
+    private sealed interface DeferredPushExit {
+        data object IdentityChanged : DeferredPushExit
+        data object NotOpen : DeferredPushExit
+        data object ExportRefused : DeferredPushExit
+        data object Delivered : DeferredPushExit
+        /** After the export: a refused capture, an undelivered send, a failure or a cancellation. */
+        data class NotDelivered(val stamp: WorkStamp) : DeferredPushExit
+        /** Cancelled before it held the sync mutex: no attempt was made. */
+        data object CancelledBeforeAttempt : DeferredPushExit
+    }
+
+    /**
+     * W4 (review C2 r2 findings 1, 3, 4): THE mapping of a deferred push's exit to its debt outcome
+     * (the table is [SettingsPushDebt]'s doc). Only an identity that could not be used keeps the
+     * debt owed; an ordinary same-identity failure spends it, as the base spent the single slot on
+     * the attempt; a confirmed 2xx is delivered whatever its empty result section does. Base mode:
+     * nothing is ever re-owed.
+     */
+    private fun deferredPushOutcome(exit: DeferredPushExit): SettingsPushDebt.Outcome = when (exit) {
+        DeferredPushExit.Delivered -> SettingsPushDebt.Outcome.Delivered
+        DeferredPushExit.CancelledBeforeAttempt -> SettingsPushDebt.Outcome.NotDeliveredSameIdentity
+        DeferredPushExit.IdentityChanged, DeferredPushExit.NotOpen, DeferredPushExit.ExportRefused ->
+            if (IdentityGate.barrierMode) SettingsPushDebt.Outcome.IdentityUnavailable else SettingsPushDebt.Outcome.NotDeliveredSameIdentity
+        is DeferredPushExit.NotDelivered ->
+            if (IdentityGate.barrierMode && !stampStillCommits(exit.stamp)) {
+                SettingsPushDebt.Outcome.IdentityUnavailable
+            } else {
+                SettingsPushDebt.Outcome.NotDeliveredSameIdentity
+            }
+    }
+
+    /** Whether [stamp] still commits now (an empty section; refused when its identity moved on). */
+    private fun stampStillCommits(stamp: WorkStamp): Boolean =
+        IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "settingsDeferredPushOutcome") { _ -> Unit } is CommitResult.Committed
 
     /// Settles the gate with the identity the pull STARTED under — and only if that identity is
     /// still current on BOTH axes: `currentSettingsPullToken()` reads the live user AND the live
@@ -287,7 +315,7 @@ object ProfileSettingsSync {
         if (!decision.shouldPush) {
             // The marker matched: the server already holds this state, so nothing is owed
             // (gatedPushDecision's remainingPending is always null once tested).
-            reportDeferredPush(ticket, delivered = true)
+            reportDeferredPush(ticket, SettingsPushDebt.Outcome.Delivered)
             return
         }
         // The launch runs after the settling pull releases syncMutex; the identity can change in
@@ -303,39 +331,58 @@ object ProfileSettingsSync {
     ///
     /// W4 (10.4, a push owed to one identity): it runs on a fresh stamp, only if that stamp names
     /// the owed (account, slot); the payload is re-read in the stamped export section and sent with
-    /// the session captured for the stamp. Review C2 r1 finding 2: EVERY exit reports the spent
-    /// [ticket] exactly once — delivered only when the send was delivered and its result section
-    /// committed; any other exit (identity changed, not Open, export refused, capture refused, an
-    /// undelivered send, a refused result section, a failure, a cancellation) is not sent, and the
-    /// debt stays owed to [token] in barrier mode ([reportDeferredPush]).
+    /// the session captured for the stamp. Review C2 r2: every exit reports the spent [ticket] once,
+    /// classified by [deferredPushOutcome]; an exit that held the sync mutex reports BEFORE releasing
+    /// it, so a pull waiting on the mutex sees the outcome (an identity-unavailable debt is Owed, not
+    /// in flight, when that pull settles).
     private suspend fun pushProfileToRemoteIfCurrent(token: SettingsPullToken, ticket: SettingsPushDebt.Ticket): Boolean {
-        var delivered = false
+        var reported = false
         try {
             ensureRepositoriesLoaded()
             return syncMutex.withLock {
-                if (token != currentSettingsPullToken()) {
-                    log.d { "deferred push skipped — identity changed before it ran (profile ${token.profileId})" }
-                    return@withLock false
-                }
-                val stamp = IdentityGate.stamp()?.takeIf { stampMatches(it, token) } ?: run {
-                    log.i { "[SettingsSync] push refused slot=${token.profileId} reason=notOpen" }
-                    return@withLock false
-                }
-                runCatching {
-                    val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "settingsDeferredPushExport") { _ ->
-                        exportSettingsBlob()
-                    }
-                    logRefused("push export", token.profileId, export)
-                    val blob = export.valueOrNull() ?: return@runCatching false
-                    pushToRemoteLocked(token.profileId, blob, stamp)
-                    pushResultSection(stamp, token.profileId).also { delivered = it }
-                }.onFailure { error ->
-                    rethrowIfCancelled(error)
-                    log.e(error) { "deferred push for profile ${token.profileId} FAILED" }
-                }.getOrDefault(false)
-            }
+                val attempt = attemptDeferredPushLocked(token)
+                reportDeferredPush(ticket, deferredPushOutcome(attempt.exit))
+                reported = true
+                attempt.cancellation?.let { throw it }
+                attempt.result
+            }.also { gatePauseForTest?.invoke("afterDeferredPushUnlocked") }
         } finally {
-            reportDeferredPush(ticket, delivered)
+            if (!reported) reportDeferredPush(ticket, deferredPushOutcome(DeferredPushExit.CancelledBeforeAttempt))
+        }
+    }
+
+    private class DeferredPushAttempt(
+        val exit: DeferredPushExit,
+        val result: Boolean,
+        val cancellation: CancellationException? = null,
+    )
+
+    /** Under [syncMutex]: the deferred push's attempt, and how it ended. */
+    private suspend fun attemptDeferredPushLocked(token: SettingsPullToken): DeferredPushAttempt {
+        if (token != currentSettingsPullToken()) {
+            log.d { "deferred push skipped — identity changed before it ran (profile ${token.profileId})" }
+            return DeferredPushAttempt(DeferredPushExit.IdentityChanged, false)
+        }
+        val stamp = IdentityGate.stamp()?.takeIf { stampMatches(it, token) } ?: run {
+            log.i { "[SettingsSync] push refused slot=${token.profileId} reason=notOpen" }
+            return DeferredPushAttempt(DeferredPushExit.NotOpen, false)
+        }
+        return try {
+            val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "settingsDeferredPushExport") { _ ->
+                exportSettingsBlob()
+            }
+            logRefused("push export", token.profileId, export)
+            val blob = export.valueOrNull() ?: return DeferredPushAttempt(DeferredPushExit.ExportRefused, false)
+            pushToRemoteLocked(token.profileId, blob, stamp)
+            gatePauseForTest?.invoke("beforePushResult")
+            DeferredPushAttempt(DeferredPushExit.Delivered, pushResultSection(stamp, token.profileId))
+        } catch (error: Throwable) {
+            if (IdentityGate.barrierMode && error is CancellationException) {
+                DeferredPushAttempt(DeferredPushExit.NotDelivered(stamp), false, cancellation = error)
+            } else {
+                log.e(error) { "deferred push for profile ${token.profileId} FAILED" }
+                DeferredPushAttempt(DeferredPushExit.NotDelivered(stamp), false)
+            }
         }
     }
 
