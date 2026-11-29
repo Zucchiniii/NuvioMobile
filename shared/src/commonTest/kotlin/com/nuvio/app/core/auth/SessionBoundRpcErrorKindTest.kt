@@ -239,19 +239,92 @@ class SessionBoundRpcErrorKindTest {
     }
 
     /**
-     * The one known divergence, kept conservative on purpose: the library's exception text also
-     * carries the request's URL and headers, and the header name `User-Agent` supplies "user", so a
-     * message with only "not found" / "deleted" / "does not exist" (no "user" of its own) is
-     * DeletedAccount on the library path. The raw path classifies only the decoded body fields
-     * and gives Other. A raw-path DeletedAccount needs "user" in the body itself.
+     * Review r5 part C, finding 1: the raw path runs the library's classifier on the library's own
+     * exception, so a marker completed only by text the library inserts (the header name
+     * `User-Agent` supplies "user") gets the library's kind on the raw path too. Until r5 the raw
+     * path classified the body fields alone and gave Other here; the brief asks for the library's
+     * result, quirks included.
      */
     @Test
-    fun aMarkerCompletedOnlyByTheLibrarysHeaderTextIsOtherOnTheRawPath() = runTest {
-        reply = Reply.Respond(500, """{"code":"P0001","details":null,"hint":null,"message":"Not found"}""")
-        SessionRpc.entries.forEach { rpcName ->
-            val (library, raw) = kinds(rpcName)
-            assertEquals(SessionErrorKind.DeletedAccount, library, "library ($rpcName): \"user\" from the User-Agent header name")
-            assertEquals(SessionErrorKind.Other, raw, "raw ($rpcName): classified on the body alone")
+    fun aMarkerCompletedOnlyByTextTheLibraryInsertsGetsTheLibrarysKindOnTheRawPath() = runTest {
+        listOf("Not found", "deleted", "does not exist").forEach { message ->
+            reply = Reply.Respond(500, """{"code":"P0001","details":null,"hint":null,"message":"$message"}""")
+            assertSameKind(SessionErrorKind.DeletedAccount, "500 \"$message\", \"user\" from the User-Agent header name")
+        }
+    }
+
+    /**
+     * Review r5 part C, finding 1: markers split across valid fields. The library's exception puts
+     * labels (`Code:`, `Hint:`, `Details:`, newlines, details as JSON text) between the fields, so
+     * a phrase no single field holds is never a marker; joining the decoded fields with spaces made
+     * `foreign key user_id` out of the reviewer's body and read DeletedAccount. Every row is
+     * compared with the library client's kind for the same response.
+     *
+     * Deliberate break: classify the decoded fields joined with spaces again → the split rows give
+     * DeletedAccount / JwtExpired on the raw path and fail.
+     */
+    @Test
+    fun markersSplitAcrossValidFieldsGetTheLibrarysKindOnTheRawPath() = runTest {
+        val rows = listOf(
+            Triple("the reviewer's body", """{"message":"foreign","code":"key","hint":"user_id"}""", SessionErrorKind.Other),
+            Triple("message|hint", """{"message":"foreign","hint":"key constraint on user_id"}""", SessionErrorKind.Other),
+            Triple("code|hint|details", """{"message":"x","code":"foreign","hint":"key","details":"auth.users"}""", SessionErrorKind.Other),
+            Triple("hint|details", """{"message":"x","hint":"foreign","details":"key user_id"}""", SessionErrorKind.Other),
+            Triple("message|details", """{"message":"violates foreign","details":"key on user_id"}""", SessionErrorKind.Other),
+            Triple("jwt|expired, message|code", """{"message":"jwt","code":"expired"}""", SessionErrorKind.Other),
+            Triple("jwt|expired, hint|details", """{"message":"x","hint":"jwt","details":"expired"}""", SessionErrorKind.Other),
+            Triple("does not|exist, message|code", """{"message":"user does not","code":"exist"}""", SessionErrorKind.Other),
+            Triple("not|found, hint|details", """{"message":"user","hint":"not","details":"found"}""", SessionErrorKind.Other),
+            Triple("details as a JSON object", """{"message":"x","details":{"a":"foreign key","b":"user_id"}}""", SessionErrorKind.DeletedAccount),
+            Triple("whole marker in details", """{"message":"x","details":"violates foreign key on user_id"}""", SessionErrorKind.DeletedAccount),
+            Triple("whole marker in code", """{"message":"x","code":"jwt expired"}""", SessionErrorKind.JwtExpired),
+        )
+        rows.forEach { (row, body, expected) ->
+            listOf(409, 500).forEach { status ->
+                reply = Reply.Respond(status, body)
+                assertSameKind(expected, "$status $row")
+            }
+        }
+    }
+
+    /**
+     * Review r5 part C, finding 1: the exception the raw path classifies is the library's own, built
+     * as the library builds it: same class, same message (labelled fields, masked URL, masked
+     * request headers in the library's order, HTTP method), same `error` and `description`, same
+     * status, for the same response. Covers bodies with newlines and JSON details, which the
+     * library's `trimIndent` and JSON printing reshape.
+     */
+    @Test
+    fun theRawPathsExceptionIsTheLibrarysExceptionForTheSameResponse() = runTest {
+        val bodies = listOf(
+            409 to """{"message":"foreign","code":"key","hint":"user_id"}""",
+            401 to """{"code":"PGRST301","details":null,"hint":null,"message":"JWT expired"}""",
+            500 to """{"message":"line one\n    line two","hint":"  indented","details":{"k":["v",1]}}""",
+            500 to """{"message":"x","details":"a\nb"}""",
+            502 to "Bad gateway",
+            500 to "",
+        )
+        val headers = SessionBoundRpc.pushHeaders(capture, SupabaseProvider.userAgent)
+        bodies.forEach { (status, body) ->
+            reply = Reply.Respond(status, body)
+            SessionRpc.entries.forEach { rpcName ->
+                val row = "$status $body ($rpcName)"
+                val thrown = assertIs<io.github.jan.supabase.postgrest.exception.PostgrestRestException>(
+                    runCatching { library.postgrest.rpc(rpcName.function, params) }.exceptionOrNull(),
+                    row,
+                )
+                val built = libraryRestException(
+                    url = capture.restBaseUrl + rpcName.path,
+                    requestHeaders = headers,
+                    requestBody = params.toString(),
+                    response = RawHttpResponse(status, "", capture.restBaseUrl + rpcName.path, body, mapOf("content-type" to "application/json")),
+                )
+                assertEquals(thrown.message, built.message, "$row: message")
+                assertEquals(thrown.error, built.error, "$row: error")
+                assertEquals(thrown.description, built.description, "$row: description")
+                assertEquals(thrown.statusCode, built.statusCode, "$row: status")
+                assertEquals(thrown.sessionErrorKind(), built.sessionErrorKind(), "$row: kind")
+            }
         }
     }
 
