@@ -1,14 +1,14 @@
 package com.nuvio.app.core.observability
 
 /**
- * Fork (scope identity W3a): which Kermit lines the DEBUG console mirror copies to stdout (Kermit's
+ * Fork (scope identity W3a; W4 adds the settings sync family): which Kermit lines the DEBUG console mirror copies to stdout (Kermit's
  * platform writer never reaches the device console). The identity, Cloud and add-on owner line
  * families the device rows are judged by. Review r1 #5: no line that carries an add-on's name is
  * mirrored (a user-set or manifest name can hold a configured URL or token); the per-add-on stream
  * result is mirrored only as [streamSourceLine], which holds positions and counts. Pure.
  */
 object ConsoleMirrorFilter {
-    private val prefixes = listOf("[Identity]", "[CloudLib]", "[AddonOwner]", "[AddonSettle]")
+    private val prefixes = listOf("[Identity]", "[CloudLib]", "[AddonOwner]", "[AddonSettle]", "[SettingsSync]")
 
     fun shouldMirror(tag: String, message: String): Boolean =
         prefixes.any { message.startsWith(it) }

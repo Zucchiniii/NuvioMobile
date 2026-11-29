@@ -29,6 +29,14 @@ class ConsoleMirrorFilterTest {
         assertFalse(ConsoleMirrorFilter.shouldMirror("Identity", "some other line"))
     }
 
+    /** W4 (10.9, rows X2 and X5): the settings sync lines the device rows read are mirrored. */
+    @Test
+    fun mirrorsTheSettingsSyncLines() {
+        assertTrue(ConsoleMirrorFilter.shouldMirror("SettingsSync", "[SettingsSync] push delivered slot=3 status=204"))
+        assertTrue(ConsoleMirrorFilter.shouldMirror("ProfileSettingsSync", "[SettingsSync] apply held=4 slot=3"))
+        assertFalse(ConsoleMirrorFilter.shouldMirror("ProfileSettingsSync", "pull(profileId=3) — applied remote settings blob"))
+    }
+
     @Test
     fun streamSourceLineHoldsPositionsAndCountsOnly() {
         assertEquals("[AddonOwner] stream source index=2 got=12", ConsoleMirrorFilter.streamSourceLine(2, 12))
