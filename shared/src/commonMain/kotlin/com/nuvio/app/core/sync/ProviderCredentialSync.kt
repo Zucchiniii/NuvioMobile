@@ -537,9 +537,9 @@ object ProviderCredentialSync {
             requireCurrentScope(credentialScope)
             // W4 (10.4 path (iv), section 1): the post-pull read, the overlay, every setter and the
             // apply-time bookkeeping run in ONE section on the pull's stamp (every setter under
-            // applySnapshot is synchronous). Review C2 r4, part A, follow-on 1: barrier mode runs it
-            // off the main thread (commitSettingsApplyOffMain); base mode on the caller, as before.
-            val applySection = commitSettingsApplyOffMain(pullStamp, "credentialPullApply") { _ ->
+            // applySnapshot is synchronous). Review C2 r5, part B, finding 1: in place on the caller,
+            // with a debug check against the main dispatcher (commitSettingsApplyInPlace).
+            val applySection = commitSettingsApplyInPlace(pullStamp, "credentialPullApply") { _ ->
             applyEnteredForTest?.invoke("credentialPullApply")
             // Fork: runCatching — a profile switch racing the guard above can still slip past it
             // before currentSnapshot()'s own `check` runs; surface that as a cancellation (like

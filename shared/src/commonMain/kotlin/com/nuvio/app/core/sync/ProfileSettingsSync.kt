@@ -247,12 +247,13 @@ object ProfileSettingsSync {
     internal var applyEnteredForTest: ((site: String) -> Unit)? = null
 
     /**
-     * One apply section on [stamp], timed; the block's result, or the refusal. Barrier mode, off
-     * the main thread by construction ([commitSettingsApplyOffMain], review C2 r4, part B, finding 3).
+     * One apply section on [stamp], timed; the block's result, or the refusal. In place on the
+     * caller, with a debug check against the main dispatcher ([commitSettingsApplyInPlace], review
+     * C2 r5, part B, finding 1).
      */
     private suspend fun <T> applySection(stamp: WorkStamp, site: String, profileId: Int, block: (BoundScope) -> T): CommitResult<T> {
         var heldMs = -1L
-        val result = commitSettingsApplyOffMain(stamp, site) { bound ->
+        val result = commitSettingsApplyInPlace(stamp, site) { bound ->
             applyEnteredForTest?.invoke(site)
             val started = TimeSource.Monotonic.markNow()
             try {

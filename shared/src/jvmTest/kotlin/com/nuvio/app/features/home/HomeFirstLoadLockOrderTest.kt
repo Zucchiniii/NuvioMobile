@@ -119,9 +119,10 @@ class HomeFirstLoadLockOrderTest {
 
     /**
      * The thread info, at the moment it blocks on [lock], of the thread running the worker's pull,
-     * or null if none does while the worker runs. Review C2 r4, part B, finding 3: in barrier mode
-     * a pull's apply section runs on `Dispatchers.Default`, not on the worker's own thread, so every
-     * live thread but this one is read (only the worker's pull can block on the lock this test holds).
+     * or null if none does while the worker runs. Every live thread but this one is read (only the
+     * worker's pull can block on the lock this test holds). Added in review C2 r4 when the apply ran
+     * on `Dispatchers.Default`; since r5 (part B, finding 1) it runs in place on the worker's own
+     * thread, so the scan is broader than needed but still exact.
      */
     private fun blockedOn(worker: Thread, lock: Any, timeoutMs: Long = 30_000): ThreadInfo? {
         val bean = ManagementFactory.getThreadMXBean()

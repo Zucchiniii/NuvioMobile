@@ -19,11 +19,14 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -34,10 +37,14 @@ import kotlinx.serialization.json.JsonObject
 /**
  * W4 review C2 r4, part A, follow-ons 1 and 2 (spec 10.6, 10.4 path (iv)): the credential pull on
  * tvOS (`barrierMode`).
- *  - Its apply section never runs on the main thread, whatever dispatcher the pull was called on
- *    (`commitSettingsApplyOffMain`); base mode runs it on the caller as before. The main
- *    dispatcher is a single thread named [MAIN]; the section's thread is read at its entry.
- *    Break: the apply opened with plain `commitBound`.
+ *  - Review C2 r5, part B, finding 1: its apply section runs IN PLACE on the caller
+ *    (`commitSettingsApplyInPlace`), with no dispatch between the response and the apply; a pull
+ *    on the main dispatcher trips the debug check (`SettingsApplyThreadCheck`, enabled here) and
+ *    still applies in place; an event queued on main after the response runs after the apply (the
+ *    hook drains main before the apply proceeds whenever the apply is NOT on main); a pull on
+ *    `Dispatchers.Default` trips nothing. Base mode runs it on the caller as before, no check. The
+ *    main dispatcher is a single thread named [MAIN]; the section's thread is read at its entry.
+ *    Break: restore the `Dispatchers.Default` dispatch → the ordering case fails.
  *  - Its repository first load (`ensureLoaded`, which can read a slot's storage and install it in
  *    the repository's shared state) runs inside the pull's local-read section (the commit lock is
  *    held), never before the pull's stamp; a pull whose stamp no longer commits when that read is
@@ -48,10 +55,14 @@ import kotlinx.serialization.json.JsonObject
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProviderCredentialPullSectionsTest {
 
-    private class Remote : ProviderCredentialSync.Remote {
+    private inner class Remote : ProviderCredentialSync.Remote {
         val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
         override suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential> {
             calls += "pull $profileId"
+            if (queueEditOnMain) {
+                queueEditOnMain = false
+                CoroutineScope(Dispatchers.Main).launch { events += "edit on ${threadName()}" }
+            }
             return emptyList()
         }
         override suspend fun seed(parameters: JsonObject) {
@@ -74,6 +85,10 @@ class ProviderCredentialPullSectionsTest {
     private var epoch = IdentityEpoch(5)
     private val remote = Remote()
     private val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    private val reported: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    /** Queue an event on the main dispatcher when the response arrives (the reviewer's user edit). */
+    @Volatile
+    private var queueEditOnMain = false
     private lateinit var main: ExecutorCoroutineDispatcher
 
     @BeforeTest
@@ -88,11 +103,18 @@ class ProviderCredentialPullSectionsTest {
         ProviderCredentialSync.remoteForTest = remote
         MdbListSettingsRepository.ensureLoaded()
         MdbListSettingsRepository.setApiKey("")
-        ProviderCredentialSync.applyEnteredForTest = { site -> events += "$site on ${threadName()}" }
+        main = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, MAIN) }.asCoroutineDispatcher()
+        ProviderCredentialSync.applyEnteredForTest = { site ->
+            // Off main, let main run what is queued on it before the apply proceeds (a dispatched
+            // apply gives a queued edit exactly this chance). On main nothing queued can run here.
+            if (threadName() != MAIN) runBlocking { withContext(main) {} }
+            events += "$site on ${threadName()}"
+        }
+        SettingsApplyThreadCheck.enabled = true
+        SettingsApplyThreadCheck.reportedForTest = { site -> reported += site }
         ProviderCredentialSync.repositoriesLoadForTest = {
             events += "load commitLock=${Thread.holdsLock(IdentityLocks.commit)}"
         }
-        main = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, MAIN) }.asCoroutineDispatcher()
         Dispatchers.setMain(main)
     }
 
@@ -100,6 +122,8 @@ class ProviderCredentialPullSectionsTest {
     fun tearDown() {
         Dispatchers.resetMain()
         main.close()
+        SettingsApplyThreadCheck.enabled = false
+        SettingsApplyThreadCheck.reportedForTest = null
         ProviderCredentialSync.applyEnteredForTest = null
         ProviderCredentialSync.repositoriesLoadForTest = null
         ProviderCredentialSync.gatePauseForTest = null
@@ -120,28 +144,47 @@ class ProviderCredentialPullSectionsTest {
         IdentityRuntime.authSerial = { 1 }
     }
 
-    /** A pull called on the main dispatcher; the events it recorded. */
-    private fun pullOnMain(): List<String> = runBlocking {
+    /** A pull called on [dispatcher]; then main is drained, so a queued event has run; the events recorded. */
+    private fun pullOn(dispatcher: CoroutineDispatcher, expectedThread: (String) -> Boolean): List<String> = runBlocking {
         withTimeout(30_000) {
-            withContext(Dispatchers.Main) {
-                assertEquals(MAIN, threadName(), "the pull is called on the main dispatcher")
+            withContext(dispatcher) {
+                assertTrue(expectedThread(threadName()), "the pull's caller thread: ${threadName()}")
                 ProviderCredentialSync.syncFromRemote(slot)
             }
+            withContext(main) {}
         }
         events.toList()
     }
 
+    private fun pullOnMain() = pullOn(Dispatchers.Main) { it == MAIN }
+
     @Test
-    fun barrierMode_aPullCalledOnMainAppliesOffTheMainThread() {
+    fun barrierMode_aPullCalledOnMainTripsTheDebugCheckAndStillAppliesInPlace() {
         val applies = pullOnMain().filter { it.startsWith("credentialPullApply") }
+        assertEquals(listOf("credentialPullApply on $MAIN"), applies, "one apply section, in place on the caller: $events")
+        assertEquals(listOf("credentialPullApply"), reported.toList(), "the debug check reported the site")
+    }
+
+    @Test
+    fun barrierMode_anEditQueuedOnMainAfterTheResponseRunsAfterTheApply() {
+        queueEditOnMain = true
+        val order = pullOnMain().filter { it.startsWith("credentialPullApply") || it.startsWith("edit") }
+        assertEquals(listOf("credentialPullApply on $MAIN", "edit on $MAIN"), order, "the apply ran before the queued edit")
+    }
+
+    @Test
+    fun barrierMode_aPullOnDefaultAppliesInPlaceAndTripsNothing() {
+        val applies = pullOn(Dispatchers.Default) { it != MAIN }.filter { it.startsWith("credentialPullApply") }
         assertEquals(1, applies.size, "one apply section: $events")
-        assertFalse(applies.single().endsWith(" on $MAIN"), "the apply section ran off the main thread: $applies")
+        assertFalse(applies.single().endsWith(" on $MAIN"), applies.toString())
+        assertEquals(emptyList(), reported.toList(), "nothing reported")
     }
 
     @Test
     fun baseMode_theApplyRunsOnTheCallerAsBefore() {
         IdentityGate.barrierMode = false
         assertEquals(listOf("credentialPullApply on $MAIN"), pullOnMain().filter { it.startsWith("credentialPullApply") })
+        assertEquals(emptyList(), reported.toList(), "base mode has no check")
     }
 
     @Test

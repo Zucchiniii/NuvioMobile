@@ -6,6 +6,7 @@ import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.auth.PushOutcome
 import com.nuvio.app.core.auth.SessionBoundRpc
 import com.nuvio.app.core.auth.SessionRpc
+import com.nuvio.app.core.build.AppBuildConfig
 import com.nuvio.app.core.identity.AccountKey
 import com.nuvio.app.core.identity.BoundScope
 import com.nuvio.app.core.identity.CommitKind
@@ -16,9 +17,10 @@ import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
+import kotlin.coroutines.ContinuationInterceptor
+import kotlinx.coroutines.MainCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -221,21 +223,43 @@ internal fun completeConfirmedSettingsWrite(
 }
 
 /**
- * W4 (review C2 r4, part B, finding 3; spec 10.6): a settings pull's APPLY section, on [stamp]
- * (a [CommitKind.LocalWrite] [IdentityGate.commitBound]). Barrier mode: the section runs on
- * [Dispatchers.Default] whatever dispatcher the pull was called on, so it can never run on the main
- * thread (an apply holds the commit lock and reaches code, such as a changed TMDB language's
- * `MetaDetailsRepository.clear()`, whose `Main.immediate` launch would run inline inside it on
- * main). A caller already on Default (the `SyncManager` route) runs it in place, without a
- * dispatch; [NonCancellable] keeps it running exactly when it ran before (no new cancellation
- * point at its entry), so only its thread can change. Base mode: on the caller, as before.
+ * W4 (spec 10.6; review C2 r5, part B, finding 1): a settings pull's APPLY section, on [stamp] (a
+ * [CommitKind.LocalWrite] [IdentityGate.commitBound]), run IN PLACE on the caller, synchronously,
+ * with no dispatch and no suspension between the response and the apply, exactly as the base
+ * applied: a main-thread user edit queued after the response can never run before the apply and
+ * then be overwritten by it. (Round 4 dispatched the section to `Dispatchers.Default`; that
+ * suspended a main caller and opened exactly that window.)
+ *
+ * The rule that an apply never runs on the main thread (it holds the commit lock and reaches code,
+ * such as a changed TMDB language's `MetaDetailsRepository.clear()`, whose `Main.immediate` launch
+ * would run inline inside it) is now a CHECK, not a thread move: in barrier mode, when
+ * [SettingsApplyThreadCheck.enabled] (debug builds; tests set it), a caller whose coroutine
+ * context's interceptor is a [MainCoroutineDispatcher] (`Dispatchers.Main`, `Main.immediate`, a
+ * test's `setMain`) is a programming error, logged at error level with the site. The check reads
+ * only the caller's context: it never touches `Dispatchers.Main`, so it cannot throw on a platform
+ * or test without a main dispatcher. In every build the section then runs in place. Base mode:
+ * on the caller, as before, no check.
  */
-internal suspend fun <T> commitSettingsApplyOffMain(stamp: WorkStamp?, site: String, block: (BoundScope) -> T): CommitResult<T> =
-    if (IdentityGate.barrierMode) {
-        withContext(NonCancellable + Dispatchers.Default) { IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site, block) }
-    } else {
-        IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site, block)
+internal suspend fun <T> commitSettingsApplyInPlace(stamp: WorkStamp?, site: String, block: (BoundScope) -> T): CommitResult<T> {
+    if (IdentityGate.barrierMode && SettingsApplyThreadCheck.enabled &&
+        currentCoroutineContext()[ContinuationInterceptor] is MainCoroutineDispatcher
+    ) {
+        settingsSyncLog.e { "[SettingsSync] apply section entered on the main dispatcher site=$site: call the pull off the main thread" }
+        SettingsApplyThreadCheck.reportedForTest?.invoke(site)
     }
+    return IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site, block)
+}
+
+/** W4 (review C2 r5, part B, finding 1): the debug check of [commitSettingsApplyInPlace]. */
+internal object SettingsApplyThreadCheck {
+    /** On in debug builds; tests set it. */
+    @Volatile
+    var enabled: Boolean = AppBuildConfig.IS_DEBUG_BUILD
+
+    /** Test hook: called with the site whenever the check reports. Null in production. */
+    @Volatile
+    var reportedForTest: ((site: String) -> Unit)? = null
+}
 
 /** W4 (10.4): one console line for a section refused on its stamp; no value, key, token or URL. */
 internal fun logSettingsSectionRefused(what: String, slot: Int, result: CommitResult<*>) {
