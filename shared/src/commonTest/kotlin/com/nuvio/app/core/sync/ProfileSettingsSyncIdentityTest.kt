@@ -212,6 +212,19 @@ class ProfileSettingsSyncIdentityTest {
 
     private fun comments() = TraktCommentsSettings.enabled.value
 
+    /** Pauses the next bound write after its export section, before its capture; returns (paused, release). */
+    private fun pauseBeforeCapture(): Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>> {
+        val paused = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        ProfileSettingsSync.gatePauseForTest = { at ->
+            if (at == "beforeCapture" && !paused.isCompleted) {
+                paused.complete(Unit)
+                release.await()
+            }
+        }
+        return paused to release
+    }
+
     private fun blob(comments: Boolean? = null, mdbListKey: String? = null) = buildJsonObject {
         put("version", 4)
         put("features", buildJsonObject {
@@ -281,12 +294,11 @@ class ProfileSettingsSyncIdentityTest {
     fun t2_anExportHeldBeforeItsCaptureIsNeverSentWithTheNewSession() = real {
         settledByAnEmptyPull()
         TraktCommentsSettings.setEnabled(false)
-        lane.entered = CompletableDeferred()
-        lane.hold = CompletableDeferred()
+        val (paused, release) = pauseBeforeCapture()
         val push = async { ProfileSettingsSync.pushCurrentProfileToRemote() }
-        lane.entered!!.await() // A's export section has run; the capture waits
+        paused.await() // A's export section has run; the capture has not
         openAs(userB, serial = 2)
-        lane.hold!!.complete(Unit)
+        release.complete(Unit)
         assertFalse(push.await(), "the capture is refused")
         assertEquals(emptyList(), transport.sent)
         assertEquals(emptyList(), remote.calls)
@@ -409,19 +421,22 @@ class ProfileSettingsSyncIdentityTest {
         assertEquals(listOf("push own p$slot ${bearer(userA, 3)} comments=false mdblistKey=-"), transport.sent)
     }
 
-    /** T7 `SkipMarkerMismatchReturnTest`. Break: keep the marker on a mismatch. */
+    /**
+     * T7 `SkipMarkerMismatchReturnTest`: a marker that no echo consumes (a re-selection of the
+     * active profile with unchanged settings S arms it); an edit to S' is pushed, and the edit back
+     * to S is pushed too (the marker suppresses only an echo). Break: keep the marker on a mismatch.
+     */
     @Test
     fun t7_anEditBackToTheMarkedStateIsPushed() = real {
+        settledByAnEmptyPull()
         observing()
-        remote.blobs[SyncPlatformProvider.platform] = blob(comments = false)
-        assertTrue(ProfileSettingsSync.pull(slot))
-        afterDebounce() // the echo: suppressed
-        TraktCommentsSettings.setEnabled(true)
-        afterDebounce()
+        ProfileSettingsSync.onProfileChanged() // arms the marker for A with S
         TraktCommentsSettings.setEnabled(false)
         afterDebounce()
+        TraktCommentsSettings.setEnabled(true)
+        afterDebounce()
         assertEquals(
-            listOf("push own p$slot $a1 comments=true mdblistKey=-", "push own p$slot $a1 comments=false mdblistKey=-"),
+            listOf("push own p$slot $a1 comments=false mdblistKey=-", "push own p$slot $a1 comments=true mdblistKey=-"),
             transport.sent,
         )
     }
@@ -434,13 +449,12 @@ class ProfileSettingsSyncIdentityTest {
         SyncPlatformProvider.legacySettingsPlatforms = listOf("legacy-a")
         remote.blobs[SyncPlatformProvider.platform] = null
         remote.blobs["legacy-a"] = blob(comments = false, mdbListKey = "K-legacy")
-        lane.entered = CompletableDeferred()
-        lane.hold = CompletableDeferred()
+        val (paused, release) = pauseBeforeCapture()
         val pull = async { ProfileSettingsSync.pull(slot) }
-        lane.entered!!.await() // the legacy blob is applied; the seed's capture waits
+        paused.await() // the legacy blob is applied and the seed exported; its capture has not run
         assertFalse(comments(), "the legacy apply ran under A")
         openAs(userB, serial = 2)
-        lane.hold!!.complete(Unit)
+        release.complete(Unit)
         assertFalse(pull.await(), "the seed is refused")
         assertEquals(emptyList(), transport.sent, "nothing sent, and A's legacy credentials never reach B's session")
     }

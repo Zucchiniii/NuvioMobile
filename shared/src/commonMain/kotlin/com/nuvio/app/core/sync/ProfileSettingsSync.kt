@@ -119,7 +119,11 @@ object ProfileSettingsSync {
      */
     internal var sessionRpcForTest: SessionBoundRpc? = null
 
-    /** W4 test hook (spec 10.9, T5): a pause at a named point of the observer's gated branch. Null in production. */
+    /**
+     * W4 test hook (spec 10.9): a pause at a named point. "beforePending", "afterPending" and
+     * "afterRecheck" are in the observer's gated branch (T5); "beforeCapture" is a bound write
+     * after its export section, before its capture (T2, LegacySeedHandOffTest). Null in production.
+     */
     internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
     private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
 
@@ -745,6 +749,7 @@ object ProfileSettingsSync {
         if (!IdentityGate.barrierMode) {
             remote.push(params)
         } else {
+            gatePauseForTest?.invoke("beforeCapture")
             val capture = sessionRpc.capture(stamp.token) ?: run {
                 log.i { "[SettingsSync] push refused slot=$profileId reason=capture" }
                 throw SettingsPushNotSent("capture refused")
