@@ -64,6 +64,13 @@ private data class ProviderCredentialScope(
  */
 private data class StagedKey(val userId: String?, val profileId: Int)
 
+/**
+ * W4 (review C2 r4, part A, finding 1): what an observed snapshot is keyed by. Barrier mode (tvOS):
+ * the (account, slot) it was observed for. Base mode (composeApp): [userId] is null, so the map is
+ * keyed by slot exactly as before (the base booked an observation before it read the scope).
+ */
+private data class ObservedKey(val userId: String?, val profileId: Int)
+
 /** W4 (10.4 path (iii)): a staged entry and its revision (a re-stage gets a new one). */
 private class StagedEntry(val values: Map<String, String>, val revision: Long)
 
@@ -158,8 +165,9 @@ object ProviderCredentialSync {
 
     private val syncMutex = Mutex()
     private val stateLock = SynchronizedObject()
-    // W4 (10.4 path (iv)): keyed by (account, slot), like the baselines and the pending edits.
-    private val observedSnapshots = mutableMapOf<ProviderCredentialScope, ProviderCredentialSnapshot>()
+    // W4 (10.4 path (iv)): keyed by (account, slot), like the baselines and the pending edits, on
+    // tvOS; by slot in base mode, as before ([ObservedKey]).
+    private val observedSnapshots = mutableMapOf<ObservedKey, ProviderCredentialSnapshot>()
     private val baselineSnapshots = mutableMapOf<ProviderCredentialScope, ProviderCredentialSnapshot>()
 
     /**
@@ -273,6 +281,10 @@ object ProviderCredentialSync {
     private fun stagedKeyFor(scope: ProviderCredentialScope): StagedKey =
         StagedKey(if (IdentityGate.barrierMode) scope.userId else null, scope.profileId)
 
+    /** W4 (review C2 r4, part A, finding 1): the observed snapshot's key for [scope] (base mode: its slot). */
+    private fun observedKeyFor(scope: ProviderCredentialScope): ObservedKey =
+        ObservedKey(if (IdentityGate.barrierMode) scope.userId else null, scope.profileId)
+
     /** W4 (10.4): barrier mode, whether [stamp] names [scope]'s (account, slot); base mode, always. */
     private fun stampNames(stamp: WorkStamp, scope: ProviderCredentialScope): Boolean =
         settingsStampNames(stamp, SettingsPullToken(scope.userId, scope.profileId))
@@ -326,10 +338,12 @@ object ProviderCredentialSync {
         val snapshot = currentSnapshot(profileId)
         val credentialScope = currentScope(profileId)
         synchronized(stateLock) {
-            // W4 (10.4 path (iv)): the observed snapshot is keyed by (account, slot) too, so it is
-            // recorded only when there is a scope (the base recorded it by slot either way).
+            // W4 (10.4 path (iv)): barrier mode keys the observed snapshot by (account, slot) too, so
+            // it is recorded only when there is a scope. Base mode (review C2 r4, part A, finding 1):
+            // recorded by slot whether or not there is a scope, exactly as the base did.
+            if (!IdentityGate.barrierMode) observedSnapshots[ObservedKey(null, profileId)] = snapshot
             if (credentialScope != null) {
-                observedSnapshots[credentialScope] = snapshot
+                if (IdentityGate.barrierMode) observedSnapshots[observedKeyFor(credentialScope)] = snapshot
                 baselineSnapshots[credentialScope] = rebaselinedKeepingDebt(credentialScope, snapshot)
             }
         }
@@ -572,7 +586,7 @@ object ProviderCredentialSync {
                 // at the value about to be replayed, so a cancellation before the replay completes
                 // leaves it owed. The result section below then does the base's bookkeeping.
                 synchronized(stateLock) {
-                    observedSnapshots[credentialScope] = finalSnapshot
+                    observedSnapshots[observedKeyFor(credentialScope)] = finalSnapshot
                     baselineSnapshots[credentialScope] =
                         finalSnapshot.replacingValues(from = mergedSnapshot, providers = outstandingPending.keys)
                     val scoped = pendingEdits.getOrPut(credentialScope) { mutableMapOf() }
@@ -623,7 +637,7 @@ object ProviderCredentialSync {
             val resultSection = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "credentialPullResult") { _ ->
             val baselineSnapshot = finalSnapshot.replacingValues(from = mergedSnapshot, providers = failedReplay)
             synchronized(stateLock) {
-                observedSnapshots[credentialScope] = finalSnapshot
+                observedSnapshots[observedKeyFor(credentialScope)] = finalSnapshot
                 baselineSnapshots[credentialScope] = baselineSnapshot
                 // Everything considered this round is cleared and then the failures are re-held,
                 // at the value that was actually attempted — including an edit that only appeared
@@ -896,12 +910,17 @@ object ProviderCredentialSync {
             // observeJob for the rest of the session (upstream lets it throw).
             val current = runCatching { currentSnapshot(snapshot.profileId) }.getOrNull() ?: return@commitBound null
             if (snapshot != current) return@commitBound null
-            // W4: the scope is read before the observed snapshot is booked under it (keyed by
-            // (account, slot)); the base booked it by slot and then read the scope.
-            val credentialScope = currentScope(snapshot.profileId) ?: return@commitBound null
-            if (!stampNames(stamp, credentialScope)) return@commitBound null
-            val previous = synchronized(stateLock) {
-                observedSnapshots.put(credentialScope, snapshot)
+            // W4: barrier mode reads the scope before the observed snapshot is booked under it
+            // (keyed by (account, slot)). Base mode (review C2 r4, part A, finding 1): booked by slot
+            // and then the scope read, exactly as the base did, so an observation made with no
+            // scope still makes the first edit after sign-in an edit.
+            val (credentialScope, previous) = if (IdentityGate.barrierMode) {
+                val scoped = currentScope(snapshot.profileId) ?: return@commitBound null
+                if (!stampNames(stamp, scoped)) return@commitBound null
+                scoped to synchronized(stateLock) { observedSnapshots.put(observedKeyFor(scoped), snapshot) }
+            } else {
+                val booked = synchronized(stateLock) { observedSnapshots.put(ObservedKey(null, snapshot.profileId), snapshot) }
+                (currentScope(snapshot.profileId) ?: return@commitBound null) to booked
             }
             if (previous == null) {
                 synchronized(stateLock) {
@@ -1020,7 +1039,7 @@ object ProviderCredentialSync {
             sent = sent,
             edits = edits,
             before = ObserverScopeBookkeeping(baselineSnapshots[scope], pendingEdits[scope].orEmpty()),
-            observed = observedSnapshots[scope],
+            observed = observedSnapshots[observedKeyFor(scope)],
         )
         next.baseline?.let { baselineSnapshots[scope] = it }
         if (next.pending.isEmpty()) pendingEdits.remove(scope) else pendingEdits[scope] = next.pending.toMutableMap()
@@ -1065,7 +1084,7 @@ object ProviderCredentialSync {
         fun mdbList(snapshot: ProviderCredentialSnapshot) =
             snapshot.values.firstOrNull { it.provider == ProviderCredentialIds.MDBLIST }?.value
         buildList {
-            observedSnapshots.forEach { (scope, snapshot) -> add("observed ${scope.userId}/${scope.profileId}=${mdbList(snapshot)}") }
+            observedSnapshots.forEach { (key, snapshot) -> add("observed ${key.userId}/${key.profileId}=${mdbList(snapshot)}") }
             baselineSnapshots.forEach { (scope, snapshot) -> add("baseline ${scope.userId}/${scope.profileId}=${mdbList(snapshot)}") }
             pendingEdits.forEach { (scope, edits) -> add("pending ${scope.userId}/${scope.profileId}=${edits.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}") }
             legacyBlobCredentials.forEach { (key, entry) -> add("staged ${key.userId}/${key.profileId}=${entry.values.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}") }
