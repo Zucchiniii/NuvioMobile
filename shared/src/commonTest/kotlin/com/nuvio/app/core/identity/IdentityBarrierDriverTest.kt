@@ -328,7 +328,9 @@ class IdentityBarrierDriverTest {
         delay(50)
         assertTrue(job.isActive, "account work must survive a profile switch")
         val result = IdentityBarrier.accountReset(TransitionKind.SignOut) {
-            log.add("block cancelled=${job.isCancelled || IdentityWork.isCancelRequested(job)}") // rule F: marked and dispatched
+            // Order matters: the entry is marked before this block runs and leaves the registry only
+            // after the job has completed, by which time isCancelled is already (and stays) true.
+            log.add("block cancelled=${IdentityWork.isCancelRequested(job) || job.isCancelled}") // rule F: marked and dispatched
             Result.success(Unit)
         }
         assertTrue(result.isSuccess)
