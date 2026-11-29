@@ -1046,6 +1046,7 @@ object ProviderCredentialSync {
             edits = edits,
             before = ObserverScopeBookkeeping(baselineSnapshots[scope], pendingEdits[scope].orEmpty()),
             observed = observedSnapshots[observedKeyFor(scope)],
+            syncable = { it !in BACKEND_UNSUPPORTED_PROVIDERS },
         )
         next.baseline?.let { baselineSnapshots[scope] = it }
         if (next.pending.isEmpty()) pendingEdits.remove(scope) else pendingEdits[scope] = next.pending.toMutableMap()
@@ -1118,11 +1119,12 @@ internal data class ObserverScopeBookkeeping(
  * W4 (review C2 r3): what a completed observer send of [sent] does to its scope's bookkeeping.
  *  - [ObserverSendOutcome.Committed] (the base's success): the baseline is [sent], nothing is held.
  *  - [ObserverSendOutcome.NotDelivered] (the base's failure): [edits] are held, the baseline stays.
- *  - [ObserverSendOutcome.DeliveredResultRefused]: the server holds [edits]' values, so they are
- *    baselined. Per delivered provider: the local value [observed] for the scope still equals the
- *    delivered one (or is unknown) → its held entry is settled if it is still the one this send
- *    recorded; it differs (edited again, or undone, since) → that local value is held as debt (an
- *    edit against what the server now holds).
+ *  - [ObserverSendOutcome.DeliveredResultRefused]: the send carried every [syncable] provider of
+ *    [sent] (review C2 r4, part A, finding 3), so the server holds all of them and each is
+ *    baselined at its sent value. Per carried provider: the local value [observed] for the scope
+ *    still equals the sent one (or is unknown) → an entry this send recorded ([edits]) is settled if
+ *    it is still held at that value, and any other held entry is left; it differs (edited again, or
+ *    undone, since) → that local value is held as debt (an edit against what the server now holds).
  */
 internal fun observerSendBookkeeping(
     outcome: ObserverSendOutcome,
@@ -1130,20 +1132,22 @@ internal fun observerSendBookkeeping(
     edits: Map<String, String>,
     before: ObserverScopeBookkeeping,
     observed: ProviderCredentialSnapshot?,
+    syncable: (String) -> Boolean = { true },
 ): ObserverScopeBookkeeping = when (outcome) {
     ObserverSendOutcome.Committed -> ObserverScopeBookkeeping(sent, emptyMap())
     ObserverSendOutcome.NotDelivered -> before.copy(pending = before.pending + edits)
     ObserverSendOutcome.DeliveredResultRefused -> {
         val local = observed?.values?.associate { it.provider to it.value }.orEmpty()
         val pending = before.pending.toMutableMap()
-        edits.forEach { (provider, value) ->
+        val carried = sent.values.filter { syncable(it.provider) }.associate { it.provider to it.value }
+        carried.forEach { (provider, value) ->
             val now = local[provider]
             if (now == null || now == value) {
-                if (pending[provider] == value) pending.remove(provider)
+                if (edits[provider] == value && pending[provider] == value) pending.remove(provider)
             } else {
                 pending[provider] = now
             }
         }
-        ObserverScopeBookkeeping((before.baseline ?: sent).replacingValues(from = sent, providers = edits.keys), pending)
+        ObserverScopeBookkeeping((before.baseline ?: sent).replacingValues(from = sent, providers = carried.keys), pending)
     }
 }

@@ -17,6 +17,7 @@ import com.nuvio.app.core.identity.resetIdentityForTest
 import com.nuvio.app.core.network.BackendRateLimitCoordinator
 import com.nuvio.app.features.addons.RawHttpResponse
 import com.nuvio.app.features.mdblist.MdbListSettingsRepository
+import com.nuvio.app.features.tmdb.TmdbSettingsRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CoroutineScope
@@ -180,6 +181,7 @@ class ProviderCredentialSyncIdentityTest {
         ProviderCredentialSync.reportSessionErrorForTest = { ticket, kind, source -> reports += "report ${ticket.serial} $kind $source" }
         MdbListSettingsRepository.ensureLoaded()
         MdbListSettingsRepository.setApiKey("")
+        TmdbSettingsRepository.setApiKey("")
     }
 
     @AfterTest
@@ -192,6 +194,7 @@ class ProviderCredentialSyncIdentityTest {
         ProviderCredentialSync.reportSessionErrorForTest = null
         ProfileSettingsSync.sessionRpcForTest = null
         MdbListSettingsRepository.setApiKey("")
+        TmdbSettingsRepository.setApiKey("")
         SettingsSyncTestHooks.resetForTest()
         resetIdentityForTest()
     }
@@ -785,6 +788,52 @@ class ProviderCredentialSyncIdentityTest {
         ProviderCredentialSync.syncFromRemote(slot)
         assertEquals(listOf("push all p$home mdblist=B $a1", "push only p$home mdblist=C $a1"), transport.sent)
         assertEquals("C", localKey())
+    }
+
+    /**
+     * Review C2 r4, part A, finding 3: MDBList and TMDB both hold A (server and local); MDBList is
+     * edited to B and the whole-snapshot send (B, A) is held; meanwhile TMDB is edited to C and the
+     * profile switches away and back (the return records (B, C) and re-baselines TMDB at C); the old
+     * send is delivered and its result section refused → the server's (B, A) is baselined and the
+     * local TMDB C is held as debt; restoring TMDB to A is then an undo against what the server
+     * holds, so nothing more is sent. Break: reconcile only the send's edit set.
+     */
+    @Test
+    fun credentialDeliveredAfterAReturn_anotherProvidersBaselineFollowsWhatTheSendCarried() = real {
+        fun tmdb(value: String) = SupabaseProviderCredential(
+            provider = ProviderCredentialIds.TMDB,
+            credentialJson = buildJsonObject { put(PROVIDER_API_KEY_FIELD, value) },
+        )
+        TmdbSettingsRepository.setApiKey("A")
+        MdbListSettingsRepository.setApiKey("A")
+        remote.rows = listOf(row("A"), tmdb("A"))
+        ProviderCredentialSync.syncFromRemote(slot)
+        ProviderCredentialSync.startObserving()
+        delay(800) // the observer's first emission only meets the baseline
+        transport.sent.clear()
+        val entered = CompletableDeferred<Unit>()
+        val hold = CompletableDeferred<Unit>()
+        transport.holdEntered = entered
+        transport.holdNext = hold
+        MdbListSettingsRepository.setApiKey("B")
+        entered.await() // (B, A) is in flight
+        val home = slot
+        switchToSlot(home + 1, serial = 1)
+        switchToSlot(home, serial = 1) // a new epoch: the held send's stamp no longer commits
+        TmdbSettingsRepository.setApiKey("C") // ahead of the return's fan-out
+        ProviderCredentialSync.onProfileChanged()
+        hold.complete(Unit)
+        eventually("(B, A) delivered") { transport.sent.isNotEmpty() }
+        delay(1_200) // the queued emission for (B, C) meets the observed (B, C): no push of its own
+        assertEquals(
+            listOf("baseline user-a/$home=B", "observed user-a/$home=B", "pending user-a/$home=${ProviderCredentialIds.TMDB}:C"),
+            bookkeeping().filter { it.contains("/$home=") },
+            "TMDB is owed at C against the server's A",
+        )
+        TmdbSettingsRepository.setApiKey("A") // back at what the server holds
+        delay(1_200)
+        assertEquals(listOf("push all p$home mdblist=B,tmdb=A $a1"), transport.sent, "the restore sends nothing")
+        assertEquals(emptyList(), bookkeeping().filter { it.startsWith("pending") })
     }
 
     /**
