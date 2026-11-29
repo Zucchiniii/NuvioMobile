@@ -393,8 +393,10 @@ object HomeCatalogSettingsSyncService {
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             log.d { "pushToRemote — success" }
             }
+            // W4 (review C2 r2, the Home equivalent of finding 4): a refused result section after a
+            // confirmed send is still a delivered push, as in the base (one successful write, no
+            // re-recorded debt, no failed repair); only the cache write is refused with it.
             logSettingsSectionRefused("home catalog push result", token.profileId, result)
-            if (result !is CommitResult.Committed) throw SettingsPushNotSent("result refused")
         }.fold(
             onSuccess = { true },
             onFailure = { e ->

@@ -82,7 +82,15 @@ class HomeCatalogSettingsSyncServiceIdentityTest {
     /** Records each raw push: profile, the bearer it carried, and the discover flag. */
     private class Transport : PushTransport {
         val sent = mutableListOf<String>()
+        /** Holds the next request in flight until completed; [holdEntered] completes when it is held. */
+        @Volatile var holdNext: CompletableDeferred<Unit>? = null
+        @Volatile var holdEntered: CompletableDeferred<Unit>? = null
         override suspend fun post(url: String, headers: Map<String, String>, body: String): RawHttpResponse {
+            holdNext?.let { hold ->
+                holdNext = null
+                holdEntered?.complete(Unit)
+                hold.await()
+            }
             val parameters = Json.parseToJsonElement(body).jsonObject
             val json = parameters["p_settings_json"]!!.jsonObject
             val discover = json["hide_discover"]?.jsonPrimitive?.booleanOrNull?.toString() ?: "-"
@@ -261,6 +269,31 @@ class HomeCatalogSettingsSyncServiceIdentityTest {
         HomeCatalogSettingsSyncService.pullFromServer(slot) // A settles again
         afterDebounce()
         assertEquals(listOf("push p$slot ${bearer(userA, 3)} discover=true"), transport.sent)
+    }
+
+    /**
+     * Review C2 r2 (Home): an owed push whose send is confirmed while B signs in (its result
+     * section is then refused) is a delivered push, as in the base: B settles, A returns and
+     * settles, and nothing is resent. Break: treat the refused result section as a failed send.
+     */
+    @Test
+    fun anOwedPushDeliveredBeforeASwitchIsNotResentWhenItsIdentityIsBack() = real {
+        HomeCatalogSettingsRepository.setHideDiscover(true) // gated: owed to A
+        val entered = CompletableDeferred<Unit>()
+        val hold = CompletableDeferred<Unit>()
+        transport.holdEntered = entered
+        transport.holdNext = hold
+        remote.blob = null
+        HomeCatalogSettingsSyncService.pullFromServer(slot) // settles A; the owed push is launched
+        entered.await() // A's request is in flight
+        openAs(userB, serial = 2)
+        hold.complete(Unit) // delivered; the result section is refused
+        afterDebounce()
+        HomeCatalogSettingsSyncService.pullFromServer(slot) // B settles
+        openAs(userA, serial = 3)
+        HomeCatalogSettingsSyncService.pullFromServer(slot) // A settles again
+        afterDebounce()
+        assertEquals(listOf("push p$slot $a1 discover=true"), transport.sent, "one write")
     }
 
     /** A refused capture (expired session) is a failed send: the owed push stays owed, as for a failed library send. */
