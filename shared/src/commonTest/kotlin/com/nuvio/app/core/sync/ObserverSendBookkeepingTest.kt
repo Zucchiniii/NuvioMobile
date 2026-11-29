@@ -62,17 +62,36 @@ class ObserverSendBookkeepingTest {
         }
     }
 
-    /** A held entry that is not this send's (another value recorded for the provider) is never cleared by it. */
+    /**
+     * Review C2 r5, part A, finding 1: on a confirmed delivery a carried provider whose local value
+     * still equals what was sent retires ANY held entry, this send's or an older one (the server
+     * now holds the local value, as at the base); one whose local value differs is held at the
+     * local value. Rows for a provider OUTSIDE the edit set ("o", sent o1) with a pre-existing held
+     * entry (o2), and for the edit-set provider ("k", sent B) with an older entry at another value
+     * (D). Break: retire only this send's entries (`edits[p] == value && pending[p] == value`) →
+     * the "local equals sent" rows keep the old debt and fail.
+     */
     @Test
-    fun anEntryThatIsNotThisSendsIsLeft() {
-        val after = observerSendBookkeeping(
-            outcome = ObserverSendOutcome.DeliveredResultRefused,
-            sent = sent,
-            edits = edits,
-            before = before.copy(pending = mapOf("k" to "D", "o" to "o2")),
-            observed = snapshot("B"),
+    fun aPreExistingHeldEntryIsRetiredWhenLocalStillEqualsWhatWasSent() {
+        data class Row(val observedK: String?, val observedO: String?, val pending: Map<String, String>)
+        val rows = listOf(
+            Row("B", "o1", emptyMap()),
+            Row(null, null, emptyMap()),
+            Row("B", "o3", mapOf("o" to "o3")),
+            Row("C", "o1", mapOf("k" to "C")),
+            Row("C", "o3", mapOf("k" to "C", "o" to "o3")),
         )
-        assertEquals(mapOf("k" to "D", "o" to "o2"), after.pending)
+        rows.forEach { row ->
+            val after = observerSendBookkeeping(
+                outcome = ObserverSendOutcome.DeliveredResultRefused,
+                sent = sent,
+                edits = edits,
+                before = before.copy(pending = mapOf("k" to "D", "o" to "o2")),
+                observed = if (row.observedK == null) null else snapshot(row.observedK, o = row.observedO!!),
+            )
+            assertEquals(mapOf("k" to "B", "o" to "o1"), after.baseline!!.values.associate { it.provider to it.value }, "$row: baseline")
+            assertEquals(row.pending, after.pending, "$row: pending")
+        }
     }
 
     /**

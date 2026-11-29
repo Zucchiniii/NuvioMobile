@@ -1137,9 +1137,11 @@ internal data class ObserverScopeBookkeeping(
  *  - [ObserverSendOutcome.DeliveredResultRefused]: the send carried every [syncable] provider of
  *    [sent] (review C2 r4, part A, finding 3), so the server holds all of them and each is
  *    baselined at its sent value. Per carried provider: the local value [observed] for the scope
- *    still equals the sent one (or is unknown) → an entry this send recorded ([edits]) is settled if
- *    it is still held at that value, and any other held entry is left; it differs (edited again, or
+ *    still equals the sent one (or is unknown) → ANY held entry for it is retired, this send's or an
+ *    older one (review C2 r5, part A, finding 1: the server now holds the local value, as at the
+ *    base, where a successful whole-snapshot send cleared every debt); it differs (edited again, or
  *    undone, since) → that local value is held as debt (an edit against what the server now holds).
+ *    [edits] no longer decides anything here; it is kept for the other outcomes.
  */
 internal fun observerSendBookkeeping(
     outcome: ObserverSendOutcome,
@@ -1158,7 +1160,7 @@ internal fun observerSendBookkeeping(
         carried.forEach { (provider, value) ->
             val now = local[provider]
             if (now == null || now == value) {
-                if (edits[provider] == value && pending[provider] == value) pending.remove(provider)
+                pending.remove(provider)
             } else {
                 pending[provider] = now
             }

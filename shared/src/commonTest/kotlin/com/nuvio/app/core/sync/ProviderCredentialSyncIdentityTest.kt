@@ -837,6 +837,61 @@ class ProviderCredentialSyncIdentityTest {
     }
 
     /**
+     * Review C2 r5, part A, finding 1 (the reviewer's schedule): MDBList (X) and TMDB (Y) hold A,
+     * locally and on the server. An edit of Y to B fails: Y=B is held. Before the observer handles
+     * another emission, Y is undone to A and X edited to B; the observer sends the whole snapshot
+     * (X=B, Y=A) with X alone as its edit, and the response is held; switch away and back (the
+     * return observes (B, A)); the send is delivered and its result section refused → Y is
+     * baselined at A AND the older Y=B debt is retired, since local Y still equals what was sent
+     * (at the base the successful whole-snapshot send cleared it). Then another device moves the
+     * server's Y to D, the user edits Y to C and a pull runs before the observer's debounce: the
+     * pull applies the server's D, and nothing replays C over it. Break: retire only this send's
+     * entries → the old Y=B debt stays and the pull overlays and replays C.
+     */
+    @Test
+    fun credentialDeliveredAfterAReturn_anOlderUndoneDebtOnAnotherProviderIsRetired() = real {
+        fun tmdb(value: String) = SupabaseProviderCredential(
+            provider = ProviderCredentialIds.TMDB,
+            credentialJson = buildJsonObject { put(PROVIDER_API_KEY_FIELD, value) },
+        )
+        TmdbSettingsRepository.setApiKey("A")
+        MdbListSettingsRepository.setApiKey("A")
+        remote.rows = listOf(row("A"), tmdb("A"))
+        ProviderCredentialSync.syncFromRemote(slot)
+        ProviderCredentialSync.startObserving()
+        delay(800) // the observer's first emission only meets the baseline
+        transport.sent.clear()
+        val home = slot
+        transport.failNext = 1
+        TmdbSettingsRepository.setApiKey("B")
+        eventually("Y=B held") { bookkeeping().contains("pending user-a/$home=${ProviderCredentialIds.TMDB}:B") }
+        delay(1_200) // the failed send's completion and its session-error report settle
+        val entered = CompletableDeferred<Unit>()
+        val hold = CompletableDeferred<Unit>()
+        transport.holdEntered = entered
+        transport.holdNext = hold
+        TmdbSettingsRepository.setApiKey("A") // the undo of Y
+        MdbListSettingsRepository.setApiKey("B") // the edit of X, in the same emission
+        entered.await() // (B, A) is in flight
+        switchToSlot(home + 1, serial = 1)
+        switchToSlot(home, serial = 1) // a new epoch: the held send's stamp no longer commits
+        ProviderCredentialSync.onProfileChanged() // the return observes (B, A)
+        hold.complete(Unit)
+        eventually("(B, A) delivered") { transport.sent.size == 2 }
+        delay(1_200)
+        assertEquals(
+            listOf("push all p$home mdblist=A,tmdb=B $a1 failed", "push all p$home mdblist=B,tmdb=A $a1"),
+            transport.sent,
+        )
+        assertEquals(emptyList(), bookkeeping().filter { it.startsWith("pending") }, "the older Y=B debt is retired")
+        remote.rows = listOf(row("B"), tmdb("D")) // another device moved Y to D
+        TmdbSettingsRepository.setApiKey("C")
+        ProviderCredentialSync.syncFromRemote(slot) // ahead of the observer's debounce
+        assertEquals("D", TmdbSettingsRepository.snapshot().apiKey, "the server's later value is applied")
+        assertEquals(2, transport.sent.size, "nothing replays C over D: ${transport.sent}")
+    }
+
+    /**
      * Review C2 r3 (3): the account is wiped while B's confirmed send is between its delivery and
      * its result section (B signs in on the slot) → the completion writes nothing for A. Break:
      * drop the wipe-generation guard.
