@@ -69,18 +69,22 @@ class ProfileSettingsSyncIdentityTest {
     private class SettingsRemote : ProfileSettingsSync.Remote {
         val calls = mutableListOf<String>()
         val blobs = mutableMapOf<String, JsonObject?>()
-        var pullGate: CompletableDeferred<Unit>? = null
-        var pullEntered: CompletableDeferred<Unit>? = null
-        var responseGate: CompletableDeferred<Unit>? = null
-        var responseReady: CompletableDeferred<Unit>? = null
+        @Volatile var pullGate: CompletableDeferred<Unit>? = null
+        @Volatile var pullEntered: CompletableDeferred<Unit>? = null
+        @Volatile var responseGate: CompletableDeferred<Unit>? = null
+        @Volatile var responseReady: CompletableDeferred<Unit>? = null
 
         override suspend fun pullSettingsJson(profileId: Int, platform: String): JsonObject? {
+            // Read the gate before signalling: a test that swaps the gate once it sees "entered"
+            // must not be able to make THIS pull wait on the next pull's gate.
+            val gate = pullGate
             pullEntered?.complete(Unit)
-            pullGate?.await()
+            gate?.await()
             calls += "pull ${if (platform == SyncPlatformProvider.platform) "own" else platform}"
             val response = blobs[platform]
+            val respGate = responseGate
             responseReady?.complete(Unit)
-            responseGate?.await()
+            respGate?.await()
             return response
         }
 
