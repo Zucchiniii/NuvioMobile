@@ -3,7 +3,19 @@ package com.nuvio.app.core.sync
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
+import com.nuvio.app.core.auth.AuthTicket
+import com.nuvio.app.core.auth.PushOutcome
+import com.nuvio.app.core.auth.SessionBoundRpc
+import com.nuvio.app.core.auth.SessionErrorKind
+import com.nuvio.app.core.auth.SessionRpc
+import com.nuvio.app.core.auth.sessionErrorKind
+import com.nuvio.app.core.auth.sessionErrorKindOf
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
+import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.features.debrid.DebridProviders
 import com.nuvio.app.features.debrid.DebridSettings
@@ -44,6 +56,24 @@ private data class ProviderCredentialScope(
     val userId: String,
     val profileId: Int,
 )
+
+/**
+ * W4 (docs/batch-scope-identity-spec.md, 10.4 path (iii)): what a staged legacy credential is
+ * keyed by. Barrier mode (tvOS): the account and slot it was staged for. Base mode (composeApp):
+ * [userId] is null, so the map is keyed by slot exactly as before.
+ */
+private data class StagedKey(val userId: String?, val profileId: Int)
+
+/** W4 (10.4 path (iii)): a staged entry and its revision (a re-stage gets a new one). */
+private class StagedEntry(val values: Map<String, String>, val revision: Long)
+
+/**
+ * W4 (10.4): a credential write that was not sent (the capture was refused: [ticket] null) or not
+ * delivered ([ticket] is the captured session's, [kind] its classified error when the send
+ * classifies). Every call site handles it exactly as a failed library send.
+ */
+private class CredentialSendFailed(val ticket: AuthTicket?, val kind: SessionErrorKind?) :
+    Exception(if (ticket == null) "capture refused" else "not delivered")
 
 /**
  * Cross-client sync for provider API-key credentials (the personal TMDB key override, MDBList,
@@ -105,9 +135,31 @@ object ProviderCredentialSync {
             )
         }
     }
+    /**
+     * W4 (10.4 path (iv)): on tvOS (`IdentityGate.barrierMode`) every write (seed, replay, observer
+     * push) is sent with the session captured for its stamp, through this sender; a test installs
+     * [sessionRpcForTest]. Base mode (composeApp) sends through [remote] exactly as before. The pull
+     * stays on the library client in both modes.
+     */
+    internal var sessionRpcForTest: SessionBoundRpc? = null
+    private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
+
+    /**
+     * W4 test hold points (null in production): "afterSeedExport", "beforeCapture:seed",
+     * "beforeCapture:replay", "beforeCapture:observer", "beforeSanitise", "observerBeforeStamp".
+     */
+    internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
+
+    /**
+     * W4 test seam (null in production, where the reports go to `AuthRepository.reportSessionError`
+     * exactly as before): records each session-error report with its ticket and kind.
+     */
+    internal var reportSessionErrorForTest: (suspend (ticket: AuthTicket, kind: SessionErrorKind, source: String) -> Unit)? = null
+
     private val syncMutex = Mutex()
     private val stateLock = SynchronizedObject()
-    private val observedSnapshots = mutableMapOf<Int, ProviderCredentialSnapshot>()
+    // W4 (10.4 path (iv)): keyed by (account, slot), like the baselines and the pending edits.
+    private val observedSnapshots = mutableMapOf<ProviderCredentialScope, ProviderCredentialSnapshot>()
     private val baselineSnapshots = mutableMapOf<ProviderCredentialScope, ProviderCredentialSnapshot>()
 
     /**
@@ -137,8 +189,13 @@ object ProviderCredentialSync {
      * provider has no remote row and the local slot is blank — so provider rows (including
      * clear-tombstones) always beat the blob, and a staged value can never masquerade as a
      * local edit that pushes over another device's state.
+     *
+     * W4 (10.4 path (iii)): keyed by [StagedKey] (account and slot on tvOS), each entry with a
+     * revision; the consumer peeks it in a section on the pull's stamp and removes it, by the
+     * peeked revision, only in that pull's result section.
      */
-    private val legacyBlobCredentials = mutableMapOf<Int, Map<String, String>>()
+    private val legacyBlobCredentials = mutableMapOf<StagedKey, StagedEntry>()
+    private var stagedRevision = 0L
     private var observeJob: Job? = null
 
     /**
@@ -180,14 +237,38 @@ object ProviderCredentialSync {
         "debrid_alldebrid_api_key" to ProviderCredentialIds.debrid(DebridProviders.ALLDEBRID_ID),
     )
 
-    fun stageLegacyBlobCredentials(profileId: Int, values: Map<String, String>) {
+    /**
+     * W4 (10.4 path (iii)): [stamp] is the stamp of the settings-pull section staging the values
+     * (the producer runs inside it); on tvOS the entry is keyed by that stamp's account and slot.
+     */
+    fun stageLegacyBlobCredentials(stamp: WorkStamp, profileId: Int, values: Map<String, String>) {
         val nonBlank = values.filterValues(String::isNotBlank)
         if (nonBlank.isEmpty()) return
+        val key = stagedKeyFor(stamp, profileId) ?: run {
+            log.i { "[SettingsSync] legacy credential staging refused slot=$profileId reason=stamp" }
+            return
+        }
         synchronized(stateLock) {
-            legacyBlobCredentials[profileId] = legacyBlobCredentials[profileId].orEmpty() + nonBlank
+            legacyBlobCredentials[key] = StagedEntry(legacyBlobCredentials[key]?.values.orEmpty() + nonBlank, ++stagedRevision)
         }
         log.d { "Staged ${nonBlank.size} legacy blob credential(s) for profile $profileId" }
     }
+
+    /** W4 (10.4 path (iii)): barrier mode, the stamp's account and slot (null if it names no account or another slot); base mode, the slot. */
+    private fun stagedKeyFor(stamp: WorkStamp, profileId: Int): StagedKey? {
+        if (!IdentityGate.barrierMode) return StagedKey(null, profileId)
+        val account = stamp.token.scope.account as? AccountKey.Account ?: return null
+        if (stamp.token.scope.slot != profileId) return null
+        return StagedKey(account.userId, profileId)
+    }
+
+    /** W4 (10.4 path (iii)): the consumer's key for [scope]: its account and slot (base mode: the slot). */
+    private fun stagedKeyFor(scope: ProviderCredentialScope): StagedKey =
+        StagedKey(if (IdentityGate.barrierMode) scope.userId else null, scope.profileId)
+
+    /** W4 (10.4): barrier mode, whether [stamp] names [scope]'s (account, slot); base mode, always. */
+    private fun stampNames(stamp: WorkStamp, scope: ProviderCredentialScope): Boolean =
+        settingsStampNames(stamp, SettingsPullToken(scope.userId, scope.profileId))
 
     // Fork: @Volatile — read from the observer coroutine while the sync coroutine writes it.
     @Volatile
@@ -237,8 +318,10 @@ object ProviderCredentialSync {
         val snapshot = currentSnapshot(profileId)
         val credentialScope = currentScope(profileId)
         synchronized(stateLock) {
-            observedSnapshots[profileId] = snapshot
+            // W4 (10.4 path (iv)): the observed snapshot is keyed by (account, slot) too, so it is
+            // recorded only when there is a scope (the base recorded it by slot either way).
             if (credentialScope != null) {
+                observedSnapshots[credentialScope] = snapshot
                 baselineSnapshots[credentialScope] = snapshot
             }
         }
@@ -247,9 +330,21 @@ object ProviderCredentialSync {
     suspend fun syncFromRemote(profileId: Int): Boolean = syncMutex.withLock {
         ensureRepositoriesLoaded()
         val credentialScope = currentScope(profileId) ?: return@withLock false
+        // W4 (10.4 path (iv)): the stamp every section of this pull decides on, taken at its entry
+        // before any suspension (the pull itself stays on the library client). Barrier mode: null
+        // unless Open, and it must name this scope's (account, slot); base mode: always.
+        val pullStamp = IdentityGate.stamp()?.takeIf { stampNames(it, credentialScope) } ?: run {
+            log.i { "[SettingsSync] credential pull refused slot=$profileId reason=notOpen" }
+            return@withLock false
+        }
         val ticket = AuthRepository.sessionTicket()
         try {
-            val localSnapshot = currentSnapshot(profileId)
+            // W4 (10.4, r6-1): the seed's local input is captured in a section on the pull's stamp.
+            val localSection = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "credentialPullLocal") { _ ->
+                currentSnapshot(profileId)
+            }
+            logSettingsSectionRefused("credential pull local", profileId, localSection)
+            val localSnapshot = (localSection as? CommitResult.Committed)?.value ?: return@withLock false
             // Upstream 1854dfc3 removed the push-before-pull retry that used to run here (and the
             // `pendingScopes` set that armed it): the push serialized EVERY provider with no
             // client timestamp for the server to arbitrate on, so a device reconnecting with one
@@ -290,7 +385,13 @@ object ProviderCredentialSync {
             // PEEK, don't consume: the stash may be these credentials' only surviving copy (the
             // legacy blob rewrite waits on us), so it must outlive a failed/cancelled seed —
             // consumed only in the success bookkeeping below (Codex round 10).
-            val staged = synchronized(stateLock) { legacyBlobCredentials[profileId] }.orEmpty()
+            // W4 (10.4 path (iii), r6-1): the PEEK and the seed payload built from it run in a
+            // section on the pull's stamp, keyed by this scope's (account, slot); the peeked
+            // revision is what the result section may remove.
+            val stagedKey = stagedKeyFor(credentialScope)
+            val seedSection = IdentityGate.commitBound(pullStamp, CommitKind.Publish, "credentialSeedExport") { _ ->
+            val peeked = synchronized(stateLock) { legacyBlobCredentials[stagedKey] }
+            val staged = peeked?.values.orEmpty()
             val stagedByProvider = staged.entries.mapNotNull { (storageKey, value) ->
                 legacyStorageKeyToProvider[storageKey]?.let { it to value }
             }.toMap()
@@ -309,6 +410,12 @@ object ProviderCredentialSync {
             val seedPayload = seedSnapshotWithLegacy.copy(
                 values = seedSnapshotWithLegacy.values.filter { it.value.isNotBlank() },
             )
+            SeedPlan(peeked?.revision, staged, stagedByProvider, seedPayload)
+            }
+            logSettingsSectionRefused("credential seed export", profileId, seedSection)
+            val (peekedRevision, staged, stagedByProvider, seedPayload) =
+                (seedSection as? CommitResult.Committed)?.value ?: return@withLock false
+            gatePauseForTest?.invoke("afterSeedExport")
             // shouldSeedProviderCredentials gates on the payload that would actually be sent
             // (post legacy-fill, post blank-filter), not the raw local snapshot — a provider
             // already present remotely never needs re-seeding even if other local slots are blank.
@@ -324,7 +431,8 @@ object ProviderCredentialSync {
                 if (stagedByProvider.isNotEmpty()) {
                     log.i { "Seeding ${stagedByProvider.size} legacy blob credential(s) for profile $profileId (insert-if-absent)" }
                 }
-                seedSnapshot(seedPayload)
+                // W4 (10.4, carrying): sent under the pull's stamp; refused whole if it no longer commits.
+                seedSnapshot(seedPayload, pullStamp)
                 seededByProvider = seedPayload.values
                     .filter { it.provider.lowercase() !in remoteProviders }
                     .associate { it.provider to it.value }
@@ -378,6 +486,10 @@ object ProviderCredentialSync {
             // per-field revisions. The overlay covers BACKEND_UNSUPPORTED_PROVIDERS too (their
             // slot must keep the live local value); the push set below cannot carry them.
             requireCurrentScope(credentialScope)
+            // W4 (10.4 path (iv), section 1): the post-pull read, the overlay, every setter and the
+            // apply-time bookkeeping run in ONE section on the pull's stamp (every setter under
+            // applySnapshot is synchronous).
+            val applySection = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "credentialPullApply") { _ ->
             // Fork: runCatching — a profile switch racing the guard above can still slip past it
             // before currentSnapshot()'s own `check` runs; surface that as a cancellation (like
             // every other post-pull guard here) instead of letting SyncManager.runStep treat a
@@ -386,6 +498,23 @@ object ProviderCredentialSync {
                 .getOrElse { throw CancellationException("Provider credential sync target changed") }
             val localByProvider = postPullSnapshot.values.associate { it.provider to it.value }
             val concurrentEdits = postPullSnapshot.providersDifferingFrom(localSnapshot)
+            if (IdentityGate.barrierMode) {
+                // W4 (10.4, r7-2): undo before overlay — the base's undo rule (handleLocalSnapshot),
+                // per held provider: one whose live value is back at the believed-server baseline
+                // owes nothing, so its debt is retired here and it is not overlaid (a pull that runs
+                // ahead of the observer never replays an undone edit over a moved server).
+                synchronized(stateLock) {
+                    val held = pendingEdits[credentialScope]
+                    val baselineByProvider = baselineSnapshots[credentialScope]?.values?.associate { it.provider to it.value }
+                    if (held != null && baselineByProvider != null) {
+                        held.keys.filter { provider ->
+                            val live = localByProvider[provider]
+                            live != null && baselineByProvider[provider] == live
+                        }.forEach { provider -> held.remove(provider) }
+                        if (held.isEmpty()) pendingEdits.remove(credentialScope)
+                    }
+                }
+            }
             val heldProviders = synchronized(stateLock) { pendingEdits[credentialScope]?.keys?.toSet() }.orEmpty()
             val overlay = (heldProviders + concurrentEdits)
                 .mapNotNull { provider -> localByProvider[provider]?.let { provider to it } }
@@ -412,6 +541,28 @@ object ProviderCredentialSync {
                     isApplyingRemote = false
                 }
             }
+            if (IdentityGate.barrierMode) {
+                // W4 (10.4 path (iv), r6-2, r7-1): the apply-time bookkeeping. Until the replay
+                // reports success the baseline is what the server is believed to hold (the server's
+                // value for every outstanding provider); settled debt is retired; and EVERY
+                // outstanding edit, including one first found during this pull, is recorded as debt
+                // at the value about to be replayed, so a cancellation before the replay completes
+                // leaves it owed. The result section below then does the base's bookkeeping.
+                synchronized(stateLock) {
+                    observedSnapshots[credentialScope] = finalSnapshot
+                    baselineSnapshots[credentialScope] =
+                        finalSnapshot.replacingValues(from = mergedSnapshot, providers = outstandingPending.keys)
+                    val scoped = pendingEdits.getOrPut(credentialScope) { mutableMapOf() }
+                    settledPending.keys.forEach { provider -> scoped.remove(provider) }
+                    outstandingPending.forEach { (provider, value) -> scoped[provider] = value }
+                    if (scoped.isEmpty()) pendingEdits.remove(credentialScope)
+                }
+            }
+            PulledApply(finalSnapshot, overlay, settledPending, outstandingPending, applied, concurrentEdits)
+            }
+            logSettingsSectionRefused("credential pull apply", profileId, applySection)
+            val (finalSnapshot, overlay, settledPending, outstandingPending, applied, concurrentEdits) =
+                (applySection as? CommitResult.Committed)?.value ?: return@withLock false
             requireCurrentScope(credentialScope)
             // Push ONLY the pending providers — upstream 1854dfc3's whole point is that a
             // reconnecting device must not rewrite rows it has no fresh opinion about. A failure
@@ -426,7 +577,9 @@ object ProviderCredentialSync {
             var failedReplay = emptySet<String>()
             if (outstandingPending.isNotEmpty()) {
                 try {
-                    pushSnapshot(finalSnapshot.restrictedTo(outstandingPending.keys))
+                    // W4 (10.4, carrying): `finalSnapshot` from the apply section, sent under the
+                    // pull's stamp; not classified (the base does not report a replay failure).
+                    pushSnapshot(finalSnapshot.restrictedTo(outstandingPending.keys), pullStamp, classify = false, point = "replay")
                     log.i { "Replayed ${outstandingPending.size} pending credential edit(s) for profile $profileId" }
                 } catch (error: CancellationException) {
                     throw error
@@ -442,9 +595,12 @@ object ProviderCredentialSync {
             // returns without pushing (dropping the held entries on the way), and the next pull
             // restores the server's A. Pin the failed providers to the value the pull returned
             // instead — `observedSnapshots` still records what the repositories actually hold.
+            // W4 (10.4 path (iv), section 2): this bookkeeping, moved whole, is the replay's result
+            // section on the pull's stamp; refused, nothing is recorded and section 1's state stands.
+            val resultSection = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "credentialPullResult") { _ ->
             val baselineSnapshot = finalSnapshot.replacingValues(from = mergedSnapshot, providers = failedReplay)
             synchronized(stateLock) {
-                observedSnapshots[profileId] = finalSnapshot
+                observedSnapshots[credentialScope] = finalSnapshot
                 baselineSnapshots[credentialScope] = baselineSnapshot
                 // Everything considered this round is cleared and then the failures are re-held,
                 // at the value that was actually attempted — including an edit that only appeared
@@ -461,11 +617,27 @@ object ProviderCredentialSync {
                 // applied locally above) — every staged value now lives in a provider row
                 // (whether just seeded or already present remotely) or the local store, so the
                 // stash can go and the legacy blob may be sanitized.
-                legacyBlobCredentials.remove(profileId)
+                // W4 (10.4 path (iii)): barrier mode removes only the peeked revision (a re-stage
+                // during this pull survives, and the sanitise waits for the pull that migrates it);
+                // base mode removes the slot's entry as before.
+                if (!IdentityGate.barrierMode) {
+                    legacyBlobCredentials.remove(stagedKey)
+                    staged.isNotEmpty()
+                } else if (peekedRevision != null && legacyBlobCredentials[stagedKey]?.revision == peekedRevision) {
+                    legacyBlobCredentials.remove(stagedKey)
+                    staged.isNotEmpty()
+                } else {
+                    false
+                }
             }
-            if (staged.isNotEmpty()) {
-                // W4 stage 2b: this stamp must become the credential pull's stamp (spec 10.4).
-                ProfileSettingsSync.rewriteLegacyBlobSanitized(profileId, com.nuvio.app.core.identity.IdentityGate.stamp())
+            }
+            logSettingsSectionRefused("credential pull result", profileId, resultSection)
+            val sanitise = (resultSection as? CommitResult.Committed)?.value ?: return@withLock false
+            if (sanitise) {
+                gatePauseForTest?.invoke("beforeSanitise")
+                // W4 (10.4, carrying): authorised by this pull's migration, so it runs under the
+                // credential pull's stamp and is refused whole if that no longer commits.
+                ProfileSettingsSync.rewriteLegacyBlobSanitized(profileId, pullStamp)
             }
             log.d {
                 "Synchronized ${finalSnapshot.values.size} credentials for profile $profileId " +
@@ -476,19 +648,92 @@ object ProviderCredentialSync {
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            AuthRepository.reportSessionError(ticket, error, "Provider credential sync")
+            // W4 (10.3, revision 36): a failed seed is reported against the session that sent it
+            // (its captured ticket and classified kind); a refused capture reports nothing; any
+            // other failure (the pull's own) keeps the base's ticket.
+            reportSessionFailure(ticket, error, "Provider credential sync")
             log.e(error) { "Provider credential sync failed for profile $profileId" }
             throw error
         }
     }
 
-    private suspend fun seedSnapshot(snapshot: ProviderCredentialSnapshot) {
-        remote.seed(credentialParams(snapshot))
+    /** W4 (10.4 path (iv)): what the pull's apply section hands to the replay and the result section. */
+    private data class PulledApply(
+        val finalSnapshot: ProviderCredentialSnapshot,
+        val overlay: Map<String, String>,
+        val settledPending: Map<String, String>,
+        val outstandingPending: Map<String, String>,
+        val applied: Boolean,
+        val concurrentEdits: Set<String>,
+    )
+
+    /** W4 (10.4 path (iii)): what the seed section peeked and built. */
+    private data class SeedPlan(
+        val peekedRevision: Long?,
+        val staged: Map<String, String>,
+        val stagedByProvider: Map<String, String>,
+        val seedPayload: ProviderCredentialSnapshot,
+    )
+
+    private suspend fun seedSnapshot(snapshot: ProviderCredentialSnapshot, stamp: WorkStamp) {
+        sendCredentials(stamp, SessionRpc.SeedProviderCredentials, credentialParams(snapshot), snapshot.profileId, classify = true, point = "seed") {
+            remote.seed(it)
+        }
     }
 
-    private suspend fun pushSnapshot(snapshot: ProviderCredentialSnapshot) {
-        remote.push(credentialParams(snapshot))
+    private suspend fun pushSnapshot(snapshot: ProviderCredentialSnapshot, stamp: WorkStamp, classify: Boolean, point: String) {
+        sendCredentials(stamp, SessionRpc.PushProviderCredentials, credentialParams(snapshot), snapshot.profileId, classify, point) {
+            remote.push(it)
+        }
         log.d { "Pushed ${snapshot.values.size} credentials for profile ${snapshot.profileId}" }
+    }
+
+    /**
+     * W4 (10.4): one credential write on [stamp]. Base mode: [library] (today's library call, its
+     * thrown error unchanged). Barrier mode: the session captured for [stamp] (`capture` + `post`),
+     * [classify] keeping a failed response's error for [sessionErrorKindOf]; a refused capture or an
+     * undelivered send throws [CredentialSendFailed], so the call site's failure handling is today's.
+     */
+    private suspend fun sendCredentials(
+        stamp: WorkStamp,
+        rpc: SessionRpc,
+        params: JsonObject,
+        slot: Int,
+        classify: Boolean,
+        point: String,
+        library: suspend (JsonObject) -> Unit,
+    ) {
+        if (!IdentityGate.barrierMode) {
+            library(params)
+            return
+        }
+        gatePauseForTest?.invoke("beforeCapture:$point")
+        val capture = sessionRpc.capture(stamp.token) ?: run {
+            log.i { "[SettingsSync] credential $point refused slot=$slot reason=capture" }
+            throw CredentialSendFailed(ticket = null, kind = null)
+        }
+        val outcome = sessionRpc.post(capture, rpc, params, label = "slot=$slot", classifyErrors = classify)
+        if (outcome !is PushOutcome.Delivered) {
+            val kind = if (classify) sessionErrorKindOf(outcome) ?: SessionErrorKind.Other else null
+            throw CredentialSendFailed(ticket = capture.ticket, kind = kind)
+        }
+    }
+
+    /**
+     * The base's `AuthRepository.reportSessionError(ticket, error, source)` for [error], except a
+     * bound send's failure (W4, 10.3): reported with its captured ticket and classified kind, and
+     * not at all for a refused capture or an unclassified send.
+     */
+    private suspend fun reportSessionFailure(baseTicket: AuthTicket, error: Throwable, source: String) {
+        if (error is CredentialSendFailed) {
+            val ticket = error.ticket ?: return
+            val kind = error.kind ?: return
+            reportSessionErrorForTest?.let { return it(ticket, kind, source) }
+            AuthRepository.reportSessionError(ticket, kind, source)
+            return
+        }
+        reportSessionErrorForTest?.let { return it(baseTicket, error.sessionErrorKind(), source) }
+        AuthRepository.reportSessionError(baseTicket, error, source)
     }
 
     private suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential> = remote.pullRows(profileId)
@@ -575,7 +820,9 @@ object ProviderCredentialSync {
         },
     )
 
-    private suspend fun applySnapshot(
+    // W4 (10.4 path (iv)): not `suspend` — every setter below is synchronous, and the call runs
+    // inside the pull's apply section.
+    private fun applySnapshot(
         snapshot: ProviderCredentialSnapshot,
         expectedScope: ProviderCredentialScope,
     ) {
@@ -607,33 +854,46 @@ object ProviderCredentialSync {
     private suspend fun handleLocalSnapshot(snapshot: ProviderCredentialSnapshot) {
         if (isApplyingRemote) return
         syncMutex.withLock {
+            gatePauseForTest?.invoke("observerBeforeStamp")
+            // W4 (10.4 path (iv)): stamped at its section's entry; the snapshot is rebuilt and
+            // compared, and the bookkeeping read and written, inside that section, which must name
+            // the scope it books for (barrier mode). The push carries what the section built, so it
+            // keeps this stamp (10.4's exception) for its capture, send and result.
+            val stamp = IdentityGate.stamp() ?: run {
+                log.i { "[SettingsSync] credential push refused slot=${snapshot.profileId} reason=notOpen" }
+                return@withLock
+            }
+            val built = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "credentialObserverBuild") { _ ->
             // Upstream 1854dfc3: the debounced emission may have been produced under a profile
             // that is no longer active, or superseded by a newer local state while it waited on
             // this mutex — pushing either would write stale values over good remote rows.
-            if (settingsSyncActiveSlot() != snapshot.profileId) return@withLock
+            if (settingsSyncActiveSlot() != snapshot.profileId) return@commitBound null
             // Fork: runCatching — currentSnapshot() `check`s the active profile, and a switch
             // racing the line above would otherwise throw out of the collector and kill
             // observeJob for the rest of the session (upstream lets it throw).
-            val current = runCatching { currentSnapshot(snapshot.profileId) }.getOrNull() ?: return@withLock
-            if (snapshot != current) return@withLock
+            val current = runCatching { currentSnapshot(snapshot.profileId) }.getOrNull() ?: return@commitBound null
+            if (snapshot != current) return@commitBound null
+            // W4: the scope is read before the observed snapshot is booked under it (keyed by
+            // (account, slot)); the base booked it by slot and then read the scope.
+            val credentialScope = currentScope(snapshot.profileId) ?: return@commitBound null
+            if (!stampNames(stamp, credentialScope)) return@commitBound null
             val previous = synchronized(stateLock) {
-                observedSnapshots.put(snapshot.profileId, snapshot)
+                observedSnapshots.put(credentialScope, snapshot)
             }
-            val credentialScope = currentScope(snapshot.profileId) ?: return@withLock
             if (previous == null) {
                 synchronized(stateLock) {
                     if (credentialScope !in baselineSnapshots) {
                         baselineSnapshots[credentialScope] = snapshot
                     }
                 }
-                return@withLock
+                return@commitBound null
             }
             // Compare only what a push can carry: BACKEND_UNSUPPORTED_PROVIDERS are device-local
             // by construction, so an edit touching ONLY them must not trigger a push — under
             // upstream's push-before-pull, a stale device pushing its whole (unchanged-remote)
             // snapshot over newer remote keys is exactly the overwrite race, widened to fire off
             // a credential that never even syncs (Codex round 2, 2026-08-08 device-pass session).
-            if (previous.syncableSubset() == snapshot.syncableSubset()) return@withLock
+            if (previous.syncableSubset() == snapshot.syncableSubset()) return@commitBound null
             val baseline = synchronized(stateLock) {
                 baselineSnapshots.getOrPut(credentialScope) { previous }
             }
@@ -642,12 +902,17 @@ object ProviderCredentialSync {
                 // undone by hand, say), so nothing is owed — drop any held edits for this scope
                 // before they get replayed over the value the user just restored.
                 synchronized(stateLock) { pendingEdits.remove(credentialScope) }
-                return@withLock
+                return@commitBound null
             }
+            credentialScope to baseline
+            }
+            logSettingsSectionRefused("credential observer build", snapshot.profileId, built)
+            val (credentialScope, baseline) = (built as? CommitResult.Committed)?.value ?: return@withLock
 
             val ticket = AuthRepository.sessionTicket()
             try {
-                pushSnapshot(snapshot)
+                pushSnapshot(snapshot, stamp, classify = true, point = "observer")
+                val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "credentialObserverResult") { _ ->
                 synchronized(stateLock) {
                     baselineSnapshots[credentialScope] = snapshot
                     // Fork: this push carried the WHOLE snapshot, so every edit remembered for
@@ -655,6 +920,8 @@ object ProviderCredentialSync {
                     // overlaid over (and pushed back on top of) a newer value.
                     pendingEdits.remove(credentialScope)
                 }
+                }
+                logSettingsSectionRefused("credential observer result", snapshot.profileId, result)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -664,6 +931,9 @@ object ProviderCredentialSync {
                 // trade — the edit rides the next local change or is lost to the next pull — is
                 // a regression the fork does not take; replaying one provider is not the
                 // whole-snapshot push upstream removed.
+                // W4 (10.4 path (iv)): the failure bookkeeping, moved whole, in a section on the
+                // push's stamp (refused: nothing held, as no identity of this push is current).
+                val failed = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "credentialObserverFailed") { _ ->
                 val baselineByProvider = baseline.values.associate { it.provider to it.value }
                 val edits = snapshot.values
                     .filter { it.provider !in BACKEND_UNSUPPORTED_PROVIDERS }
@@ -674,10 +944,15 @@ object ProviderCredentialSync {
                         pendingEdits.getOrPut(credentialScope) { mutableMapOf() }.putAll(edits)
                     }
                 }
-                AuthRepository.reportSessionError(ticket, error, "Provider credential push")
+                edits.size
+                }
+                logSettingsSectionRefused("credential observer failure", snapshot.profileId, failed)
+                // W4 (10.3, revision 36): the captured session's ticket and classified kind (a
+                // refused capture reports nothing); base mode, the base's ticket and error.
+                reportSessionFailure(ticket, error, "Provider credential push")
                 log.e(error) {
                     "Failed to push provider credentials for profile ${snapshot.profileId} " +
-                        "— ${edits.size} edit(s) held for the next sync"
+                        "— ${(failed as? CommitResult.Committed)?.value ?: 0} edit(s) held for the next sync"
                 }
             }
         }
@@ -702,6 +977,22 @@ object ProviderCredentialSync {
         if (currentScope(expected.profileId) != expected) {
             throw CancellationException("Provider credential sync target changed")
         }
+    }
+
+    /**
+     * W4 test view (never called in production): every bookkeeping entry, keyed "<account>/<slot>",
+     * with the MDBList value (the credential the identity tests edit) or the staged storage keys
+     * and revision; sorted. Fake values only ever reach it.
+     */
+    internal fun bookkeepingForTest(): List<String> = synchronized(stateLock) {
+        fun mdbList(snapshot: ProviderCredentialSnapshot) =
+            snapshot.values.firstOrNull { it.provider == ProviderCredentialIds.MDBLIST }?.value
+        buildList {
+            observedSnapshots.forEach { (scope, snapshot) -> add("observed ${scope.userId}/${scope.profileId}=${mdbList(snapshot)}") }
+            baselineSnapshots.forEach { (scope, snapshot) -> add("baseline ${scope.userId}/${scope.profileId}=${mdbList(snapshot)}") }
+            pendingEdits.forEach { (scope, edits) -> add("pending ${scope.userId}/${scope.profileId}=${edits.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}") }
+            legacyBlobCredentials.forEach { (key, entry) -> add("staged ${key.userId}/${key.profileId}=${entry.values.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}") }
+        }.sorted()
     }
 
     private fun ensureRepositoriesLoaded() {

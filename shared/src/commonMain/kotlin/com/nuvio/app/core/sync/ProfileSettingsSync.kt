@@ -831,7 +831,7 @@ object ProfileSettingsSync {
             extractLegacyCredentials(PROFILE_TMDB_SETTINGS_FEATURE, blob.features.tmdbSettings) +
             extractLegacyCredentials(PROFILE_MDBLIST_SETTINGS_FEATURE, blob.features.mdbListSettings)
         if (legacy.isNotEmpty()) {
-            ProviderCredentialSync.stageLegacyBlobCredentials(settingsSyncActiveSlot(), legacy)
+            ProviderCredentialSync.stageLegacyBlobCredentials(bound.stamp, settingsSyncActiveSlot(), legacy)
         }
 
         if (has("theme_settings")) {
