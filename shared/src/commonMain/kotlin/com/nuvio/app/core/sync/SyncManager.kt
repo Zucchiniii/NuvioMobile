@@ -15,6 +15,7 @@ import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.core.tracking.ensureTrackingProvidersRegistered
 import com.nuvio.app.features.tracking.TrackingProviderRegistry
 import com.nuvio.app.features.tracking.TrackingSettingsRepository
+import com.nuvio.app.features.tracking.StampedSelectionSnapshot
 import com.nuvio.app.features.tracking.TrackingSourceSettingsSyncService
 import com.nuvio.app.features.tracking.WatchProgressSource
 import com.nuvio.app.features.tracking.effectiveLibrarySourceMode
@@ -63,8 +64,10 @@ data class ProfileSyncOperations(
     val pullProfileSettings: suspend (Int) -> Unit,
     // Defaulted so existing constructions (composeApp's cross-module tests included) still compile.
     val pullTrackingSourceSettings: suspend (Int) -> Unit = {},
-    val snapshotTrackingSelection: (Int) -> Unit = {},
-    val restoreTrackingSelectionAfterFailure: (Int) -> Unit = {},
+    // W4 (10.4 path (i), r5-2): the snapshot carries the stamp it was recorded under; the restore
+    // gets that same value back (null: nothing taken, nothing restored).
+    val snapshotTrackingSelection: (Int) -> StampedSelectionSnapshot? = { null },
+    val restoreTrackingSelectionAfterFailure: (StampedSelectionSnapshot?) -> Unit = {},
     val syncProviderCredentials: suspend (Int) -> Unit,
     val pullLibrary: suspend (Int) -> Unit,
     val refreshActiveWatchSource: suspend (Int) -> Unit,
@@ -141,14 +144,14 @@ suspend fun runOrderedProfileSync(
     // consumer in this sync (library pull, the resumed coordinator transitions after
     // resumeAutomaticTransitions) would otherwise run against them. The restore returns them to
     // the last-known-good selection; a user edit made mid-sync is never restored over.
-    operations.snapshotTrackingSelection(profileId)
+    val trackingSnapshot = operations.snapshotTrackingSelection(profileId)
     runStep(ProfileSyncStep.ProfileSettings, operations.pullProfileSettings)
     runStep(ProfileSyncStep.TrackingSourceSettings, operations.pullTrackingSourceSettings)
     val trackingSourcesPullFailed = synchronized(failureLock) {
         ProfileSyncStep.TrackingSourceSettings in failedSteps
     }
     if (trackingSourcesPullFailed) {
-        operations.restoreTrackingSelectionAfterFailure(profileId)
+        operations.restoreTrackingSelectionAfterFailure(trackingSnapshot)
     }
     runStep(ProfileSyncStep.ProviderCredentials, operations.syncProviderCredentials)
     runStep(ProfileSyncStep.Addons, operations.pullAddons)
@@ -461,7 +464,7 @@ object SyncManager {
         pullProfileSettings = { profileId -> ProfileSettingsSync.pull(profileId) },
         pullTrackingSourceSettings = { profileId -> TrackingSourceSettingsSyncService.pullFromServer(profileId) },
         snapshotTrackingSelection = { profileId -> TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(profileId) },
-        restoreTrackingSelectionAfterFailure = { profileId -> TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(profileId) },
+        restoreTrackingSelectionAfterFailure = { snapshot -> TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(snapshot) },
         syncProviderCredentials = { profileId -> ProviderCredentialSync.syncFromRemote(profileId) },
         pullLibrary = { profileId -> LibraryRepository.pullFromServer(profileId) },
         refreshActiveWatchSource = { profileId ->

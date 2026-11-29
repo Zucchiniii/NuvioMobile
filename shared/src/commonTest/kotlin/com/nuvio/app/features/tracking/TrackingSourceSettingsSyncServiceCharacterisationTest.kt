@@ -100,8 +100,9 @@ class TrackingSourceSettingsSyncServiceCharacterisationTest {
     }
 
     // The two ordered-sync callbacks as `runOrderedProfileSync` calls them today.
-    private fun snapshotBeforePlatformApply() = TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(slot)
-    private fun restoreAfterFailedPull() = TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(slot)
+    private var held: StampedSelectionSnapshot? = null
+    private fun snapshotBeforePlatformApply() { held = TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(slot) }
+    private fun restoreAfterFailedPull() = TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(held)
 
     private fun real(block: suspend CoroutineScope.() -> Unit) =
         runTest { withContext(Dispatchers.Default) { withTimeout(30_000) { block() } } }

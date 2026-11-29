@@ -2,13 +2,23 @@ package com.nuvio.app.features.tracking
 
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import co.touchlab.kermit.Logger
+import com.nuvio.app.core.auth.SessionBoundRpc
+import com.nuvio.app.core.auth.SessionRpc
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.core.sync.CachedSharedSettings
 import com.nuvio.app.core.sync.SettingsPullToken
+import com.nuvio.app.core.sync.SettingsPushNotSent
 import com.nuvio.app.core.sync.TRACKING_SOURCE_SHARED_SYNC_PLATFORM
 import com.nuvio.app.core.sync.currentSettingsPullToken
+import com.nuvio.app.core.sync.logSettingsSectionRefused
 import com.nuvio.app.core.sync.mergeSharedSettingsJson
 import com.nuvio.app.core.sync.putSyncOriginClientId
+import com.nuvio.app.core.sync.sendBoundSettingsPush
+import com.nuvio.app.core.sync.settingsStampNames
 import com.nuvio.app.features.library.LibrarySourceMode
 import com.nuvio.app.features.trakt.TraktSettingsRepository
 import com.nuvio.app.features.trakt.normalizeTraktContinueWatchingDaysCap
@@ -53,6 +63,16 @@ data class SyncTrackingSourcePayload(
 private data class SupabaseTrackingSourceSettingsBlob(
     @SerialName("profile_id") val profileId: Int = 0,
     @SerialName("settings_json") val settingsJson: JsonObject? = null,
+)
+
+/**
+ * W4 (10.4 path (i), r5-2): the pre-sync selection snapshot's identity: the slot it was taken for
+ * and the stamp it was recorded under. `runOrderedProfileSync` keeps it and hands it back to the
+ * restore, which runs only under that stamp.
+ */
+class StampedSelectionSnapshot internal constructor(
+    internal val profileId: Int,
+    internal val stamp: WorkStamp,
 )
 
 internal data class TrackingSourceSelection(
@@ -135,6 +155,17 @@ object TrackingSourceSettingsSyncService {
         }
     }
 
+    /**
+     * W4 (10.4 path (ii)): on tvOS (`IdentityGate.barrierMode`) every write is sent with the session
+     * captured for its stamp, through this sender; a test installs [sessionRpcForTest]. Base mode
+     * (composeApp) sends through [remote] exactly as before.
+     */
+    internal var sessionRpcForTest: SessionBoundRpc? = null
+    private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
+
+    /** W4 test hold point: called with "beforeCapture" just before a barrier-mode capture. Null in production. */
+    internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
+
     @Volatile
     var isSyncingFromRemote: Boolean = false
 
@@ -153,21 +184,42 @@ object TrackingSourceSettingsSyncService {
     @Volatile
     private var preSyncSelection: Pair<Int, TrackingSourceSelection>? = null
 
-    fun snapshotSelectionBeforePlatformApply(profileId: Int) {
+    /**
+     * W4 (10.4 path (i), r5-2): the snapshot is recorded inside a section on a stamp taken here, and
+     * that stamp is returned with it; `runOrderedProfileSync` keeps the value and hands it to
+     * [restoreSelectionAfterFailedPull]. Barrier mode: null when the section is refused (not Open).
+     * Base mode: never null (the stamp is not decided on).
+     */
+    fun snapshotSelectionBeforePlatformApply(profileId: Int): StampedSelectionSnapshot? {
+        val stamp = IdentityGate.stamp()
+        val recorded = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSelectionSnapshot") { _ ->
         TrackingSettingsRepository.ensureLoaded()
         preSyncSelection = profileId to currentSelection()
+        }
+        logSettingsSectionRefused("tracking snapshot", profileId, recorded)
+        if (recorded !is CommitResult.Committed || stamp == null) return null
+        return StampedSelectionSnapshot(profileId = profileId, stamp = stamp)
     }
 
-    fun restoreSelectionAfterFailedPull(profileId: Int) {
-        val snapshot = preSyncSelection?.takeIf { it.first == profileId } ?: return
+    /**
+     * W4 (10.4 path (i), r5-2): runs in a section on [stamped]'s own stamp, so a restore for one
+     * identity never writes another's selection. Refused: nothing is restored. Null: nothing.
+     */
+    fun restoreSelectionAfterFailedPull(stamped: StampedSelectionSnapshot?) {
+        stamped ?: return
+        val profileId = stamped.profileId
+        val restored = IdentityGate.commitBound(stamped.stamp, CommitKind.LocalWrite, "trackingSelectionRestore") { _ ->
+        val snapshot = preSyncSelection?.takeIf { it.first == profileId } ?: return@commitBound
         preSyncSelection = null
         // A user edit made since the snapshot is newer truth than the snapshot — never restore
         // over it (the pull's local-wins path owns pushing it on the retry).
         val hasUnreconciledEdit =
             TraktSettingsRepository.userTrackingEditCount(profileId) != (editCountsReconciled[profileId] ?: 0)
-        if (hasUnreconciledEdit) return
+        if (hasUnreconciledEdit) return@commitBound
         applyRemoteSelection(snapshot.second)
         log.i { "restoreSelectionAfterFailedPull — restored pre-sync tracking selection after failed shared pull" }
+        }
+        logSettingsSectionRefused("tracking restore", profileId, restored)
     }
 
     // Per-profile user-edit counts that a completed pull has reconciled with the server (pushed,
@@ -196,6 +248,13 @@ object TrackingSourceSettingsSyncService {
 
     suspend fun pullFromServer(profileId: Int) {
         val pullToken = currentSettingsPullToken(profileId) ?: return
+        // W4 (10.4 path (i)): the stamp every section of this pull decides on, taken at its entry,
+        // before the request (the request itself stays on the library client). Barrier mode: null
+        // unless Open, and it must name the pull's (account, slot); base mode: always.
+        val pullStamp = IdentityGate.stamp()?.takeIf { settingsStampNames(it, pullToken) } ?: run {
+            log.i { "[SettingsSync] tracking source pull refused slot=$profileId reason=notOpen" }
+            return
+        }
         TrackingSettingsRepository.ensureLoaded()
         val localSelection = currentSelection()
         // A fetch failure propagates so runOrderedProfileSync records this step as failed and the
@@ -209,6 +268,52 @@ object TrackingSourceSettingsSyncService {
             log.i { "pullFromServer — pull token changed mid-fetch; abandoning" }
             return
         }
+        // W4 (10.4 path (i)): the response is applied in ONE section on the pull's stamp, with its
+        // bookkeeping. A push it decides on carries the selection captured in that section, so it
+        // keeps the pull's stamp (10.4's exception) and runs after the section.
+        val applied = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "trackingSourcePullApply") { _ ->
+            applyPulledSelection(profileId, pullToken, remoteJson, localSelection)
+        }
+        logSettingsSectionRefused("tracking source apply", profileId, applied)
+        val owed = (applied as? CommitResult.Committed)?.value ?: return
+        val pushed = pushToRemote(pullToken, owed.selection, pullStamp)
+        if (owed.settleAfterPush) {
+            val settled = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "trackingSourceSeedResult") { _ ->
+            markInitialPullComplete(pullToken)
+            if (pushed) reconcileEditCount(pullToken.profileId, owed.reconcileCount)
+            }
+            logSettingsSectionRefused("tracking source seed result", profileId, settled)
+            if (!pushed) error(owed.failure)
+            return
+        }
+        if (!pushed) {
+            error(owed.failure)
+        }
+        val reconciled = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "trackingSourcePushResult") { _ ->
+            reconcileEditCount(pullToken.profileId, owed.reconcileCount)
+        }
+        logSettingsSectionRefused("tracking source push result", profileId, reconciled)
+    }
+
+    /**
+     * W4 (10.4 path (i)): a push the pull's apply decided on, with the bookkeeping that follows it
+     * (moved whole from the base's branches): the seed settles after its push, the edit pushes
+     * reconcile [reconcileCount] after a success, and a failure fails the step with [failure].
+     */
+    private class PullPush(
+        val selection: TrackingSourceSelection,
+        val reconcileCount: Int,
+        val settleAfterPush: Boolean,
+        val failure: String,
+    )
+
+    /** The pull's apply, moved whole into its section (W4, 10.4 path (i)); the push it owes, if any. */
+    private fun applyPulledSelection(
+        profileId: Int,
+        pullToken: SettingsPullToken,
+        remoteJson: JsonObject?,
+        localSelection: TrackingSourceSelection,
+    ): PullPush? {
         cachedSharedSettings = CachedSharedSettings(
             token = pullToken,
             settingsJson = remoteJson ?: buildJsonObject { },
@@ -223,11 +328,7 @@ object TrackingSourceSettingsSyncService {
             // then pushed but left dirty (harmlessly re-pushed later) instead of the reverse,
             // where it would be falsely reconciled and lost. Same rule at every push site.
             val seedCount = TraktSettingsRepository.userTrackingEditCount(profileId)
-            val seeded = pushToRemote(pullToken, currentSelection())
-            markInitialPullComplete(pullToken)
-            if (seeded) reconcileEditCount(pullToken.profileId, seedCount)
-            if (!seeded) error("seeding the shared tracking source namespace failed")
-            return
+            return PullPush(currentSelection(), seedCount, settleAfterPush = true, failure = "seeding the shared tracking source namespace failed")
         }
 
         // A *user* edit the server has not seen wins over the remote value: the profile's live
@@ -254,11 +355,7 @@ object TrackingSourceSettingsSyncService {
                 ?: owedPush?.selection
                 ?: currentSelection()
             applyRemoteSelection(editSelection)
-            if (!pushToRemote(pullToken, editSelection)) {
-                error("pushing the raced local tracking source edit failed")
-            }
-            reconcileEditCount(pullToken.profileId, liveCount)
-            return
+            return PullPush(editSelection, liveCount, settleAfterPush = false, failure = "pushing the raced local tracking source edit failed")
         }
 
         // Decode AFTER the local-edit check above: a local edit must be able to push (and thereby
@@ -280,13 +377,15 @@ object TrackingSourceSettingsSyncService {
             log.i { "pullFromServer — local tracking source edit raced the remote apply; restoring and pushing" }
             val editSelection = postApplyEdit?.selection ?: currentSelection()
             applyRemoteSelection(editSelection)
-            if (!pushToRemote(pullToken, editSelection)) {
-                error("pushing the tracking source edit that raced the remote apply failed")
-            }
-            reconcileEditCount(pullToken.profileId, postApplyEdit?.count ?: 0)
-            return
+            return PullPush(
+                editSelection,
+                postApplyEdit?.count ?: 0,
+                settleAfterPush = false,
+                failure = "pushing the tracking source edit that raced the remote apply failed",
+            )
         }
         reconcileEditCount(pullToken.profileId, liveCount)
+        return null
     }
 
     @OptIn(FlowPreview::class)
@@ -316,6 +415,14 @@ object TrackingSourceSettingsSyncService {
                         return@collect
                     }
                     if (isSyncingFromRemote) return@collect
+                    // W4 (10.4, a fresh-stamp push): stamped when it runs, and it must name this
+                    // token's (account, slot): the owed `failedPush` is sent only for its identity
+                    // and otherwise stays owed. The payload is read inside that stamp's section.
+                    val stamp = IdentityGate.stamp()?.takeIf { settingsStampNames(it, token) } ?: run {
+                        log.i { "[SettingsSync] tracking source push refused slot=${token.profileId} reason=notOpen" }
+                        return@collect
+                    }
+                    val built = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourceObserverBuild") { _ ->
                     // Provenance gate: only an unreconciled user edit or an owed failed push may
                     // publish. Every other emission — a remote apply's echo, or the ProfileSettings
                     // step transiently applying a stale platform blob while a shared pull is still
@@ -326,7 +433,7 @@ object TrackingSourceSettingsSyncService {
                     // edit landing after this read stays dirty and re-emits its own push.
                     val edit = TraktSettingsRepository.lastUserTrackingEdit(token.profileId)
                     val hasUnreconciledEdit = (edit?.count ?: 0) != (editCountsReconciled[token.profileId] ?: 0)
-                    if (owed == null && !hasUnreconciledEdit) return@collect
+                    if (owed == null && !hasUnreconciledEdit) return@commitBound null
                     // The payload is the edit AS THE USER MADE IT (or the owed push), never the
                     // raw emission — a stale platform reload can be the latest emission while the
                     // user's edit is what is actually owed. Restore it locally too, in case that
@@ -340,10 +447,17 @@ object TrackingSourceSettingsSyncService {
                         // Already what the server holds — reconcile without a redundant push.
                         reconcileEditCount(token.profileId, pushCount)
                         if (failedPush?.token == token) failedPush = null
-                        return@collect
+                        return@commitBound null
                     }
-                    if (pushToRemote(token, payload)) {
+                    payload to pushCount
+                    }
+                    logSettingsSectionRefused("tracking source push build", token.profileId, built)
+                    val (payload, pushCount) = (built as? CommitResult.Committed)?.value ?: return@collect
+                    if (pushToRemote(token, payload, stamp)) {
+                        val reconciled = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourceObserverResult") { _ ->
                         reconcileEditCount(token.profileId, pushCount)
+                        }
+                        logSettingsSectionRefused("tracking source push result", token.profileId, reconciled)
                     }
                 }
         }
@@ -359,8 +473,15 @@ object TrackingSourceSettingsSyncService {
         preSyncSelection = null
     }
 
-    private suspend fun pushToRemote(token: SettingsPullToken, selection: TrackingSourceSelection): Boolean =
+    /**
+     * W4 (10.4 path (ii)): every step on [stamp] (the caller chose it by the stamp rule): the
+     * payload is built in the export section, sent with the session captured for the stamp, and
+     * the result bookkeeping (success or the owed `failedPush`) is done in a section on it. A
+     * refused section is a failed send; a refused failure section records nothing.
+     */
+    private suspend fun pushToRemote(token: SettingsPullToken, selection: TrackingSourceSelection, stamp: WorkStamp): Boolean =
         runCatching {
+            val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "trackingSourcePushExport") { _ ->
             val jsonElement = mergedSharedPayloadJson(token, selection)
 
             val params = buildJsonObject {
@@ -369,17 +490,37 @@ object TrackingSourceSettingsSyncService {
                 put("p_settings_json", jsonElement)
                 putSyncOriginClientId()
             }
-            remote.push(params)
+                jsonElement to params
+            }
+            logSettingsSectionRefused("tracking source push export", token.profileId, export)
+            val (jsonElement, params) = (export as? CommitResult.Committed)?.value
+                ?: throw SettingsPushNotSent("export refused")
+            sendBoundSettingsPush(
+                stamp = stamp,
+                rpc = SessionRpc.PushProfileSettingsBlob,
+                params = params,
+                slot = token.profileId,
+                sender = sessionRpc,
+                beforeCapture = gatePauseForTest?.let { pause -> { pause("beforeCapture") } },
+                libraryPush = { remote.push(it) },
+            )
+            val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourcePushResult") { _ ->
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             if (failedPush?.token == token) failedPush = null
             log.d { "pushToRemote — success" }
+            }
+            logSettingsSectionRefused("tracking source push result", token.profileId, result)
+            if (result !is CommitResult.Committed) throw SettingsPushNotSent("result refused")
         }.fold(
             onSuccess = { true },
             onFailure = { e ->
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                val failed = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourcePushFailed") { _ ->
                 // Keep the selection owed: the next pull retries it (local-wins branch), and any
                 // later emission bypasses the echo skip while this is set.
                 failedPush = FailedPush(token, selection)
+                }
+                logSettingsSectionRefused("tracking source push failure", token.profileId, failed)
                 log.e(e) { "pushToRemote — FAILED" }
                 false
             },
