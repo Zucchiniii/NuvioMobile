@@ -716,4 +716,44 @@ class ProfileSettingsSyncIdentityTest {
         afterDebounce()
         assertEquals(listOf("push own p$slot $a1 comments=false mdblistKey=-"), transport.sent)
     }
+
+    /**
+     * Review C2 r4, part B, finding 1: A's observer records A's gated edit, finds A settled on its
+     * recheck, and is held before its retry; B becomes active and B's pull applies its remote blob,
+     * installing B's echo marker; A's retry then runs. It must not clear B's marker: B's apply echo
+     * is suppressed once (nothing sent), and B's next edit pushes. Break: assign the retry's
+     * remaining marker unconditionally.
+     */
+    @Test
+    fun anOlderIdentitysDeferredRetryNeverClearsTheCurrentIdentitysEchoMarker() = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        val atGate = CompletableDeferred<Unit>()
+        val releaseGate = CompletableDeferred<Unit>()
+        val atRetry = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Unit>()
+        ProfileSettingsSync.gatePauseForTest = { at ->
+            when {
+                at == "beforePending" && !atGate.isCompleted -> { atGate.complete(Unit); releaseGate.await() }
+                at == "beforeRecheckRetry" && !atRetry.isCompleted -> { atRetry.complete(Unit); releaseRetry.await() }
+            }
+        }
+        observing()
+        TraktCommentsSettings.setEnabled(false) // A's edit
+        atGate.await() // A's observer read the gate closed; nothing is recorded yet
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles (provably empty) with nothing owed yet")
+        releaseGate.complete(Unit)
+        atRetry.await() // A's debt is recorded and A's recheck found A settled; its retry has not run
+        assertTrue(owedTo(userA) != null, "A's gated edit is owed")
+        openAs(userB, serial = 2)
+        remote.blobs[SyncPlatformProvider.platform] = blob(comments = true)
+        assertTrue(ProfileSettingsSync.pull(slot), "B's remote blob applies and installs B's echo marker")
+        assertTrue(comments())
+        releaseRetry.complete(Unit) // A's retry: spends A's debt, cannot run for A
+        afterDebounce() // B's apply echo
+        assertEquals(emptyList(), transport.sent, "B's echo is suppressed once")
+        eventually("A's debt owed again") { owedTo(userA) != null }
+        TraktCommentsSettings.setEnabled(false) // B's edit
+        afterDebounce()
+        assertEquals(listOf("push own p$slot $b2 comments=false mdblistKey=-"), transport.sent, "the marker was spent on the echo")
+    }
 }

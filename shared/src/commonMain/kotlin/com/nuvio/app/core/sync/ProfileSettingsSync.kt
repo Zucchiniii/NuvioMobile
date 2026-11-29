@@ -122,8 +122,9 @@ object ProfileSettingsSync {
     internal var sessionRpcForTest: SessionBoundRpc? = null
 
     /**
-     * W4 test hook (spec 10.9): a pause at a named point. "beforePending", "afterPending" and
-     * "afterRecheck" are in the observer's gated branch (T5); "beforeCapture" is a bound write
+     * W4 test hook (spec 10.9): a pause at a named point. "beforePending", "afterPending",
+     * "afterRecheck" and "beforeRecheckRetry" (a settled recheck, before its retry) are in the
+     * observer's gated branch (T5; review C2 r4, part B, finding 1); "beforeCapture" is a bound write
      * after its export section, before its capture (T2, LegacySeedHandOffTest). Null in production.
      */
     internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
@@ -184,6 +185,32 @@ object ProfileSettingsSync {
     /** W4 (10.4): the recorded signature, if it was recorded for [token]. */
     private fun KeyedSignature?.valueFor(token: SettingsPullToken): String? =
         this?.takeIf { it.token == token }?.signature
+
+    // W4 (review C2 r4, part B, finding 1): every write of [skipNextPushSignature] holds this lock
+    // (a leaf: nothing is taken under it), so a read-decide-write in [withMarkerFor] is one step
+    // that no install can interleave.
+    private val markerLock = SynchronizedObject()
+
+    private fun setMarker(value: KeyedSignature?) {
+        synchronized(markerLock) { skipNextPushSignature = value }
+    }
+
+    /**
+     * W4 (review C2 r4, part B, finding 1): [token]'s marker read, decided on ([decide] returns the
+     * remaining marker and its result), and the remainder written, as one step under [markerLock].
+     * Barrier mode: the remainder is written only while the marker held is [token]'s (or none), so
+     * an older identity's emission or deferred retry never clears the marker a newer identity's
+     * apply installed. Base mode: written whatever was held, as the base wrote its one marker.
+     */
+    private inline fun <T> withMarkerFor(token: SettingsPullToken, decide: (marker: String?) -> Pair<String?, T>): T =
+        synchronized(markerLock) {
+            val held = skipNextPushSignature
+            val (remaining, value) = decide(held.valueFor(token))
+            if (!IdentityGate.barrierMode || held == null || held.token == token) {
+                skipNextPushSignature = remaining?.let { KeyedSignature(token, it) }
+            }
+            value
+        }
 
     /** W4 (10.4): barrier mode, whether [stamp] names [token]'s (account, slot). Base mode: always. */
     private fun stampMatches(stamp: WorkStamp, token: SettingsPullToken): Boolean =
@@ -302,14 +329,14 @@ object ProfileSettingsSync {
         // spent; with none, nothing moves (the base's no-pending case), and another identity's debt
         // stays owed to it. Spent, it is in flight until its push reports ([reportDeferredPush]).
         // Base mode (review C2 r4, part B, finding 2): the base's single slot, spent by any settle.
-        val ticket = pushDebtStore.consume(token)
-        val decision = gatedPushDecision(
-            pending = ticket?.signature,
-            marker = skipNextPushSignature.valueFor(token),
-            signature = currentObservedStateSignature(),
-        )
-        if (ticket == null) return
-        skipNextPushSignature = decision.remainingMarker?.let { KeyedSignature(token, it) }
+        val ticket = pushDebtStore.consume(token) ?: return
+        val signature = currentObservedStateSignature()
+        // Review C2 r4, part B, finding 1: tested and expired in one step, and (barrier mode) only
+        // while the marker is still this identity's.
+        val decision = withMarkerFor(token) { marker ->
+            gatedPushDecision(pending = ticket.signature, marker = marker, signature = signature)
+                .let { it.remainingMarker to it }
+        }
         if (!decision.shouldPush) {
             // The marker matched: the server already holds this state, so nothing is owed
             // (gatedPushDecision's remainingPending is always null once tested).
@@ -408,7 +435,7 @@ object ProfileSettingsSync {
     fun clearAccountState() {
         observeJob?.cancel()
         observeJob = null
-        skipNextPushSignature = null
+        setMarker(null)
         completedInitialPull = null
         // The wipe clears both stores: nothing is owed in either mode (each is the base's clear).
         perIdentityDebt.clearAll()
@@ -434,7 +461,7 @@ object ProfileSettingsSync {
     fun onProfileChanged() {
         if (observeJob?.isActive != true) return
         // W4 (10.4): armed for the identity active now; with none signed in nothing can push.
-        skipNextPushSignature = currentSettingsPullToken()?.let { KeyedSignature(it, currentObservedStateSignature()) }
+        setMarker(currentSettingsPullToken()?.let { KeyedSignature(it, currentObservedStateSignature()) })
         ProviderCredentialSync.onProfileChanged()
     }
 
@@ -464,7 +491,7 @@ object ProfileSettingsSync {
             // round 6). Dropping it on identity change is free — the old echo emission would
             // compute the new profile's signature and never match it anyway.
             if (lastPullToken != pullToken) {
-                skipNextPushSignature = null
+                setMarker(null)
                 lastPullToken = pullToken
             }
             isServerSyncInFlight = true
@@ -534,7 +561,7 @@ object ProfileSettingsSync {
                         log.w { "pull(profileId=$profileId) — remote blob has no features object; preserving local" }
                         return false
                     }
-                    skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
+                    setMarker(KeyedSignature(pullToken, currentObservedStateSignature()))
                 } finally {
                     isApplyingRemoteBlob = false
                 }
@@ -591,7 +618,7 @@ object ProfileSettingsSync {
                         log.w { "pull(profileId=$profileId) — legacy '$legacyPlatform' blob has no features object; skipping" }
                         false
                     } else {
-                        skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
+                        setMarker(KeyedSignature(pullToken, currentObservedStateSignature()))
                         true
                     }
                 } finally {
@@ -745,6 +772,7 @@ object ProfileSettingsSync {
                         // below — the settling pull can still hold `isServerSyncInFlight`, whose
                         // bailout would drop the pending this branch just recorded (round 7).
                         if (hasCompletedInitialPull(token)) {
+                            gatePauseForTest?.invoke("beforeRecheckRetry")
                             maybeRetryGatedPush(token)
                         } else {
                             log.d { "push — deferred until initial settings pull settles for profile ${token.profileId}" }
@@ -763,9 +791,9 @@ object ProfileSettingsSync {
                     // `distinctUntilChanged` means no echo emission ever arrives to consume it, so
                     // a later S -> T pushes and the T -> S that follows is mistaken for the stale
                     // echo and never pushed, leaving the server at T for good.
-                    val skipDecision = consumeSettingsSkipMarker(skipNextPushSignature.valueFor(token), signature)
-                    skipNextPushSignature = skipDecision.remainingMarker?.let { KeyedSignature(token, it) }
-                    if (skipDecision.skipPush) return@collect
+                    // Review C2 r4, part B, finding 1: one step, and (barrier mode) only while it is this identity's.
+                    val skipPush = withMarkerFor(token) { marker -> consumeSettingsSkipMarker(marker, signature).let { it.remainingMarker to it.skipPush } }
+                    if (skipPush) return@collect
                     pushCurrentProfileToRemote()
                 }
         }
