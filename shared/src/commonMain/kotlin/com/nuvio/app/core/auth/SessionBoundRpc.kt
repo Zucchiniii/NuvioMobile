@@ -18,11 +18,12 @@ import com.nuvio.app.features.addons.httpRequestRaw
 import io.github.jan.supabase.BuildConfig
 import io.github.jan.supabase.OSInformation
 import io.github.jan.supabase.annotations.SupabaseInternal
+import io.github.jan.supabase.supabaseJson
 import io.ktor.util.date.GMTDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -89,7 +90,16 @@ internal sealed interface PushOutcome {
      * (`post(…, classifyErrors = true)`) and only for a response ([PushFailure.Rejected] or
      * [PushFailure.Status]); null otherwise, so the add-on push's outcomes are unchanged.
      */
-    data class Failed(val failure: PushFailure, val error: RpcErrorBody? = null) : PushOutcome
+    data class Failed(
+        val failure: PushFailure,
+        val error: RpcErrorBody? = null,
+        /**
+         * Review r4 part C, finding 5: whether the call opted in (`classifyErrors = true`). A failure
+         * with no response (transport, timeout) is classified only when this is true, so a call that
+         * did not opt in (the add-on push) is never classified, whatever the failure.
+         */
+        val classified: Boolean = false,
+    ) : PushOutcome
 }
 
 /**
@@ -109,31 +119,70 @@ internal class RpcErrorBody(val code: String?, val message: String?, val hint: S
     override fun toString(): String = "RpcErrorBody(code=$code)"
 
     internal companion object {
+        /**
+         * Review r4 part C, finding 4: decodes [body] EXACTLY as the library's
+         * `PostgrestImpl.parseErrorResponse` (postgrest-kt 3.4.1) does before it builds a
+         * `PostgrestRestException`: `supabaseJson.decodeFromString(PostgrestErrorResponse.serializer(), body)`
+         * (the same Json instance; [LibraryErrorResponse] is a field-for-field copy of the library's
+         * internal `PostgrestErrorResponse`: `message` a required string, `hint`/`code` optional
+         * strings, `details` any optional JSON), and on a `SerializationException` (not JSON, an
+         * empty body, a missing `message`, a field of the wrong type, an array) the library's
+         * fallback, `PostgrestErrorResponse("Unknown error")` with no other field. Partial JSON is
+         * never read field by field, so a body the library rejects can never be classified on a
+         * hint or details it would not have carried. Any other decoding failure (the library would
+         * throw out of its parser) gives the same fallback: classified [SessionErrorKind.Other].
+         */
+        @OptIn(SupabaseInternal::class) // supabaseJson: the Json instance the library decodes with
         fun parse(body: String): RpcErrorBody {
-            val json = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject
-                ?: return RpcErrorBody(null, null, null, null)
-            fun field(name: String): String? = when (val value = json[name]) {
-                null, JsonNull -> null
+            val decoded = try {
+                supabaseJson.decodeFromString(LibraryErrorResponse.serializer(), body)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
+            } ?: return RpcErrorBody(code = null, message = LIBRARY_FALLBACK_MESSAGE, hint = null, details = null)
+            val details = when (val value = decoded.details) {
+                null -> null
                 is JsonPrimitive -> value.content
                 else -> value.toString()
             }
-            return RpcErrorBody(code = field("code"), message = field("message"), hint = field("hint"), details = field("details"))
+            return RpcErrorBody(code = decoded.code, message = decoded.message, hint = decoded.hint, details = details)
         }
+
+        /** The message the library gives an error body it cannot decode (PostgrestImpl.parseErrorResponse). */
+        internal const val LIBRARY_FALLBACK_MESSAGE = "Unknown error"
     }
 }
+
+/**
+ * Review r4 part C, finding 4: a field-for-field copy of postgrest-kt 3.4.1's internal
+ * `io.github.jan.supabase.postgrest.PostgrestErrorResponse` (read from the jar's bytecode: the
+ * serial descriptor lists `message`, `hint`, `details`, `code` in that order; the constructor
+ * defaults the last three to null, so only `message` is required). The library class is internal,
+ * so [RpcErrorBody.parse] decodes into this copy with the library's own Json instance;
+ * SessionBoundRpcErrorKindTest feeds the same bodies through the library and pins equality.
+ */
+@Serializable
+internal data class LibraryErrorResponse(
+    val message: String,
+    val hint: String? = null,
+    val details: JsonElement? = null,
+    val code: String? = null,
+)
 
 /**
  * W4 (10.3, revision 36): the session-error kind of a raw outcome, by the rule
  * `Throwable.sessionErrorKind()` applies to the library's exception for the same response.
  * - [PushOutcome.Delivered]: null (no failure).
- * - A failure with no response (transport, timeout): [SessionErrorKind.Other].
+ * - A failure with no response (transport, timeout) from a classifying call: [SessionErrorKind.Other].
  * - A response failure from a classifying call: the kind of its error body's text.
- * - A response failure from a call that did not opt in (the add-on push): null, never classified.
+ * - Any failure from a call that did not opt in (the add-on push): null, never classified
+ *   (review r4 part C, finding 5: transport failures and timeouts included).
  */
 internal fun sessionErrorKindOf(outcome: PushOutcome): SessionErrorKind? = when (outcome) {
     is PushOutcome.Delivered -> null
     is PushOutcome.Failed -> when (outcome.failure) {
-        is PushFailure.Transport, PushFailure.TimedOut -> SessionErrorKind.Other
+        is PushFailure.Transport, PushFailure.TimedOut -> if (outcome.classified) SessionErrorKind.Other else null
         is PushFailure.Rejected, is PushFailure.Status -> outcome.error?.let { sessionErrorKindOfText(it.text) }
     }
 }
@@ -241,11 +290,11 @@ internal class SessionBoundRpc(
         } catch (error: Throwable) {
             val type = error::class.simpleName ?: "Throwable"
             log.w { "$tag push failed transport=$type" }
-            return PushOutcome.Failed(PushFailure.Transport(type))
+            return PushOutcome.Failed(PushFailure.Transport(type), classified = classifyErrors)
         }
         if (response == null) {
             log.w { "$tag push failed timeout ms=$timeoutMs" }
-            return PushOutcome.Failed(PushFailure.TimedOut)
+            return PushOutcome.Failed(PushFailure.TimedOut, classified = classifyErrors)
         }
         val status = response.status
         val retryAfter = response.headers.entries.firstOrNull { it.key.equals(RETRY_AFTER, ignoreCase = true) }?.value
@@ -258,12 +307,12 @@ internal class SessionBoundRpc(
             }
             401, 403 -> {
                 log.w { "$tag push rejected status=$status" }
-                PushOutcome.Failed(PushFailure.Rejected(status), errorBody(classifyErrors, response))
+                PushOutcome.Failed(PushFailure.Rejected(status), errorBody(classifyErrors, response), classifyErrors)
             }
             else -> {
                 val length = response.bodyBytes.size
                 log.w { "$tag push failed status=$status bodyLength=$length" }
-                PushOutcome.Failed(PushFailure.Status(status, length), errorBody(classifyErrors, response))
+                PushOutcome.Failed(PushFailure.Status(status, length), errorBody(classifyErrors, response), classifyErrors)
             }
         }
     }

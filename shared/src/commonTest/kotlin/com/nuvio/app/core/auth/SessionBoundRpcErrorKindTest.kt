@@ -23,6 +23,7 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.ktor.utils.io.errors.IOException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -49,6 +50,8 @@ class SessionBoundRpcErrorKindTest {
     private sealed interface Reply {
         data class Respond(val status: Int, val body: String, val headers: Map<String, String> = emptyMap()) : Reply
         data object Throw : Reply
+        /** The raw transport never answers (the raw path's timeout); the library is not asked. */
+        data object Hang : Reply
     }
 
     private var reply: Reply = Reply.Respond(204, "")
@@ -67,7 +70,7 @@ class SessionBoundRpcErrorKindTest {
                     status = HttpStatusCode.fromValue(r.status),
                     headers = headersOf(*(r.headers + ("Content-Type" to "application/json")).map { (k, v) -> k to listOf(v) }.toTypedArray()),
                 )
-                Reply.Throw -> throw IOException("scripted transport failure")
+                Reply.Throw, Reply.Hang -> throw IOException("scripted transport failure")
             }
         }
         library = SupabaseProvider.buildClient(BACKEND, KEY, libraryCooldown, engine) {
@@ -95,6 +98,7 @@ class SessionBoundRpcErrorKindTest {
         when (val r = reply) {
             is Reply.Respond -> RawHttpResponse(r.status, "", url, r.body, r.headers.mapKeys { it.key.lowercase() })
             Reply.Throw -> throw IOException("scripted transport failure")
+            Reply.Hang -> awaitCancellation()
         }
     }
 
@@ -184,6 +188,108 @@ class SessionBoundRpcErrorKindTest {
         assertNull(sessionErrorKindOf(rpc().post(capture, SessionRpc.PushHomeCatalogSettings, params)))
         reply = Reply.Respond(204, "")
         assertNull(sessionErrorKindOf(rpc().post(capture, SessionRpc.PushHomeCatalogSettings, params, classifyErrors = true)), "delivered")
+    }
+
+    /**
+     * Review r4 part C, finding 4: the raw path decodes an error body exactly as the library's
+     * `PostgrestImpl.parseErrorResponse` does (the library's own serializer and Json; on a
+     * SerializationException the "Unknown error" fallback with no other field), so partial or
+     * malformed bodies are classified as the library classifies them. A wrong DeletedAccount here
+     * signs a person out and wipes their data.
+     *
+     * Deliberate break: decode field by field again (accept a body without `message`) → the
+     * hint-only and details-only rows give DeletedAccount on the raw path and fail.
+     */
+    @Test
+    fun malformedAndPartialErrorBodiesGetTheLibrarysKindOnTheRawPath() = runTest {
+        val rows = listOf(
+            Triple("500 hint only", Reply.Respond(500, """{"hint":"user deleted"}"""), SessionErrorKind.Other),
+            Triple("500 details only", Reply.Respond(500, """{"details":"user not found"}"""), SessionErrorKind.Other),
+            Triple("500 code and hint, no message", Reply.Respond(500, """{"code":"P0001","hint":"user does not exist"}"""), SessionErrorKind.Other),
+            Triple("500 message of the wrong type", Reply.Respond(500, """{"message":{"text":"x"},"hint":"user deleted"}"""), SessionErrorKind.Other),
+            Triple("500 message null", Reply.Respond(500, """{"message":null,"hint":"user deleted"}"""), SessionErrorKind.Other),
+            Triple("500 a JSON array", Reply.Respond(500, """[{"message":"user deleted"}]"""), SessionErrorKind.Other),
+            Triple("500 a JSON string", Reply.Respond(500, "\"user deleted\""), SessionErrorKind.Other),
+            Triple("500 empty body", Reply.Respond(500, ""), SessionErrorKind.Other),
+            Triple("500 not JSON", Reply.Respond(500, "user not found"), SessionErrorKind.Other),
+            Triple("500 hint of the wrong type", Reply.Respond(500, """{"message":"user deleted","hint":5}"""), SessionErrorKind.Other),
+            Triple("500 code of the wrong type", Reply.Respond(500, """{"message":"user deleted","code":{"a":1}}"""), SessionErrorKind.Other),
+            Triple("500 marker in an unknown field", Reply.Respond(500, """{"message":"x","extra":"user deleted"}"""), SessionErrorKind.Other),
+            Triple("500 truncated JSON", Reply.Respond(500, """{"message":"User does not exist","hint":"""), SessionErrorKind.Other),
+            Triple(
+                "400 well-formed deleted account",
+                Reply.Respond(400, """{"code":"P0001","details":null,"hint":null,"message":"User does not exist"}"""),
+                SessionErrorKind.DeletedAccount,
+            ),
+            Triple(
+                "500 well-formed, marker in hint",
+                Reply.Respond(500, """{"code":"P0001","details":null,"hint":"user deleted","message":"boom"}"""),
+                SessionErrorKind.DeletedAccount,
+            ),
+            Triple(
+                "401 expired JWT",
+                Reply.Respond(401, """{"code":"PGRST301","details":null,"hint":null,"message":"JWT expired"}"""),
+                SessionErrorKind.JwtExpired,
+            ),
+        )
+        rows.forEach { (row, body, expected) ->
+            reply = body
+            assertSameKind(expected, row)
+        }
+    }
+
+    /**
+     * The one known divergence, kept conservative on purpose: the library's exception text also
+     * carries the request's URL and headers, and the header name `User-Agent` supplies "user", so a
+     * message with only "not found" / "deleted" / "does not exist" (no "user" of its own) is
+     * DeletedAccount on the library path. The raw path classifies only the decoded body fields
+     * and gives Other. A raw-path DeletedAccount needs "user" in the body itself.
+     */
+    @Test
+    fun aMarkerCompletedOnlyByTheLibrarysHeaderTextIsOtherOnTheRawPath() = runTest {
+        reply = Reply.Respond(500, """{"code":"P0001","details":null,"hint":null,"message":"Not found"}""")
+        SessionRpc.entries.forEach { rpcName ->
+            val (library, raw) = kinds(rpcName)
+            assertEquals(SessionErrorKind.DeletedAccount, library, "library ($rpcName): \"user\" from the User-Agent header name")
+            assertEquals(SessionErrorKind.Other, raw, "raw ($rpcName): classified on the body alone")
+        }
+    }
+
+    /** The fallback the raw path records for a body the library cannot decode is the library's own. */
+    @Test
+    fun anUndecodableBodyKeepsOnlyTheLibrarysFallbackMessage() = runTest {
+        reply = Reply.Respond(500, """{"hint":"user deleted","details":"x"}""")
+        val outcome = assertIs<PushOutcome.Failed>(rpc().post(capture, SessionRpc.PushProviderCredentials, params, classifyErrors = true))
+        assertEquals(RpcErrorBody(code = null, message = "Unknown error", hint = null, details = null), outcome.error)
+    }
+
+    /**
+     * Review r4 part C, finding 5: a call that did not opt in is never classified, whatever the
+     * failure: a transport failure and a timeout give null for the add-on overload and for a
+     * general call with `classifyErrors = false`, and Other only for a call that opted in.
+     *
+     * Deliberate break: classify transport failures and timeouts without the opt-in check → the
+     * unclassified rows fail.
+     */
+    @Test
+    fun transportFailuresAndTimeoutsAreClassifiedOnlyForACallThatOptedIn() = runTest {
+        val items = listOf(AddonPushItem(url = "https://addon.test/manifest.json", name = "One", enabled = true, sortOrder = 0))
+        listOf(Reply.Throw to "transport failure", Reply.Hang to "timeout").forEach { (r, row) ->
+            reply = r
+            val addon = assertIs<PushOutcome.Failed>(rpc().post(capture, SLOT, items), row)
+            assertEquals(if (r == Reply.Hang) PushFailure.TimedOut else PushFailure.Transport("IOException"), addon.failure, row)
+            assertNull(sessionErrorKindOf(addon), "$row: add-on push")
+            assertNull(sessionErrorKindOf(rpc().post(capture, SessionRpc.PushHomeCatalogSettings, params)), "$row: general call, no opt-in")
+            assertNull(
+                sessionErrorKindOf(rpc().post(capture, SessionRpc.PushHomeCatalogSettings, params, classifyErrors = false)),
+                "$row: general call, classifyErrors = false",
+            )
+            assertEquals(
+                SessionErrorKind.Other,
+                sessionErrorKindOf(rpc().post(capture, SessionRpc.PushHomeCatalogSettings, params, classifyErrors = true)),
+                "$row: opted in",
+            )
+        }
     }
 
     @Test
