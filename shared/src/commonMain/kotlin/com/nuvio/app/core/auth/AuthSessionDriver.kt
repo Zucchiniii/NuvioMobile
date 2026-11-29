@@ -235,7 +235,8 @@ internal class AuthSessionDriver(
             val account = state.live as? Account ?: return null
             val fed = (lastFed as? SessionStatus.Authenticated)?.session
             val expiresAt = fed?.takeIf { it.accessToken == account.accessToken }?.expiresAt
-            return LaneSession(account.accessToken, expiresAt?.toEpochMilliseconds())
+            // W4 (10.3, revision 36): the ticket is the one [currentTicket] returns, read in this lane step.
+            return LaneSession(account.accessToken, expiresAt?.toEpochMilliseconds(), ticket)
         }
 
         suspend fun send(event: AuthEvent): Sent {

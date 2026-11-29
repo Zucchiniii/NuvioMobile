@@ -21,7 +21,10 @@ import io.github.jan.supabase.annotations.SupabaseInternal
 import io.ktor.util.date.GMTDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -53,8 +56,12 @@ internal enum class SessionRpc(val function: String, internal val logTag: String
     val path: String get() = "rpc/$function"
 }
 
-/** The live account session as the auth lane sees it. The token never reaches toString. */
-internal class LaneSession(val accessToken: String, val expiresAtEpochMs: Long?) {
+/**
+ * The live account session as the auth lane sees it. The token never reaches toString. W4 (10.3,
+ * revision 36): [ticket] is the session's [AuthTicket], read in the same lane step as the token
+ * (null only from test lanes).
+ */
+internal class LaneSession(val accessToken: String, val expiresAtEpochMs: Long?, val ticket: AuthTicket? = null) {
     override fun toString(): String = "LaneSession(expiresAtEpochMs=$expiresAtEpochMs)"
 }
 
@@ -64,6 +71,11 @@ internal class PushCapture internal constructor(
     /** The primary REST base (`…/rest/v1/`), never the fallback. */
     internal val restBaseUrl: String,
     internal val apiKey: String,
+    /**
+     * W4 (10.3, revision 36): the captured session's ticket, taken with the token under the auth
+     * lane, so a session error is reported against the session that actually sent the write.
+     */
+    internal val ticket: AuthTicket? = null,
 ) {
     override fun toString(): String = "PushCapture(<redacted>)"
 }
@@ -71,7 +83,59 @@ internal class PushCapture internal constructor(
 internal sealed interface PushOutcome {
     /** A 2xx response; the body is ignored. */
     data class Delivered(val status: Int) : PushOutcome
-    data class Failed(val failure: PushFailure) : PushOutcome
+
+    /**
+     * [error] (W4, 10.3, revision 36) is the error body's fields, kept only by a classifying call
+     * (`post(…, classifyErrors = true)`) and only for a response ([PushFailure.Rejected] or
+     * [PushFailure.Status]); null otherwise, so the add-on push's outcomes are unchanged.
+     */
+    data class Failed(val failure: PushFailure, val error: RpcErrorBody? = null) : PushOutcome
+}
+
+/**
+ * W4 (10.3, revision 36): a failed response's PostgREST error fields, as the library's
+ * `PostgrestRestException` carries them (message, code, hint, details). Each is null when the
+ * body has no such field or is not a JSON object. Never logged: [toString] keeps only the code.
+ */
+internal class RpcErrorBody(val code: String?, val message: String?, val hint: String?, val details: String?) {
+    /** The text [sessionErrorKindOfText] reads: the same fields the library's exception text carries. */
+    internal val text: String get() = listOfNotNull(message, code, hint, details).joinToString(" ")
+
+    override fun equals(other: Any?): Boolean =
+        other is RpcErrorBody && code == other.code && message == other.message && hint == other.hint && details == other.details
+
+    override fun hashCode(): Int = listOf(code, message, hint, details).hashCode()
+
+    override fun toString(): String = "RpcErrorBody(code=$code)"
+
+    internal companion object {
+        fun parse(body: String): RpcErrorBody {
+            val json = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject
+                ?: return RpcErrorBody(null, null, null, null)
+            fun field(name: String): String? = when (val value = json[name]) {
+                null, JsonNull -> null
+                is JsonPrimitive -> value.content
+                else -> value.toString()
+            }
+            return RpcErrorBody(code = field("code"), message = field("message"), hint = field("hint"), details = field("details"))
+        }
+    }
+}
+
+/**
+ * W4 (10.3, revision 36): the session-error kind of a raw outcome, by the rule
+ * `Throwable.sessionErrorKind()` applies to the library's exception for the same response.
+ * - [PushOutcome.Delivered]: null (no failure).
+ * - A failure with no response (transport, timeout): [SessionErrorKind.Other].
+ * - A response failure from a classifying call: the kind of its error body's text.
+ * - A response failure from a call that did not opt in (the add-on push): null, never classified.
+ */
+internal fun sessionErrorKindOf(outcome: PushOutcome): SessionErrorKind? = when (outcome) {
+    is PushOutcome.Delivered -> null
+    is PushOutcome.Failed -> when (outcome.failure) {
+        is PushFailure.Transport, PushFailure.TimedOut -> SessionErrorKind.Other
+        is PushFailure.Rejected, is PushFailure.Status -> outcome.error?.let { sessionErrorKindOfText(it.text) }
+    }
 }
 
 internal sealed interface PushFailure {
@@ -122,7 +186,7 @@ internal class SessionBoundRpc(
                 when {
                     session == null -> CaptureRead.NoSession
                     session.expiresAtEpochMs != null && session.expiresAtEpochMs <= nowEpochMs() -> CaptureRead.Expired
-                    else -> endpoint()?.let { CaptureRead.Taken(PushCapture(session.accessToken, it.restBaseUrl, it.apiKey)) }
+                    else -> endpoint()?.let { CaptureRead.Taken(PushCapture(session.accessToken, it.restBaseUrl, it.apiKey, session.ticket)) }
                         ?: CaptureRead.NoEndpoint
                 }
             }
@@ -152,13 +216,16 @@ internal class SessionBoundRpc(
      * W4 (10.3): the raw request for [rpc] with [params] as its JSON body: primary URL only, no
      * retry, no fallback, the client's rate-limit cooldown before and after, [timeoutMs]. Every
      * failure is a [PushOutcome.Failed]; cancellation propagates. [label] goes into the log lines
-     * (never a token, key, URL or body).
+     * (never a token, key, URL or body). [classifyErrors] (W4, revision 36; opt-in per call) keeps
+     * a failed response's error body on the outcome for [sessionErrorKindOf]; the add-on push
+     * leaves it off.
      */
     suspend fun post(
         capture: PushCapture,
         rpc: SessionRpc,
         params: JsonObject,
         label: String = "rpc=${rpc.function}",
+        classifyErrors: Boolean = false,
     ): PushOutcome {
         val log = Logger.withTag(rpc.logTag)
         val tag = "[${rpc.logTag}]"
@@ -191,15 +258,18 @@ internal class SessionBoundRpc(
             }
             401, 403 -> {
                 log.w { "$tag push rejected status=$status" }
-                PushOutcome.Failed(PushFailure.Rejected(status))
+                PushOutcome.Failed(PushFailure.Rejected(status), errorBody(classifyErrors, response))
             }
             else -> {
                 val length = response.bodyBytes.size
                 log.w { "$tag push failed status=$status bodyLength=$length" }
-                PushOutcome.Failed(PushFailure.Status(status, length))
+                PushOutcome.Failed(PushFailure.Status(status, length), errorBody(classifyErrors, response))
             }
         }
     }
+
+    private fun errorBody(classifyErrors: Boolean, response: RawHttpResponse): RpcErrorBody? =
+        if (classifyErrors) RpcErrorBody.parse(response.body) else null
 
     private sealed interface CaptureRead {
         class Taken(val capture: PushCapture) : CaptureRead

@@ -32,7 +32,7 @@ internal inline fun <reified T : Throwable> Throwable.findCause(): T? {
     return null
 }
 
-internal fun Throwable.isJwtExpiredError(): Boolean = "jwt expired" in authMessages()
+internal fun Throwable.isJwtExpiredError(): Boolean = authMessages().hasJwtExpiredMarker()
 
 internal fun Throwable.isInvalidSessionError(): Boolean {
     if (findCause<RestException>()?.statusCode == 401) return true
@@ -47,16 +47,34 @@ internal fun Throwable.isInvalidRefreshError(): Boolean {
     return invalidRefreshMarkers.any(messages::contains)
 }
 
-internal fun Throwable.isDeletedAccountError(): Boolean {
-    val messages = authMessages()
-    return (
-        "user" in messages &&
-            ("does not exist" in messages || "not found" in messages || "deleted" in messages)
-        ) || (
-        "foreign key" in messages &&
-            ("auth.users" in messages || "user_id" in messages)
-        )
+internal fun Throwable.isDeletedAccountError(): Boolean = authMessages().hasDeletedAccountMarker()
+
+/**
+ * W4 (10.3, revision 36): [sessionErrorKind]'s rule applied to error text the caller already holds
+ * (the raw request path keeps the error body's fields instead of a library exception). Same
+ * markers, same order: JWT expired, then deleted account, else other.
+ */
+internal fun sessionErrorKindOfText(text: String): SessionErrorKind {
+    val messages = text.lowercase()
+    return when {
+        messages.hasJwtExpiredMarker() -> SessionErrorKind.JwtExpired
+        messages.hasDeletedAccountMarker() -> SessionErrorKind.DeletedAccount
+        else -> SessionErrorKind.Other
+    }
 }
+
+/** On lower-cased text. */
+private fun String.hasJwtExpiredMarker(): Boolean = "jwt expired" in this
+
+/** On lower-cased text. */
+private fun String.hasDeletedAccountMarker(): Boolean =
+    (
+        "user" in this &&
+            ("does not exist" in this || "not found" in this || "deleted" in this)
+        ) || (
+        "foreign key" in this &&
+            ("auth.users" in this || "user_id" in this)
+        )
 
 private fun Throwable.authMessages(): String = buildString {
     var current: Throwable? = this@authMessages
