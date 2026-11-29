@@ -21,6 +21,7 @@ import io.github.jan.supabase.annotations.SupabaseInternal
 import io.ktor.util.date.GMTDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -34,6 +35,23 @@ import kotlinx.serialization.json.put
  *
  * Nothing here logs a token, key, URL or body.
  */
+
+/**
+ * W4 (10.3): the RPCs a session-bound request sends. Each is the library's own `rpc(function)`
+ * request, sent with the session captured for one stamp. The seed's name is read from
+ * `ProviderCredentialSync.seedSnapshot`.
+ */
+internal enum class SessionRpc(val function: String, internal val logTag: String) {
+    PushAddons("sync_push_addons", "AddonOwner"),
+    PushProfileSettingsBlob("sync_push_profile_settings_blob", "SettingsSync"),
+    PushHomeCatalogSettings("sync_push_home_catalog_settings", "SettingsSync"),
+    PushProviderCredentials("sync_push_provider_credentials", "SettingsSync"),
+    SeedProviderCredentials("sync_seed_provider_credentials", "SettingsSync"),
+    ;
+
+    /** Relative to the primary REST base, as the library builds it. */
+    val path: String get() = "rpc/$function"
+}
 
 /** The live account session as the auth lane sees it. The token never reaches toString. */
 internal class LaneSession(val accessToken: String, val expiresAtEpochMs: Long?) {
@@ -124,14 +142,29 @@ internal class SessionBoundRpc(
     }
 
     /**
-     * The raw `sync_push_addons` request: primary URL only, no retry, no fallback, the client's
-     * rate-limit cooldown before and after, [timeoutMs]. Every failure is a [PushOutcome.Failed];
-     * cancellation propagates.
+     * The raw `sync_push_addons` request (W3a). W4 (10.3): kept, and delegates to the general
+     * [post]; the body, headers, URL and log lines are what they were.
      */
-    suspend fun post(capture: PushCapture, slot: Int, items: List<AddonPushItem>): PushOutcome {
-        val body = pushBody(slot, items)
+    suspend fun post(capture: PushCapture, slot: Int, items: List<AddonPushItem>): PushOutcome =
+        post(capture, SessionRpc.PushAddons, pushParams(slot, items), "slot=$slot")
+
+    /**
+     * W4 (10.3): the raw request for [rpc] with [params] as its JSON body: primary URL only, no
+     * retry, no fallback, the client's rate-limit cooldown before and after, [timeoutMs]. Every
+     * failure is a [PushOutcome.Failed]; cancellation propagates. [label] goes into the log lines
+     * (never a token, key, URL or body).
+     */
+    suspend fun post(
+        capture: PushCapture,
+        rpc: SessionRpc,
+        params: JsonObject,
+        label: String = "rpc=${rpc.function}",
+    ): PushOutcome {
+        val log = Logger.withTag(rpc.logTag)
+        val tag = "[${rpc.logTag}]"
+        val body = params.toString()
         val headers = pushHeaders(capture, userAgent())
-        val url = capture.restBaseUrl + RPC_PATH
+        val url = capture.restBaseUrl + rpc.path
         // As BackendRateLimitPlugin.onRequest: before the request, outside the request timeout.
         rateLimit.awaitPermission()
         val response = try {
@@ -140,11 +173,11 @@ internal class SessionBoundRpc(
             throw error
         } catch (error: Throwable) {
             val type = error::class.simpleName ?: "Throwable"
-            log.w { "[AddonOwner] push failed transport=$type" }
+            log.w { "$tag push failed transport=$type" }
             return PushOutcome.Failed(PushFailure.Transport(type))
         }
         if (response == null) {
-            log.w { "[AddonOwner] push failed timeout ms=$timeoutMs" }
+            log.w { "$tag push failed timeout ms=$timeoutMs" }
             return PushOutcome.Failed(PushFailure.TimedOut)
         }
         val status = response.status
@@ -153,16 +186,16 @@ internal class SessionBoundRpc(
         if (shouldApplyBackendCooldown(status, retryAfter)) rateLimit.record(retryAfter)
         return when (status) {
             in 200..299 -> {
-                log.i { "[AddonOwner] push delivered slot=$slot status=$status" }
+                log.i { "$tag push delivered $label status=$status" }
                 PushOutcome.Delivered(status)
             }
             401, 403 -> {
-                log.w { "[AddonOwner] push rejected status=$status" }
+                log.w { "$tag push rejected status=$status" }
                 PushOutcome.Failed(PushFailure.Rejected(status))
             }
             else -> {
                 val length = response.bodyBytes.size
-                log.w { "[AddonOwner] push failed status=$status bodyLength=$length" }
+                log.w { "$tag push failed status=$status bodyLength=$length" }
                 PushOutcome.Failed(PushFailure.Status(status, length))
             }
         }
@@ -177,6 +210,7 @@ internal class SessionBoundRpc(
 
     companion object {
         internal const val PUSH_TIMEOUT_MS = 10_000L
+        /** The add-on push's path (= [SessionRpc.PushAddons]'s). */
         internal const val RPC_PATH = "rpc/sync_push_addons"
         private const val CAPTURE_SITE = "addonPushCapture"
         private const val RETRY_AFTER = "Retry-After"
@@ -203,12 +237,15 @@ internal class SessionBoundRpc(
         }
 
         /** The body the library's `rpc("sync_push_addons", params)` sends today (AddonRepository.pushToServer). */
-        internal fun pushBody(slot: Int, items: List<AddonPushItem>): String =
+        internal fun pushBody(slot: Int, items: List<AddonPushItem>): String = pushParams(slot, items).toString()
+
+        /** The add-on push's parameters, as [pushBody] serialises them. */
+        internal fun pushParams(slot: Int, items: List<AddonPushItem>): JsonObject =
             buildJsonObject {
                 put("p_profile_id", slot)
                 put("p_addons", AddonPushJson.encodeToJsonElement(items))
                 putSyncOriginClientId()
-            }.toString()
+            }
 
         /**
          * Every header the library's own `rpc` request carries (SessionBoundRpcTransportTest records

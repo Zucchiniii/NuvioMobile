@@ -185,6 +185,63 @@ class SessionBoundRpcTransportTest {
         assertEquals(setOf("p_profile_id", "p_addons", "p_origin_client_id"), json(raw.body).keys)
     }
 
+    /**
+     * W4 (10.3): every RPC of [SessionRpc] goes out exactly as the library's own `rpc(function,
+     * params)` request: method, URL, every header and the parsed body. Break: send every RPC to the
+     * add-on path (`RPC_PATH`) in the general `post` → the URLs differ for the four new RPCs.
+     */
+    @Test
+    fun everySessionRpcMatchesTheLibraryRequest() = runTest {
+        val params = buildJsonObject {
+            put("p_profile_id", SLOT)
+            put("p_value", "fixture")
+            putSyncOriginClientId()
+        }
+        SessionRpc.entries.forEach { rpcName ->
+            libraryRequests.clear()
+            rawRequests.clear()
+            library.postgrest.rpc(rpcName.function, params)
+            val outcome = rpc().post(capture, rpcName, params)
+            assertEquals(PushOutcome.Delivered(204), outcome, "$rpcName")
+            val lib = libraryRequests.single()
+            val raw = rawRequests.single()
+            assertEquals(lib.method, raw.method, "$rpcName method")
+            assertEquals(lib.url, raw.url, "$rpcName url")
+            assertTrue(raw.url.endsWith("/rest/v1/rpc/${rpcName.function}"), "$rpcName path")
+            assertEquals(lib.headers.keys.sorted(), raw.headers.keys.sorted(), "$rpcName header names")
+            lib.headers.forEach { (name, value) -> assertEquals(value, raw.headers[name], "$rpcName header $name") }
+            assertEquals(json(lib.body), json(raw.body), "$rpcName body")
+        }
+    }
+
+    /** W4 (10.3): the RPC set the spec names, the seed's name as `ProviderCredentialSync.seedSnapshot` sends it. */
+    @Test
+    fun theRpcSetIsTheSpecsSet() {
+        assertEquals(
+            listOf(
+                "sync_push_addons", "sync_push_profile_settings_blob", "sync_push_home_catalog_settings",
+                "sync_push_provider_credentials", "sync_seed_provider_credentials",
+            ),
+            SessionRpc.entries.map { it.function },
+        )
+        assertEquals(SessionBoundRpc.RPC_PATH, SessionRpc.PushAddons.path)
+    }
+
+    /**
+     * W4 (10.3): the kept add-on overload sends the same bytes as the general call with the
+     * add-on parameters. Break: build a different body in the overload → the bodies differ.
+     */
+    @Test
+    fun theAddonOverloadDelegatesToTheGeneralPost() = runTest {
+        rpc().post(capture, SLOT, items)
+        rpc().post(capture, SessionRpc.PushAddons, SessionBoundRpc.pushParams(SLOT, items))
+        val (viaOverload, viaGeneral) = rawRequests
+        assertEquals(viaGeneral.url, viaOverload.url)
+        assertEquals(viaGeneral.headers, viaOverload.headers)
+        assertEquals(json(viaGeneral.body), json(viaOverload.body))
+        assertEquals(json(SessionBoundRpc.pushBody(SLOT, items)), json(viaOverload.body))
+    }
+
     @Test
     fun libraryRequestTimeoutIsTenSeconds() = runTest {
         libraryPush()
