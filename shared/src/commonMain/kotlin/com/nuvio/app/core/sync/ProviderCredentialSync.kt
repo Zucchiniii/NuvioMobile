@@ -919,10 +919,17 @@ object ProviderCredentialSync {
                 synchronized(stateLock) { pendingEdits.remove(credentialScope) }
                 return@commitBound null
             }
-            credentialScope to baseline
+            // W4 (review C2 r2 finding 2), barrier mode: the changed providers are held as this
+            // scope's debt BEFORE the send, in this section, so a failure reported after a switch
+            // (whose failure section is refused) still leaves the edit owed to its (account, slot).
+            val recorded = if (IdentityGate.barrierMode) observerEdits(snapshot, baseline) else emptyMap()
+            if (recorded.isNotEmpty()) {
+                synchronized(stateLock) { pendingEdits.getOrPut(credentialScope) { mutableMapOf() }.putAll(recorded) }
+            }
+            Triple(credentialScope, baseline, recorded)
             }
             logSettingsSectionRefused("credential observer build", snapshot.profileId, built)
-            val (credentialScope, baseline) = (built as? CommitResult.Committed)?.value ?: return@withLock
+            val (credentialScope, baseline, recorded) = (built as? CommitResult.Committed)?.value ?: return@withLock
 
             val ticket = AuthRepository.sessionTicket()
             try {
@@ -937,6 +944,17 @@ object ProviderCredentialSync {
                 }
                 }
                 logSettingsSectionRefused("credential observer result", snapshot.profileId, result)
+                if (result !is CommitResult.Committed && recorded.isNotEmpty()) {
+                    // W4 (review C2 r2 finding 2): the send was confirmed, so the debt recorded for
+                    // it is settled even though the result section was refused (only entries still
+                    // at the delivered value; nothing else can have written them under syncMutex).
+                    synchronized(stateLock) {
+                        pendingEdits[credentialScope]?.let { held ->
+                            recorded.forEach { (provider, value) -> if (held[provider] == value) held.remove(provider) }
+                            if (held.isEmpty()) pendingEdits.remove(credentialScope)
+                        }
+                    }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -949,11 +967,7 @@ object ProviderCredentialSync {
                 // W4 (10.4 path (iv)): the failure bookkeeping, moved whole, in a section on the
                 // push's stamp (refused: nothing held, as no identity of this push is current).
                 val failed = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "credentialObserverFailed") { _ ->
-                val baselineByProvider = baseline.values.associate { it.provider to it.value }
-                val edits = snapshot.values
-                    .filter { it.provider !in BACKEND_UNSUPPORTED_PROVIDERS }
-                    .filter { baselineByProvider[it.provider] != it.value }
-                    .associate { it.provider to it.value }
+                val edits = observerEdits(snapshot, baseline)
                 if (edits.isNotEmpty()) {
                     synchronized(stateLock) {
                         pendingEdits.getOrPut(credentialScope) { mutableMapOf() }.putAll(edits)
@@ -971,6 +985,15 @@ object ProviderCredentialSync {
                 }
             }
         }
+    }
+
+    /** The providers [snapshot] changed against [baseline] that a push can carry, provider id → value. */
+    private fun observerEdits(snapshot: ProviderCredentialSnapshot, baseline: ProviderCredentialSnapshot): Map<String, String> {
+        val baselineByProvider = baseline.values.associate { it.provider to it.value }
+        return snapshot.values
+            .filter { it.provider !in BACKEND_UNSUPPORTED_PROVIDERS }
+            .filter { baselineByProvider[it.provider] != it.value }
+            .associate { it.provider to it.value }
     }
 
     /**

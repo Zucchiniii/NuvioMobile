@@ -106,8 +106,16 @@ class ProviderCredentialSyncIdentityTest {
         val sent = mutableListOf<String>()
         @Volatile var failNext = 0
         @Volatile var hangNext = 0
+        /** Holds the next request in flight until completed; [holdEntered] completes when it is held. */
+        @Volatile var holdNext: CompletableDeferred<Unit>? = null
+        @Volatile var holdEntered: CompletableDeferred<Unit>? = null
 
         override suspend fun post(url: String, headers: Map<String, String>, body: String): RawHttpResponse {
+            holdNext?.let { hold ->
+                holdNext = null
+                holdEntered?.complete(Unit)
+                hold.await()
+            }
             val bearer = headers["Authorization"]!!.removePrefix("Bearer ")
             val parameters = Json.parseToJsonElement(body).jsonObject
             val profile = parameters["p_profile_id"]!!.jsonPrimitive.content
@@ -637,6 +645,65 @@ class ProviderCredentialSyncIdentityTest {
         assertEquals(listOf("push all p$slot mdblist=B $a1 failed", "push only p$slot mdblist=B $a1"), transport.sent)
         assertEquals("B", localKey())
         assertEquals(listOf("baseline user-a/$slot=B", "observed user-a/$slot=B"), bookkeeping())
+    }
+
+    /** Moves the test's active slot (the profile switch's runtime and sync side) to [to], as A. */
+    private fun switchToSlot(to: Int, serial: Long) {
+        SettingsSyncTestHooks.activeSlotForTest = { to }
+        slot = to
+        openAs(userA, serial)
+    }
+
+    /**
+     * An observer push holding B in flight (the server holds A); the profile switches while the
+     * request is held; returns (the home slot, the release).
+     */
+    private suspend fun observerPushHeldAcrossASwitch(fail: Boolean): Pair<Int, CompletableDeferred<Unit>> {
+        baselinedAt("A", observe = true)
+        val entered = CompletableDeferred<Unit>()
+        val hold = CompletableDeferred<Unit>()
+        transport.holdEntered = entered
+        transport.holdNext = hold
+        if (fail) transport.failNext = 1
+        MdbListSettingsRepository.setApiKey("B")
+        entered.await() // B's request is in flight
+        val home = slot
+        switchToSlot(home + 1, serial = 1)
+        return home to hold
+    }
+
+    /**
+     * Review C2 r2 finding 2: server A, edit to B, the profile switches while B's request is in
+     * flight, the request fails after the switch (its failure section is refused), return → the
+     * next credential pull replays B, never replacing it with A. Break: record the debt only in the
+     * failure section.
+     */
+    @Test
+    fun credentialObserverFailureAfterASwitch_theEditIsReplayedOnReturn() = real {
+        val (home, release) = observerPushHeldAcrossASwitch(fail = true)
+        release.complete(Unit)
+        eventually("the failed push") { transport.sent.any { it.endsWith("failed") } }
+        delay(200)
+        switchToSlot(home, serial = 1)
+        ProviderCredentialSync.onProfileChanged() // the return's fan-out
+        remote.rows = listOf(row("A"))
+        ProviderCredentialSync.syncFromRemote(slot)
+        assertEquals(listOf("push all p$home mdblist=B $a1 failed", "push only p$home mdblist=B $a1"), transport.sent)
+        assertEquals("B", localKey())
+    }
+
+    /**
+     * Review C2 r2 finding 2 (the other half): a confirmed delivery whose result section is refused
+     * by the switch settles the debt recorded before the send; nothing is held. Break: leave the
+     * recorded debt when the result section is refused.
+     */
+    @Test
+    fun credentialObserverDeliveredAfterASwitch_theRecordedDebtIsSettled() = real {
+        val (_, release) = observerPushHeldAcrossASwitch(fail = false)
+        release.complete(Unit)
+        eventually("the delivered push") { transport.sent.isNotEmpty() }
+        delay(200)
+        assertEquals(emptyList(), bookkeeping().filter { it.startsWith("pending") })
     }
 
     /** A failed classified observer push reports once, with the captured ticket and the right kind. */
