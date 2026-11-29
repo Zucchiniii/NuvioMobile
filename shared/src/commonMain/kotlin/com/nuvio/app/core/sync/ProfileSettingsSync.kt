@@ -111,8 +111,11 @@ object ProfileSettingsSync {
     @Volatile
     private var isServerSyncInFlight: Boolean = false
 
+    // W4 (docs/batch-scope-identity-spec.md, 10.4): the suppressing state is keyed by the
+    // identity it was recorded for; a value recorded for another (user, profile) never suppresses
+    // or replays a push. Reset semantics are unchanged (the pull's token-change reset below).
     @Volatile
-    private var skipNextPushSignature: String? = null
+    private var skipNextPushSignature: KeyedSignature? = null
 
     // Identity of the last SETTLED pull — "settled" meaning we definitively observed the remote
     // namespace for this (user, profile): applied a blob, found it matching, or found it provably
@@ -129,7 +132,7 @@ object ProfileSettingsSync {
     // `distinctUntilChanged` would otherwise never re-emit it, leaving the edit local-only
     // until some unrelated setting changes.
     @Volatile
-    private var pendingGatedPushSignature: String? = null
+    private var pendingGatedPushSignature: KeyedSignature? = null
 
     // Identity of the most recent pull — used only to drop a stale `skipNextPushSignature` when
     // the (user, profile) changes between pulls (see the reset in `pull`).
@@ -138,6 +141,10 @@ object ProfileSettingsSync {
 
     private fun hasCompletedInitialPull(token: SettingsPullToken): Boolean =
         settingsPushAllowed(completedInitialPull, token)
+
+    /** W4 (10.4): the recorded signature, if it was recorded for [token]. */
+    private fun KeyedSignature?.valueFor(token: SettingsPullToken): String? =
+        this?.takeIf { it.token == token }?.signature
 
     /// Settles the gate with the identity the pull STARTED under — and only if that identity is
     /// still current on BOTH axes: `currentSettingsPullToken()` reads the live user AND the live
@@ -168,13 +175,18 @@ object ProfileSettingsSync {
     /// visible-in-UI setting reverting to the account's value, and the pre-gate behavior for the
     /// same window was pushing the whole unhydrated blob over the account.
     private fun maybeRetryGatedPush(token: SettingsPullToken) {
+        val pending = pendingGatedPushSignature.valueFor(token)
         val decision = gatedPushDecision(
-            pending = pendingGatedPushSignature,
-            marker = skipNextPushSignature,
+            pending = pending,
+            marker = skipNextPushSignature.valueFor(token),
             signature = currentObservedStateSignature(),
         )
-        pendingGatedPushSignature = decision.remainingPending
-        skipNextPushSignature = decision.remainingMarker
+        // W4 (10.4): only this identity's pending is tested and consumed; with none, nothing moves
+        // (the base's no-pending case), and another identity's pending stays owed to it.
+        if (pending != null) {
+            pendingGatedPushSignature = decision.remainingPending?.let { KeyedSignature(token, it) }
+            skipNextPushSignature = decision.remainingMarker?.let { KeyedSignature(token, it) }
+        }
         if (!decision.shouldPush) return
         // The launch runs after the settling pull releases syncMutex; the identity can change in
         // that gap, and pushCurrentProfileToRemote() exports whatever profile is active at push
@@ -238,7 +250,8 @@ object ProfileSettingsSync {
      */
     fun onProfileChanged() {
         if (observeJob?.isActive != true) return
-        skipNextPushSignature = currentObservedStateSignature()
+        // W4 (10.4): armed for the identity active now; with none signed in nothing can push.
+        skipNextPushSignature = currentSettingsPullToken()?.let { KeyedSignature(it, currentObservedStateSignature()) }
         ProviderCredentialSync.onProfileChanged()
     }
 
@@ -307,7 +320,7 @@ object ProfileSettingsSync {
                         log.w { "pull(profileId=$profileId) — remote blob has no features object; preserving local" }
                         return@withLock false
                     }
-                    skipNextPushSignature = currentObservedStateSignature()
+                    skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
                 } finally {
                     isApplyingRemoteBlob = false
                 }
@@ -364,7 +377,7 @@ object ProfileSettingsSync {
                     log.w { "pull(profileId=$profileId) — legacy '$legacyPlatform' blob has no features object; skipping" }
                     continue
                 }
-                skipNextPushSignature = currentObservedStateSignature()
+                skipNextPushSignature = KeyedSignature(pullToken, currentObservedStateSignature())
             } finally {
                 isApplyingRemoteBlob = false
             }
@@ -471,7 +484,7 @@ object ProfileSettingsSync {
                         // Remembered, not dropped: `distinctUntilChanged` never re-emits this
                         // signature, so a genuine pre-settle user edit is owed a push once the
                         // pull settles — see maybeRetryGatedPush().
-                        pendingGatedPushSignature = signature
+                        pendingGatedPushSignature = KeyedSignature(token, signature)
                         // Re-check AFTER recording (Codex 2026-08-28 P2 round 6): settling can
                         // race this collector between the gate read above and the record — the
                         // marker's retry would have found no pending yet. Either the marker sees
@@ -498,8 +511,8 @@ object ProfileSettingsSync {
                     // `distinctUntilChanged` means no echo emission ever arrives to consume it, so
                     // a later S -> T pushes and the T -> S that follows is mistaken for the stale
                     // echo and never pushed, leaving the server at T for good.
-                    val skipDecision = consumeSettingsSkipMarker(skipNextPushSignature, signature)
-                    skipNextPushSignature = skipDecision.remainingMarker
+                    val skipDecision = consumeSettingsSkipMarker(skipNextPushSignature.valueFor(token), signature)
+                    skipNextPushSignature = skipDecision.remainingMarker?.let { KeyedSignature(token, it) }
                     if (skipDecision.skipPush) return@collect
                     pushCurrentProfileToRemote()
                 }
@@ -1051,6 +1064,12 @@ internal fun applyRemoteCustomPosterSettings(
     }
     return changed
 }
+
+/** W4 (spec 10.4): a suppressing signature and the (user, profile) it was recorded for. */
+internal data class KeyedSignature(
+    val token: SettingsPullToken,
+    val signature: String,
+)
 
 /// A settings push may only run when the CURRENT (user, profile) identity has a settled pull
 /// recorded — non-null current token (authenticated, non-anonymous) matching the settled one.
