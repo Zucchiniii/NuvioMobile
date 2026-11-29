@@ -124,7 +124,8 @@ object ProfileSettingsSync {
     /**
      * W4 test hook (spec 10.9): a pause at a named point. "beforePending", "afterPending",
      * "afterRecheck" and "beforeRecheckRetry" (a settled recheck, before its retry) are in the
-     * observer's gated branch (T5; review C2 r4, part B, finding 1); "beforeCapture" is a bound write
+     * observer's gated branch (T5; review C2 r4, part B, finding 1); "beforeInitialRead" is a pull
+     * between its stamp and its initial-read section (finding 4); "beforeCapture" is a bound write
      * after its export section, before its capture (T2, LegacySeedHandOffTest). Null in production.
      */
     internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
@@ -373,7 +374,7 @@ object ProfileSettingsSync {
     private suspend fun pushProfileToRemoteIfCurrent(token: SettingsPullToken, ticket: SettingsPushDebt.Ticket): Boolean {
         var reported = false
         try {
-            ensureRepositoriesLoaded()
+            ensureRepositoriesLoadedBeforeTheMutex()
             return syncMutex.withLock {
                 val attempt = attemptDeferredPushLocked(token)
                 reportDeferredPush(ticket, deferredPushOutcome(attempt.exit))
@@ -476,7 +477,7 @@ object ProfileSettingsSync {
     }
 
     suspend fun pull(profileId: Int): Boolean {
-        ensureRepositoriesLoaded()
+        ensureRepositoriesLoadedBeforeTheMutex()
         return syncMutex.withLock {
             if (settingsSyncActiveSlot() != profileId) {
                 log.d { "pull(profileId=$profileId) — skipped because profile is no longer active" }
@@ -506,7 +507,18 @@ object ProfileSettingsSync {
             }
             isServerSyncInFlight = true
             try {
-                val localBlob = exportSettingsBlob()
+                // W4 (review C2 r4, part B, finding 4): the repository load and the comparison
+                // export run in a section on the pull's stamp. On a first load they read the slot's
+                // storage AND install it in the repositories' shared state, so outside a section a
+                // profile switch could reset and reload the repositories between that read and that
+                // install, leaving this pull's slot's values live for the new one. Refused: the pull
+                // stops here (nothing read, nothing fetched). Base mode: the block runs at once.
+                gatePauseForTest?.invoke("beforeInitialRead")
+                val initialRead = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "settingsPullInitialRead") { _ ->
+                    exportSettingsBlob()
+                }
+                logRefused("pull initial read", profileId, initialRead)
+                val localBlob = initialRead.valueOrNull() ?: return@withLock false
                 if (settingsSyncActiveSlot() != profileId) return@withLock false
                 val localSignature = buildSignature(localBlob)
 
@@ -700,7 +712,7 @@ object ProfileSettingsSync {
     /// runs and sent with the session captured for that stamp. The trigger carries no data: fired
     /// after a switch, it pushes the new identity's stored settings as that identity.
     suspend fun pushCurrentProfileToRemote(): Boolean {
-        ensureRepositoriesLoaded()
+        ensureRepositoriesLoadedBeforeTheMutex()
         return syncMutex.withLock {
             val stamp = IdentityGate.stamp() ?: run {
                 log.i { "[SettingsSync] push refused reason=notOpen" }
@@ -1163,6 +1175,17 @@ object ProfileSettingsSync {
         }
 
         return true
+    }
+
+    /**
+     * W4 (review C2 r4, part B, finding 4): the load an operation ran before it held the sync mutex.
+     * Base mode: [ensureRepositoriesLoaded], exactly as before. Barrier mode: nothing here; the
+     * operation's export runs the load inside its section on the operation's stamp (a first load
+     * reads the active slot's storage and installs it in shared state, so outside a section a profile
+     * switch could land between that read and that install).
+     */
+    private fun ensureRepositoriesLoadedBeforeTheMutex() {
+        if (!IdentityGate.barrierMode) ensureRepositoriesLoaded()
     }
 
     private fun ensureRepositoriesLoaded() {
