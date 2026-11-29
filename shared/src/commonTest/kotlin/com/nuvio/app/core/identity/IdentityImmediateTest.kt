@@ -246,15 +246,16 @@ class IdentityImmediateTest {
     @Test
     fun tokenNeverPrecedesAuthState() = runTest {
         withContext(Dispatchers.Default) {
-            val auth = MutableStateFlow<AccountKey>(accountA)
+            // Versioned so "unchanged between the two reads" cannot be an A -> B -> A flip (ABA).
+            val auth = MutableStateFlow<Pair<Int, AccountKey>>(0 to accountA)
             val probe = async(Dispatchers.Default) {
                 var checks = 0
                 while (isActive && checks < 200_000) {
                     val before = auth.value
                     val token = IdentityGate.currentToken()
                     val after = auth.value
-                    if (token != null && before == after) {
-                        assertEquals(before, token.scope.account, "token for ${token.scope.account} while auth shows $before")
+                    if (token != null && before.first == after.first) {
+                        assertEquals(before.second, token.scope.account, "token for ${token.scope.account} while auth shows ${before.second}")
                     }
                     checks++
                 }
@@ -263,7 +264,7 @@ class IdentityImmediateTest {
             repeat(200) { i ->
                 val next = if (i % 2 == 0) accountB else accountA
                 val id = (next as AccountKey.Account).userId
-                IdentityImmediate.publishAuth(AuthState.Authenticated(id, null, isAnonymous = false)) { auth.value = next }
+                IdentityImmediate.publishAuth(AuthState.Authenticated(id, null, isAnonymous = false)) { auth.value = (auth.value.first + 1) to next }
                 IdentityImmediate.chainEnded()
             }
             assertTrue(probe.await() > 0)
