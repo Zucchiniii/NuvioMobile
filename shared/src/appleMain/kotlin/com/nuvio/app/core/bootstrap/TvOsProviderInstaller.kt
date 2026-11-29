@@ -16,6 +16,7 @@ import com.nuvio.app.core.identity.BootProfileCache
 import com.nuvio.app.core.identity.CheckedFanOut
 import com.nuvio.app.core.identity.IdentityAccountHooks
 import com.nuvio.app.core.identity.IdentityBarrier
+import com.nuvio.app.core.identity.IdentityGate
 import com.nuvio.app.core.identity.IdentityImmediate
 import com.nuvio.app.core.identity.IdentityLocks
 import com.nuvio.app.core.identity.IdentityRevocation
@@ -250,6 +251,8 @@ fun installTvOsSharedProviders() {
 /** Fork (scope identity, W2): the identity core's tvOS installation (8.0.5, 8.1). */
 private fun installIdentityBarrier() {
     ProfileIdentityRouterProvider.router = BarrierProfileIdentityRouter()
+    // W4 (10.3): the bound sections decide on their stamp (composeApp never sets it: base mode).
+    IdentityGate.barrierMode = true
     IdentityBarrier.profileOps = ProfileRepositoryOps
     // 8.0.5: apply bodies run off Main, so Main never waits for the apply lock after boot.
     IdentityBarrier.applyDispatcher = Dispatchers.Default

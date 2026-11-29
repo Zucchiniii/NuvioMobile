@@ -1,5 +1,6 @@
 package com.nuvio.app.core.identity
 
+import co.touchlab.kermit.Logger
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.build.AppBuildConfig
 import com.nuvio.app.core.profile.ActiveProfileProvider
@@ -38,9 +39,17 @@ internal expect object IdentityThreadDepth {
     /** W3a (9.2.3): inside `AddonListOwner`'s `profileLock` section on this thread. */
     fun addonOwner(): Int
     fun setAddonOwner(value: Int)
+    /**
+     * W4 (10.3): the work admitted inside a nested commit section on this thread, started by the
+     * outermost [IdentityLocks.withCommit] after it releases. Null when nothing is queued.
+     */
+    fun afterUnlock(): MutableList<() -> Unit>?
+    fun setAfterUnlock(value: MutableList<() -> Unit>?)
 }
 
 internal object IdentityLocks {
+    private val log = Logger.withTag("Identity")
+
     /** Short: decision + one local write, or a reduce + the StateFlow assignment (5.12). */
     val commit = SynchronizedObject()
 
@@ -78,13 +87,60 @@ internal object IdentityLocks {
         if (strictLockOrder && IdentityThreadDepth.handler() > 0) {
             error("[Identity] commit lock requested from a completion handler (5.11 point 5)")
         }
-        return synchronized(commit) {
-            IdentityThreadDepth.setCommit(IdentityThreadDepth.commit() + 1)
-            try {
-                block()
-            } finally {
-                IdentityThreadDepth.setCommit(IdentityThreadDepth.commit() - 1)
+        val outermost = IdentityThreadDepth.commit() == 0
+        try {
+            return synchronized(commit) {
+                IdentityThreadDepth.setCommit(IdentityThreadDepth.commit() + 1)
+                try {
+                    block()
+                } finally {
+                    IdentityThreadDepth.setCommit(IdentityThreadDepth.commit() - 1)
+                }
             }
+        } finally {
+            // W4 (10.3): after the outermost release, also when the block threw: work admitted in
+            // a nested section was admitted (rule D), so it is started exactly as if it returned.
+            if (outermost) runAfterUnlock()
+        }
+    }
+
+    /**
+     * W4 (10.3, r4-15 / r5-9): inside a NESTED commit section (depth above 1), hands [start] to the
+     * outermost acquisition on this thread, which runs it after it releases the lock. The one
+     * after-unlock queue: `IdentityWork.admit` and the nested `commitWithFollowUp` follow-ups use
+     * it. Callers at depth 1 keep today's path (start after their own section) and do not call it.
+     */
+    fun afterOutermostUnlock(start: () -> Unit) {
+        check(IdentityThreadDepth.commit() > 1) { "[Identity] after-unlock queue used outside a nested commit section" }
+        val queue = IdentityThreadDepth.afterUnlock() ?: mutableListOf<() -> Unit>().also { IdentityThreadDepth.setAfterUnlock(it) }
+        queue.add(start)
+    }
+
+    /** Whether this thread is inside a nested commit section (an admission here starts after the outermost unlock). */
+    val commitNested: Boolean get() = IdentityThreadDepth.commit() > 1
+
+    /** At depth 0: every queued start runs; one that throws is logged and the rest still run. */
+    private fun runAfterUnlock() {
+        while (true) {
+            val queue = IdentityThreadDepth.afterUnlock() ?: return
+            IdentityThreadDepth.setAfterUnlock(null)
+            queue.forEach { start ->
+                try {
+                    start()
+                } catch (t: Throwable) {
+                    log.e(t) { "[Identity] a start admitted in a nested section threw; the rest still start" }
+                }
+            }
+        }
+    }
+
+    /**
+     * W4 (10.3, r4-1): DEBUG check that a public token read is not made inside a commit section on
+     * this thread (a section receives its stamp from outside; `stamp()` reads the lock-held snapshot).
+     */
+    fun assertNotInCommit(name: String) {
+        if (strictLockOrder && IdentityThreadDepth.commit() > 0) {
+            error("[Identity] $name called inside a commit section on this thread (r4-1)")
         }
     }
 

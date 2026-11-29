@@ -34,7 +34,9 @@ import kotlin.coroutines.CoroutineContext
  * ---- Operations (lock; what it is atomic with) ----
  *   admit (launch, launchAccount)   commit, registry inside: the verdict and the insert are one
  *                                   commit section; a drain decision (also a commit section) sees
- *                                   the job, or the job was refused. The LAZY job starts after.
+ *                                   the job, or the job was refused. The LAZY job starts after;
+ *                                   admitted inside a nested section (W4, 10.3), after the
+ *                                   outermost unlock (IdentityLocks' after-unlock queue).
  *   admit a follow-up (rule D,      the same: one commit section decides, runs the caller's block,
  *   commitWithFollowUp,             creates the LAZY follow-up and registers it (RemoteSend work of
  *   commitPersistedWithFollowUp)    the token's class); it starts after the section, so no drain
@@ -131,17 +133,25 @@ object IdentityWork {
         decide: () -> Pair<Verdict, WorkClass?>,
     ): Job? {
         var verdict: Verdict = Verdict.Commit
+        var nested = false
         val job = IdentityLocks.withCommit {
             val (v, cls) = decide()
             verdict = v
             if (v != Verdict.Commit || cls == null) return@withCommit null
-            registerLocked(name, scope, element, cls, block)
+            val admitted = registerLocked(name, scope, element, cls, block)
+            // W4 (10.3, r4-15): admitted inside an outer section, it starts after the outermost
+            // unlock (still registered here: rule D's atomic admission is unchanged).
+            if (IdentityLocks.commitNested) {
+                nested = true
+                IdentityLocks.afterOutermostUnlock { startAdmitted(admitted) }
+            }
+            admitted
         }
         if (job == null) {
             log.i { "[Identity] work refused $name ${(verdict as? Verdict.Reject)?.reason}" }
             return null
         }
-        return startAdmitted(job)
+        return if (nested) job else startAdmitted(job)
     }
 
     /**

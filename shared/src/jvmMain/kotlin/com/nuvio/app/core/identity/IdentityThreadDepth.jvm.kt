@@ -8,6 +8,7 @@ internal actual object IdentityThreadDepth {
     private val handlerDepth = ThreadLocal.withInitial { 0 }
     private val windowBodyDepth = ThreadLocal.withInitial { 0 }
     private val addonOwnerDepth = ThreadLocal.withInitial { 0 }
+    private val afterUnlockQueue = ThreadLocal<MutableList<() -> Unit>?>()
 
     actual fun commit(): Int = commitDepth.get()
     actual fun setCommit(value: Int) = commitDepth.set(value)
@@ -21,4 +22,6 @@ internal actual object IdentityThreadDepth {
     actual fun setInWindowBody(value: Int) = windowBodyDepth.set(value)
     actual fun addonOwner(): Int = addonOwnerDepth.get()
     actual fun setAddonOwner(value: Int) = addonOwnerDepth.set(value)
+    actual fun afterUnlock(): MutableList<() -> Unit>? = afterUnlockQueue.get()
+    actual fun setAfterUnlock(value: MutableList<() -> Unit>?) = afterUnlockQueue.set(value)
 }

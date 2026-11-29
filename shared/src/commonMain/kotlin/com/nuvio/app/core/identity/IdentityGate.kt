@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 
 /*
@@ -38,6 +39,16 @@ class FollowUp(
     val block: suspend CoroutineScope.() -> Unit,
 )
 
+/**
+ * W4 (10.3): what deferred work carries from the moment it starts: the identity token it was
+ * stamped with. Every section of the work (`commitBound`) decides on it, and its sends capture
+ * the session for it.
+ */
+data class WorkStamp(val token: IdentityToken)
+
+/** W4 (10.3): what a bound section's block receives; [stamp] is passed to nested calls. */
+class BoundScope internal constructor(val stamp: WorkStamp)
+
 object IdentityGate {
     private val log = Logger.withTag("Identity")
     private const val UNNAMED_SITE = "unnamed"
@@ -48,18 +59,93 @@ object IdentityGate {
     @Volatile
     var requireTokenedSessions: Boolean = false
 
+    /**
+     * W4 (10.3): set once, by `TvOsProviderInstaller` where it installs the barrier router. Off
+     * (composeApp, and tests that do not set it) every primitive call ([stamp], [commitBound],
+     * [commitBoundWithFollowUp]) takes the base code path: no lock held across the block and no
+     * new check.
+     */
+    @Volatile
+    var barrierMode: Boolean = false
+
     /** Rejections already logged for the current epoch: "<site>|<reason>". Under the commit lock. */
     private val loggedRejects = mutableSetOf<String>()
     private var loggedEpoch: IdentityEpoch = IdentityEpoch.Initial
 
-    /** Null unless phase is Open (decision H: no new work starts during a barrier). */
-    fun currentToken(): IdentityToken? = IdentityLocks.withCommit {
+    /**
+     * Null unless phase is Open (decision H: no new work starts during a barrier). W4 (10.3, r4-1):
+     * never called inside a commit section on the calling thread (DEBUG assertion); sections take
+     * their stamp from outside, and [stamp] reads the lock-held snapshot instead.
+     */
+    fun currentToken(): IdentityToken? {
+        IdentityLocks.assertNotInCommit("currentToken")
+        return IdentityLocks.withCommit { tokenLocked() }
+    }
+
+    /** Under the commit lock: the body [currentToken] runs, without its assertion (10.3). */
+    internal fun tokenLocked(): IdentityToken? {
         val model = IdentityRuntime.snapshot()
-        if (model.phase is IdentityPhase.Open) {
+        return if (model.phase is IdentityPhase.Open) {
             IdentityToken(model.scope, model.epoch, IdentityRuntime.authSerial())
         } else {
             null
         }
+    }
+
+    /**
+     * W4 (10.3): the stamp deferred work takes when it starts. Barrier mode: null unless Open,
+     * read once under the commit lock from the internal snapshot ([tokenLocked]); it never calls
+     * [currentToken], so it is allowed inside a section. Base mode: never null and no lock (the
+     * published state); base-mode sections never decide on it.
+     */
+    fun stamp(): WorkStamp? {
+        if (!barrierMode) return baseStamp()
+        return IdentityLocks.withCommit { tokenLocked() }?.let(::WorkStamp)
+    }
+
+    /** Base mode: the published scope and epoch, no lock and no phase check. */
+    private fun baseStamp(): WorkStamp {
+        val published = IdentityRuntime.state.value
+        return WorkStamp(IdentityToken(published.scope, published.epoch, IdentityRuntime.authSerial()))
+    }
+
+    /**
+     * W4 (10.3): one bound section. Barrier mode: [block] runs under the commit lock iff
+     * `CommitDecision.decide(stamp.token, kind)` commits (R1–R8; a null stamp is refused); the slot
+     * is the token's slot. Base mode: [block] runs at once, with no lock and no check, and the
+     * result is Committed. [block] is synchronous.
+     */
+    fun <T> commitBound(stamp: WorkStamp?, kind: CommitKind, site: String, block: (BoundScope) -> T): CommitResult<T> {
+        if (!barrierMode) return CommitResult.Committed(block(BoundScope(stamp ?: baseStamp())))
+        return commit(stamp?.token, kind, site) { block(BoundScope(stamp!!)) }
+    }
+
+    /**
+     * W4 (10.3): [commitWithFollowUp] on a stamp. Barrier mode: rule D (the follow-up admitted in
+     * the section; nested, it starts after the outermost unlock). Base mode: [block] runs at once,
+     * then the follow-up is launched on its scope as an ordinary job (no registration, no check).
+     */
+    fun <T> commitBoundWithFollowUp(
+        stamp: WorkStamp?,
+        kind: CommitKind,
+        site: String,
+        block: (BoundScope) -> T,
+        followUp: (T, BoundScope) -> FollowUp?,
+    ): CommitResult<T> {
+        if (!barrierMode) {
+            val scope = BoundScope(stamp ?: baseStamp())
+            val value = block(scope)
+            followUp(value, scope)?.let { launchBase(it) }
+            return CommitResult.Committed(value)
+        }
+        val scope = stamp?.let(::BoundScope)
+        return commitWithFollowUp(stamp?.token, kind, site, { block(scope!!) }) { value -> followUp(value, scope!!) }
+    }
+
+    /** Base mode's follow-up: a plain launch on its own scope, its completion handler kept. */
+    private fun launchBase(followUp: FollowUp) {
+        val job = followUp.scope.launch(block = followUp.block)
+        followUp.onCompletion?.let { handler -> job.invokeOnCompletion { cause -> handler(cause) } }
     }
 
     /** Null while an account hold is closed (a window, Recovery, or an account kind past its drain; 3.5). */
@@ -168,7 +254,7 @@ object IdentityGate {
             when (val v = verdict) {
                 Verdict.Commit -> {
                     val value = block()
-                    followUp(value)?.let { admitted = admitFollowUpLocked(token!!, it) }
+                    followUp(value)?.let { admitted = queueIfNested(admitFollowUpLocked(token!!, it)) }
                     CommitResult.Committed(value)
                 }
                 is Verdict.Reject -> CommitResult.Rejected(v.reason)
@@ -194,7 +280,7 @@ object IdentityGate {
                 ClaimVerdict.Record -> {
                     val token = IdentityToken(model.scope, model.epoch, IdentityRuntime.authSerial())
                     val value = block(token)
-                    followUp(value, token)?.let { admitted = admitFollowUpLocked(token, it) }
+                    followUp(value, token)?.let { admitted = queueIfNested(admitFollowUpLocked(token, it)) }
                     PersistedResult.Recorded(value)
                 }
                 ClaimVerdict.Park -> PersistedResult.Parked
@@ -214,6 +300,17 @@ object IdentityGate {
             job.invokeOnCompletion { cause -> IdentityLocks.inCompletionHandler { handler(cause) } }
         }
         return job
+    }
+
+    /**
+     * W4 (10.3, r5-9): a follow-up admitted inside a NESTED section starts after the outermost
+     * unlock (the one after-unlock queue); null is returned so the caller does not start it again.
+     * At depth 1 the job is returned and started after the caller's own section, as before.
+     */
+    private fun queueIfNested(job: Job): Job? {
+        if (!IdentityLocks.commitNested) return job
+        IdentityLocks.afterOutermostUnlock { startFollowUp(job) }
+        return null
     }
 
     private fun startFollowUp(job: Job) {
@@ -265,5 +362,6 @@ object IdentityGate {
             loggedEpoch = IdentityEpoch.Initial
         }
         requireTokenedSessions = false
+        barrierMode = false
     }
 }
