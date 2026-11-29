@@ -1,5 +1,8 @@
 package com.nuvio.app.core.sync
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+
 /**
  * W4 (docs/batch-scope-identity-spec.md, 10.4; review C2 r1 findings 2 and 3): the settings
  * observer's deferred push debt, per identity. A user edit the settle gate skipped before an
@@ -38,9 +41,10 @@ package com.nuvio.app.core.sync
  * Every exit that holds the sync mutex reports before releasing it, so the next pull that takes it
  * sees the outcome (review C2 r2 finding 3).
  *
- * Another token's events never touch a token's entry. With one identity in play and base mode this
- * is exactly the single `KeyedSignature` slot it replaces: record sets it, the settle spends it,
- * the wipe clears it.
+ * Another token's events never touch a token's entry. With one identity in play this is exactly
+ * the base's single slot: record sets it, the settle spends it, the wipe clears it. Barrier mode
+ * only (review C2 r4, part B, finding 2): base mode keeps the base's single slot itself
+ * ([SingleSlotPushDebt]), whose settle spends a pending edit whichever identity recorded it.
  */
 internal data class SettingsPushDebt(
     private val entries: Map<SettingsPullToken, Entry> = emptyMap(),
@@ -107,4 +111,70 @@ internal data class SettingsPushDebt(
         val entry = entries[ticket.token] as? Entry.InFlight ?: return false
         return entry.generation == ticket.generation
     }
+}
+
+/**
+ * W4 (review C2 r4, part B, finding 2): where the settings observer's deferred push debt is kept.
+ * Two stores, and ONE place that picks between them (`ProfileSettingsSync.pushDebtStore`):
+ *  - base mode (the Compose app): [SingleSlotPushDebt], the base's single pending signature with
+ *    the base's consumption: any identity's settle spends whatever is pending;
+ *  - barrier mode (tvOS): [PerIdentityPushDebt], the per-identity [SettingsPushDebt].
+ */
+internal interface SettingsPushDebtStore {
+    /** A gated edit for [token] before its pull settled. */
+    fun record(token: SettingsPullToken, signature: String)
+
+    /** [token]'s settle: the debt it spends, or null when it spends nothing. */
+    fun consume(token: SettingsPullToken): SettingsPushDebt.Ticket?
+
+    /** How a spent debt's push finished. */
+    fun report(ticket: SettingsPushDebt.Ticket, outcome: SettingsPushDebt.Outcome)
+
+    /** The account wipe: nothing is owed. */
+    fun clearAll()
+}
+
+/**
+ * The base's `pendingGatedPushSignature`, unchanged: one slot for every identity. A record
+ * overwrites it; the next settle, whoever it is for, takes it (the base cleared it once tested,
+ * pushed or not); a report changes nothing (the base never re-owed).
+ */
+internal class SingleSlotPushDebt : SettingsPushDebtStore {
+    private val lock = SynchronizedObject()
+    private var pending: String? = null
+
+    override fun record(token: SettingsPullToken, signature: String) = synchronized(lock) { pending = signature }
+
+    override fun consume(token: SettingsPullToken): SettingsPushDebt.Ticket? = synchronized(lock) {
+        val signature = pending ?: return@synchronized null
+        pending = null
+        SettingsPushDebt.Ticket(token, signature, generation = 0L)
+    }
+
+    override fun report(ticket: SettingsPushDebt.Ticket, outcome: SettingsPushDebt.Outcome) = Unit
+
+    override fun clearAll() = synchronized(lock) { pending = null }
+}
+
+/** The per-identity [SettingsPushDebt]; every transition under one lock. */
+internal class PerIdentityPushDebt : SettingsPushDebtStore {
+    private val lock = SynchronizedObject()
+    private var debt = SettingsPushDebt()
+
+    /** Tests only: the debt as it stands. */
+    fun snapshot(): SettingsPushDebt = synchronized(lock) { debt }
+
+    override fun record(token: SettingsPullToken, signature: String) = synchronized(lock) { debt = debt.record(token, signature) }
+
+    override fun consume(token: SettingsPullToken): SettingsPushDebt.Ticket? = synchronized(lock) {
+        val consumed = debt.consume(token)
+        debt = consumed.debt
+        consumed.ticket
+    }
+
+    override fun report(ticket: SettingsPushDebt.Ticket, outcome: SettingsPushDebt.Outcome) = synchronized(lock) {
+        debt = debt.report(ticket, outcome)
+    }
+
+    override fun clearAll() = synchronized(lock) { debt = debt.clearAll() }
 }

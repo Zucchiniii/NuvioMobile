@@ -161,20 +161,17 @@ object ProfileSettingsSync {
     // BEFORE the first pull settles is pushed right after it does (Codex 2026-08-28 P2) —
     // `distinctUntilChanged` would otherwise never re-emit it, leaving the edit local-only
     // until some unrelated setting changes.
-    // W4 (review C2 r1 findings 2 and 3): owned per identity by the pure [SettingsPushDebt]; every
-    // site that records, spends, re-owes or clears it goes through [debtLock].
-    private val debtLock = SynchronizedObject()
-    private var pushDebt = SettingsPushDebt()
+    // W4 (review C2 r1 findings 2 and 3): owned per identity by the pure [SettingsPushDebt] in
+    // barrier mode. Review C2 r4, part B, finding 2: base mode keeps the base's single slot and its
+    // consumption exactly. Every site that records, spends, re-owes or clears it goes through
+    // [pushDebtStore], the one place that picks the store.
+    private val perIdentityDebt = PerIdentityPushDebt()
+    private val singleSlotDebt = SingleSlotPushDebt()
+    private val pushDebtStore: SettingsPushDebtStore
+        get() = if (IdentityGate.barrierMode) perIdentityDebt else singleSlotDebt
 
-    private inline fun <T> withDebt(block: (SettingsPushDebt) -> Pair<SettingsPushDebt, T>): T =
-        synchronized(debtLock) {
-            val (next, value) = block(pushDebt)
-            pushDebt = next
-            value
-        }
-
-    /** Tests only: the debt as it stands. */
-    internal fun pushDebtForTest(): SettingsPushDebt = synchronized(debtLock) { pushDebt }
+    /** Tests only: the (barrier-mode) per-identity debt as it stands. */
+    internal fun pushDebtForTest(): SettingsPushDebt = perIdentityDebt.snapshot()
 
     // Identity of the most recent pull — used only to drop a stale `skipNextPushSignature` when
     // the (user, profile) changes between pulls (see the reset in `pull`).
@@ -233,7 +230,7 @@ object ProfileSettingsSync {
 
     /** W4 (review C2 r2): records a spent debt's [outcome] ([SettingsPushDebt.report]). */
     private fun reportDeferredPush(ticket: SettingsPushDebt.Ticket, outcome: SettingsPushDebt.Outcome) {
-        withDebt { debt -> debt.report(ticket, outcome) to Unit }
+        pushDebtStore.report(ticket, outcome)
     }
 
     /** W4 (review C2 r2): how a deferred push ended, before it is classified ([deferredPushOutcome]). */
@@ -301,10 +298,11 @@ object ProfileSettingsSync {
     /// visible-in-UI setting reverting to the account's value, and the pre-gate behavior for the
     /// same window was pushing the whole unhydrated blob over the account.
     private fun maybeRetryGatedPush(token: SettingsPullToken) {
-        // W4 (10.4; review C2 r1 finding 3): only this identity's debt is tested and spent; with
-        // none, nothing moves (the base's no-pending case), and another identity's debt stays owed
-        // to it. Spent, it is in flight until its push reports ([reportDeferredPush]).
-        val ticket = withDebt { debt -> debt.consume(token).let { it.debt to it.ticket } }
+        // W4 (10.4; review C2 r1 finding 3): barrier mode, only this identity's debt is tested and
+        // spent; with none, nothing moves (the base's no-pending case), and another identity's debt
+        // stays owed to it. Spent, it is in flight until its push reports ([reportDeferredPush]).
+        // Base mode (review C2 r4, part B, finding 2): the base's single slot, spent by any settle.
+        val ticket = pushDebtStore.consume(token)
         val decision = gatedPushDecision(
             pending = ticket?.signature,
             marker = skipNextPushSignature.valueFor(token),
@@ -412,7 +410,9 @@ object ProfileSettingsSync {
         observeJob = null
         skipNextPushSignature = null
         completedInitialPull = null
-        withDebt { debt -> debt.clearAll() to Unit }
+        // The wipe clears both stores: nothing is owed in either mode (each is the base's clear).
+        perIdentityDebt.clearAll()
+        singleSlotDebt.clearAll()
         lastPullToken = null
         ProviderCredentialSync.clearAccountState()
         TrackingSourceSettingsSyncService.clearAccountState()
@@ -734,7 +734,7 @@ object ProfileSettingsSync {
                         // signature, so a genuine pre-settle user edit is owed a push once the
                         // pull settles — see maybeRetryGatedPush().
                         gatePauseForTest?.invoke("beforePending")
-                        withDebt { debt -> debt.record(token, signature) to Unit }
+                        pushDebtStore.record(token, signature)
                         gatePauseForTest?.invoke("afterPending")
                         // Re-check AFTER recording (Codex 2026-08-28 P2 round 6): settling can
                         // race this collector between the gate read above and the record — the
