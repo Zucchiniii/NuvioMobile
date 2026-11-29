@@ -18,6 +18,7 @@ import com.nuvio.app.core.network.BackendRateLimitCoordinator
 import com.nuvio.app.features.addons.RawHttpResponse
 import com.nuvio.app.features.mdblist.MdbListSettingsRepository
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -704,6 +705,84 @@ class ProviderCredentialSyncIdentityTest {
         eventually("the delivered push") { transport.sent.isNotEmpty() }
         delay(200)
         assertEquals(emptyList(), bookkeeping().filter { it.startsWith("pending") })
+    }
+
+    /** Switch away (another profile) and back: the return's re-baseline runs ([ProviderCredentialSync.onProfileChanged]). */
+    private fun switchAwayAndBack(home: Int) {
+        switchToSlot(home, serial = 1) // a new epoch: the held send's stamp no longer commits
+        ProviderCredentialSync.onProfileChanged()
+    }
+
+    /**
+     * Review C2 r3 (1): local and server A; B's observer request is held; switch away and back
+     * (the return keeps baseline A, B held); B is delivered and its result section refused → the
+     * server's B is baselined and the debt settled; changing back to A is an edit against B, so the
+     * observer pushes A, and a later pull (server A) keeps A. Break: leave the baseline at A.
+     */
+    @Test
+    fun credentialDeliveredAfterAReturn_aChangeBackIsPushedNotTakenForAnUndo() = real {
+        val (home, release) = observerPushHeldAcrossASwitch(fail = false)
+        switchAwayAndBack(home)
+        release.complete(Unit)
+        eventually("B delivered") { transport.sent.isNotEmpty() }
+        delay(200)
+        assertEquals(listOf("baseline user-a/$home=B", "observed user-a/$home=B"), bookkeeping().filter { it.contains("/$home=") })
+        MdbListSettingsRepository.setApiKey("A")
+        eventually("A pushed") { transport.sent.size == 2 }
+        remote.rows = listOf(row("A"))
+        ProviderCredentialSync.syncFromRemote(slot)
+        assertEquals(listOf("push all p$home mdblist=B $a1", "push all p$home mdblist=A $a1"), transport.sent)
+        assertEquals("A", localKey())
+    }
+
+    /**
+     * Review C2 r3 (2): B's request is held; switch away and back with a second edit to C made
+     * before the return's re-baseline; B is delivered, its result section refused → baseline B and
+     * C held; the next pull (server B) replays C. Break: settle the debt whatever the local value.
+     */
+    @Test
+    fun credentialDeliveredAfterAReturn_aSecondEditStaysHeldAndIsReplayed() = real {
+        val (home, release) = observerPushHeldAcrossASwitch(fail = false)
+        switchToSlot(home, serial = 1)
+        MdbListSettingsRepository.setApiKey("C") // the second edit, ahead of the fan-out
+        ProviderCredentialSync.onProfileChanged()
+        release.complete(Unit)
+        eventually("B delivered") { transport.sent.isNotEmpty() }
+        delay(1_200) // C's queued emission meets the observed C: no push of its own
+        assertEquals(
+            listOf("baseline user-a/$home=B", "observed user-a/$home=C", "pending user-a/$home=mdblist:C"),
+            bookkeeping().filter { it.contains("/$home=") },
+        )
+        remote.rows = listOf(row("B"))
+        ProviderCredentialSync.syncFromRemote(slot)
+        assertEquals(listOf("push all p$home mdblist=B $a1", "push only p$home mdblist=C $a1"), transport.sent)
+        assertEquals("C", localKey())
+    }
+
+    /**
+     * Review C2 r3 (3): the account is wiped while B's confirmed send is between its delivery and
+     * its result section (B signs in on the slot) → the completion writes nothing for A. Break:
+     * drop the wipe-generation guard.
+     */
+    @Test
+    fun credentialDeliveredAcrossAnAccountWipe_theCompletionWritesNothing() = real {
+        baselinedAt("A", observe = true)
+        val paused = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        ProviderCredentialSync.gatePauseForTest = { at ->
+            if (at == "observerBeforeResult" && !paused.isCompleted) {
+                paused.complete(Unit)
+                withContext(NonCancellable) { release.await() } // the wipe cancels the observer; the completion still runs
+            }
+        }
+        MdbListSettingsRepository.setApiKey("B")
+        paused.await() // B delivered; its result section has not run
+        openAs(userB, serial = 2)
+        ProviderCredentialSync.clearAccountState()
+        release.complete(Unit)
+        delay(300)
+        assertEquals(listOf("push all p$slot mdblist=B $a1"), transport.sent)
+        assertEquals(emptyList(), bookkeeping(), "nothing recreated for A after the wipe")
     }
 
     /** A failed classified observer push reports once, with the captured ticket and the right kind. */

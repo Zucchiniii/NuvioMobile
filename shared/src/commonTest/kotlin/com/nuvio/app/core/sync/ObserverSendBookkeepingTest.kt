@@ -1,0 +1,76 @@
+package com.nuvio.app.core.sync
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+/**
+ * W4 (review C2 r3): [observerSendBookkeeping], as a table. A send delivered B for the "k"
+ * provider (the server and the believed-server baseline held A, B was held as this send's debt),
+ * crossed with what the scope's local value did since the send: unchanged (B), edited again (C),
+ * undone (A), unknown (no observed snapshot). The other provider "o" is never touched. The two
+ * guard rows of the review's table (scope wiped since; another account on the slot) are the
+ * wiring's: covered by `ProviderCredentialSyncIdentityTest.credentialDeliveredAcrossAnAccountWipe_…`
+ * and by the scope key every entry is stored under.
+ */
+class ObserverSendBookkeepingTest {
+
+    private fun snapshot(k: String, o: String = "o1") = ProviderCredentialSnapshot(
+        profileId = 1,
+        values = listOf(ProviderCredentialValue("k", "api_key", k), ProviderCredentialValue("o", "api_key", o)),
+    )
+
+    private val sent = snapshot("B")
+    private val before = ObserverScopeBookkeeping(baseline = snapshot("A"), pending = mapOf("k" to "B"))
+    private val edits = mapOf("k" to "B")
+
+    private fun run(outcome: ObserverSendOutcome, local: String?) = observerSendBookkeeping(
+        outcome = outcome,
+        sent = sent,
+        edits = edits,
+        before = before,
+        observed = local?.let { snapshot(it) },
+    )
+
+    @Test
+    fun theTable() {
+        data class Row(val outcome: ObserverSendOutcome, val local: String?, val baselineK: String, val pending: Map<String, String>)
+        val rows = listOf(
+            // The base's success: baseline is the sent snapshot, nothing held, whatever happened locally.
+            Row(ObserverSendOutcome.Committed, "B", "B", emptyMap()),
+            Row(ObserverSendOutcome.Committed, "C", "B", emptyMap()),
+            Row(ObserverSendOutcome.Committed, "A", "B", emptyMap()),
+            Row(ObserverSendOutcome.Committed, null, "B", emptyMap()),
+            // The base's failure: the edits held, the baseline unchanged.
+            Row(ObserverSendOutcome.NotDelivered, "B", "A", mapOf("k" to "B")),
+            Row(ObserverSendOutcome.NotDelivered, "C", "A", mapOf("k" to "B")),
+            Row(ObserverSendOutcome.NotDelivered, "A", "A", mapOf("k" to "B")),
+            Row(ObserverSendOutcome.NotDelivered, null, "A", mapOf("k" to "B")),
+            // Confirmed, result section refused: the server's B is baselined; the debt settles only
+            // where local is still B (or unknown); an edit or an undo since is owed against B.
+            Row(ObserverSendOutcome.DeliveredResultRefused, "B", "B", emptyMap()),
+            Row(ObserverSendOutcome.DeliveredResultRefused, "C", "B", mapOf("k" to "C")),
+            Row(ObserverSendOutcome.DeliveredResultRefused, "A", "B", mapOf("k" to "A")),
+            Row(ObserverSendOutcome.DeliveredResultRefused, null, "B", emptyMap()),
+        )
+        rows.forEach { row ->
+            val after = run(row.outcome, row.local)
+            val baseline = after.baseline!!.values.associate { it.provider to it.value }
+            assertEquals(row.baselineK, baseline["k"], "$row: baseline")
+            assertEquals("o1", baseline["o"], "$row: the other provider's baseline is untouched")
+            assertEquals(row.pending, after.pending, "$row: pending")
+        }
+    }
+
+    /** A held entry that is not this send's (another value recorded for the provider) is never cleared by it. */
+    @Test
+    fun anEntryThatIsNotThisSendsIsLeft() {
+        val after = observerSendBookkeeping(
+            outcome = ObserverSendOutcome.DeliveredResultRefused,
+            sent = sent,
+            edits = edits,
+            before = before.copy(pending = mapOf("k" to "D", "o" to "o2")),
+            observed = snapshot("B"),
+        )
+        assertEquals(mapOf("k" to "D", "o" to "o2"), after.pending)
+    }
+}

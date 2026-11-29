@@ -199,6 +199,13 @@ object ProviderCredentialSync {
     private var observeJob: Job? = null
 
     /**
+     * W4 (review C2 r3): advanced by every account wipe ([clearAccountState]), under [stateLock].
+     * An observer send captures it in its build section; a completion whose result section was
+     * refused writes its scope's bookkeeping only if no wipe ran since (see [applyObserverSendLocked]).
+     */
+    private var accountGeneration = 0L
+
+    /**
      * Storage key (as it appears in a legacy settings blob) → snapshot provider id. The debrid
      * spellings are NOT mechanical ("debrid_real_debrid_api_key" ↔ "realdebrid"), so this map is
      * explicit and mirrors `ProfileSettingsCredentialPolicy.profileCredentialKeys`.
@@ -290,6 +297,7 @@ object ProviderCredentialSync {
         observeJob?.cancel()
         observeJob = null
         synchronized(stateLock) {
+            accountGeneration++
             observedSnapshots.clear()
             baselineSnapshots.clear()
             // Fork: pending edits belong to the signed-out account's scopes — never replay them
@@ -926,33 +934,30 @@ object ProviderCredentialSync {
             if (recorded.isNotEmpty()) {
                 synchronized(stateLock) { pendingEdits.getOrPut(credentialScope) { mutableMapOf() }.putAll(recorded) }
             }
-            Triple(credentialScope, baseline, recorded)
+            ObserverBuild(credentialScope, baseline, recorded, synchronized(stateLock) { accountGeneration })
             }
             logSettingsSectionRefused("credential observer build", snapshot.profileId, built)
-            val (credentialScope, baseline, recorded) = (built as? CommitResult.Committed)?.value ?: return@withLock
+            val (credentialScope, baseline, recorded, generation) = (built as? CommitResult.Committed)?.value ?: return@withLock
 
             val ticket = AuthRepository.sessionTicket()
             try {
                 pushSnapshot(snapshot, stamp, classify = true, point = "observer")
+                gatePauseForTest?.invoke("observerBeforeResult")
                 val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "credentialObserverResult") { _ ->
                 synchronized(stateLock) {
-                    baselineSnapshots[credentialScope] = snapshot
                     // Fork: this push carried the WHOLE snapshot, so every edit remembered for
                     // this scope is now on the server — a stale entry left here would later be
                     // overlaid over (and pushed back on top of) a newer value.
-                    pendingEdits.remove(credentialScope)
+                    applyObserverSendLocked(credentialScope, ObserverSendOutcome.Committed, snapshot, emptyMap(), generation)
                 }
                 }
                 logSettingsSectionRefused("credential observer result", snapshot.profileId, result)
                 if (result !is CommitResult.Committed && recorded.isNotEmpty()) {
-                    // W4 (review C2 r2 finding 2): the send was confirmed, so the debt recorded for
-                    // it is settled even though the result section was refused (only entries still
-                    // at the delivered value; nothing else can have written them under syncMutex).
+                    // W4 (review C2 r2 finding 2, r3): the send was confirmed, so the debt recorded
+                    // for it is settled and the server's value baselined, though the result section
+                    // was refused — for its own scope, only if no account wipe ran since.
                     synchronized(stateLock) {
-                        pendingEdits[credentialScope]?.let { held ->
-                            recorded.forEach { (provider, value) -> if (held[provider] == value) held.remove(provider) }
-                            if (held.isEmpty()) pendingEdits.remove(credentialScope)
-                        }
+                        applyObserverSendLocked(credentialScope, ObserverSendOutcome.DeliveredResultRefused, snapshot, recorded, generation)
                     }
                 }
             } catch (error: CancellationException) {
@@ -970,7 +975,7 @@ object ProviderCredentialSync {
                 val edits = observerEdits(snapshot, baseline)
                 if (edits.isNotEmpty()) {
                     synchronized(stateLock) {
-                        pendingEdits.getOrPut(credentialScope) { mutableMapOf() }.putAll(edits)
+                        applyObserverSendLocked(credentialScope, ObserverSendOutcome.NotDelivered, snapshot, edits, generation)
                     }
                 }
                 edits.size
@@ -985,6 +990,40 @@ object ProviderCredentialSync {
                 }
             }
         }
+    }
+
+    private data class ObserverBuild(
+        val scope: ProviderCredentialScope,
+        val baseline: ProviderCredentialSnapshot,
+        val recorded: Map<String, String>,
+        val generation: Long,
+    )
+
+    /**
+     * Under [stateLock]: what a completed observer send of [sent] does to [scope]'s (baseline,
+     * pending), decided by [observerSendBookkeeping]. A confirmed delivery whose result section was
+     * refused writes nothing if an account wipe ran since the send's build section ([generation]):
+     * every entry is keyed by its (account, slot), so the scope alone keeps another account's or
+     * slot's state out of reach, and the wipe is the only thing besides this sync's own sections
+     * (all under syncMutex, which this send holds) that removes the scope's entries.
+     */
+    private fun applyObserverSendLocked(
+        scope: ProviderCredentialScope,
+        outcome: ObserverSendOutcome,
+        sent: ProviderCredentialSnapshot,
+        edits: Map<String, String>,
+        generation: Long,
+    ) {
+        if (outcome == ObserverSendOutcome.DeliveredResultRefused && generation != accountGeneration) return
+        val next = observerSendBookkeeping(
+            outcome = outcome,
+            sent = sent,
+            edits = edits,
+            before = ObserverScopeBookkeeping(baselineSnapshots[scope], pendingEdits[scope].orEmpty()),
+            observed = observedSnapshots[scope],
+        )
+        next.baseline?.let { baselineSnapshots[scope] = it }
+        if (next.pending.isEmpty()) pendingEdits.remove(scope) else pendingEdits[scope] = next.pending.toMutableMap()
     }
 
     /** The providers [snapshot] changed against [baseline] that a push can carry, provider id → value. */
@@ -1038,5 +1077,48 @@ object ProviderCredentialSync {
         TmdbSettingsRepository.ensureLoaded()
         MdbListSettingsRepository.ensureLoaded()
         PlayerSettingsRepository.ensureLoaded()
+    }
+}
+
+/** W4 (review C2 r3): how an observer credential send completed. */
+internal enum class ObserverSendOutcome { Committed, DeliveredResultRefused, NotDelivered }
+
+/** One scope's believed-server baseline and its held edits (provider id → value). */
+internal data class ObserverScopeBookkeeping(
+    val baseline: ProviderCredentialSnapshot?,
+    val pending: Map<String, String>,
+)
+
+/**
+ * W4 (review C2 r3): what a completed observer send of [sent] does to its scope's bookkeeping.
+ *  - [ObserverSendOutcome.Committed] (the base's success): the baseline is [sent], nothing is held.
+ *  - [ObserverSendOutcome.NotDelivered] (the base's failure): [edits] are held, the baseline stays.
+ *  - [ObserverSendOutcome.DeliveredResultRefused]: the server holds [edits]' values, so they are
+ *    baselined. Per delivered provider: the local value [observed] for the scope still equals the
+ *    delivered one (or is unknown) → its held entry is settled if it is still the one this send
+ *    recorded; it differs (edited again, or undone, since) → that local value is held as debt (an
+ *    edit against what the server now holds).
+ */
+internal fun observerSendBookkeeping(
+    outcome: ObserverSendOutcome,
+    sent: ProviderCredentialSnapshot,
+    edits: Map<String, String>,
+    before: ObserverScopeBookkeeping,
+    observed: ProviderCredentialSnapshot?,
+): ObserverScopeBookkeeping = when (outcome) {
+    ObserverSendOutcome.Committed -> ObserverScopeBookkeeping(sent, emptyMap())
+    ObserverSendOutcome.NotDelivered -> before.copy(pending = before.pending + edits)
+    ObserverSendOutcome.DeliveredResultRefused -> {
+        val local = observed?.values?.associate { it.provider to it.value }.orEmpty()
+        val pending = before.pending.toMutableMap()
+        edits.forEach { (provider, value) ->
+            val now = local[provider]
+            if (now == null || now == value) {
+                if (pending[provider] == value) pending.remove(provider)
+            } else {
+                pending[provider] = now
+            }
+        }
+        ObserverScopeBookkeeping((before.baseline ?: sent).replacingValues(from = sent, providers = edits.keys), pending)
     }
 }
