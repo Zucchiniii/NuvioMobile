@@ -9,6 +9,7 @@ import com.nuvio.app.core.identity.BoundScope
 import com.nuvio.app.core.identity.CommitKind
 import com.nuvio.app.core.identity.FollowUp
 import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.features.library.LibraryItem
@@ -126,6 +127,9 @@ object EpisodeReleaseNotificationsRepository {
      * the section it is registered there and started after the outermost unlock. Base mode
      * (composeApp): the write, then a plain launch on [scope], as [applyFromSyncEnabled] does.
      */
+    /** Tests only (review C2 r1 finding 4): called inside the stamped apply's section after its write, with its stamp. */
+    internal var syncApplyWrittenForTest: ((WorkStamp) -> Unit)? = null
+
     internal fun applyFromSyncEnabled(enabled: Boolean, bound: BoundScope) {
         IdentityGate.commitBoundWithFollowUp(
             stamp = bound.stamp,
@@ -144,6 +148,7 @@ object EpisodeReleaseNotificationsRepository {
                         errorMessage = null,
                     )
                     persist()
+                    syncApplyWrittenForTest?.invoke(bound.stamp)
                     true
                 }
             },

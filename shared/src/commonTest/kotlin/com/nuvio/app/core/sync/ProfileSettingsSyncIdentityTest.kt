@@ -10,6 +10,7 @@ import com.nuvio.app.core.identity.AccountKey
 import com.nuvio.app.core.identity.BarrierState
 import com.nuvio.app.core.identity.IdentityEpoch
 import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.IdentityLocks
 import com.nuvio.app.core.identity.IdentityRuntime
 import com.nuvio.app.core.identity.IdentityScope
 import com.nuvio.app.core.identity.resetIdentityForTest
@@ -18,6 +19,10 @@ import com.nuvio.app.features.addons.RawHttpResponse
 import com.nuvio.app.features.home.HomeCatalogSettingsSyncService
 import com.nuvio.app.features.home.SupabaseHomeCatalogSettingsBlob
 import com.nuvio.app.features.mdblist.MdbListSettingsRepository
+import com.nuvio.app.features.notifications.EpisodeReleaseNotificationRequest
+import com.nuvio.app.features.notifications.EpisodeReleaseNotificationScheduler
+import com.nuvio.app.features.notifications.EpisodeReleaseNotificationSchedulerProvider
+import com.nuvio.app.features.notifications.EpisodeReleaseNotificationsRepository
 import com.nuvio.app.features.tracking.TrackingSourceSettingsSyncService
 import com.nuvio.app.features.trakt.TraktCommentsSettings
 import com.nuvio.app.features.trakt.TraktCommentsStorage
@@ -36,6 +41,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlin.concurrent.Volatile
 import kotlin.time.TimeSource
 import kotlin.coroutines.cancellation.CancellationException
@@ -494,6 +501,58 @@ class ProfileSettingsSyncIdentityTest {
             transport.sent,
         )
         assertTrue(ProfileSettingsSync.pushDebtForTest().tokens.isEmpty())
+    }
+
+    /**
+     * Review C2 r1 finding 4: a notifications setting applied THROUGH the settings pull's apply runs
+     * the nested stamped apply: its write is made inside the pull's section (nested, depth > 1) on
+     * the pull's stamp, and its refresh is started only after the outermost unlock (depth 0), with
+     * the write already visible. Break: the settings apply calls the unstamped overload.
+     */
+    @Test
+    fun notificationsApplyThroughThePull_writesInThePullsSectionAndRefreshesAfterItsUnlock() = real {
+        EpisodeReleaseNotificationsRepository.ensureLoaded()
+        val before = EpisodeReleaseNotificationsRepository.uiState.value.isEnabled
+        val savedScheduler = EpisodeReleaseNotificationSchedulerProvider.scheduler
+        val lock = SynchronizedObject()
+        val events = mutableListOf<String>()
+        fun event(line: String) = synchronized(lock) { events += line }
+        val pullStamp = IdentityGate.stamp()
+        try {
+            EpisodeReleaseNotificationsRepository.syncApplyWrittenForTest = { stamp ->
+                event("write nested=${IdentityLocks.commitDepth > 1} pullStamp=${stamp == pullStamp}")
+            }
+            IdentityGate.afterFollowUpAdmitted = {
+                event("start depth=${IdentityLocks.commitDepth} enabled=${EpisodeReleaseNotificationsRepository.uiState.value.isEnabled}")
+            }
+            EpisodeReleaseNotificationSchedulerProvider.scheduler = object : EpisodeReleaseNotificationScheduler {
+                override suspend fun notificationsAuthorized(): Boolean = false.also { event("refresh") }
+                override suspend fun requestAuthorization(): Boolean = false
+                override suspend fun scheduleEpisodeReleaseNotifications(requests: List<EpisodeReleaseNotificationRequest>) = Unit
+                override suspend fun clearScheduledEpisodeReleaseNotifications() = Unit
+                override suspend fun showTestNotification(request: EpisodeReleaseNotificationRequest) = Unit
+            }
+            delay(300) // the load's own authorization check, if any, has run
+            synchronized(lock) { events.clear() }
+            remote.blobs[SyncPlatformProvider.platform] = buildJsonObject {
+                put("version", 4)
+                put("features", buildJsonObject {
+                    put("notifications_settings", buildJsonObject { put("episode_release_alerts_enabled", !before) })
+                })
+            }
+            assertTrue(ProfileSettingsSync.pull(slot), "applied")
+            eventually("the refresh") { synchronized(lock) { "refresh" in events } }
+            assertEquals(
+                listOf("write nested=true pullStamp=true", "start depth=0 enabled=${!before}", "refresh"),
+                synchronized(lock) { events.toList() },
+            )
+        } finally {
+            EpisodeReleaseNotificationsRepository.syncApplyWrittenForTest = null
+            IdentityGate.afterFollowUpAdmitted = {}
+            EpisodeReleaseNotificationsRepository.applyFromSyncEnabled(before)
+            delay(300)
+            EpisodeReleaseNotificationSchedulerProvider.scheduler = savedScheduler
+        }
     }
 
     /**
