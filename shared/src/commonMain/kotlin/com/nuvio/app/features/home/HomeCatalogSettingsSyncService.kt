@@ -13,6 +13,7 @@ import com.nuvio.app.core.sync.CachedSharedSettings
 import com.nuvio.app.core.sync.HOME_CATALOG_SHARED_SYNC_PLATFORM
 import com.nuvio.app.core.sync.SettingsPullToken
 import com.nuvio.app.core.sync.SettingsPushNotSent
+import com.nuvio.app.core.sync.commitSettingsApplyOffMain
 import com.nuvio.app.core.sync.completeConfirmedSettingsWrite
 import com.nuvio.app.core.sync.currentSettingsPullToken
 import com.nuvio.app.core.sync.logSettingsSectionRefused
@@ -232,7 +233,7 @@ object HomeCatalogSettingsSyncService {
         val remoteBlob = fetchRemoteBlob(profileId)
         // W4 (10.4 path (i)): the response is applied in ONE section on the pull's stamp, with its
         // bookkeeping (the cached remote, the debt consumed, the settle). Refused: nothing applied.
-        val applied = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "homeCatalogPullApply") { _ ->
+        val applied = commitSettingsApplyOffMain(pullStamp, "homeCatalogPullApply") { _ ->
             applyPulledBlob(pullToken, remoteBlob, localPayload)
         }
         logSettingsSectionRefused("home catalog apply", profileId, applied)

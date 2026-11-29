@@ -239,10 +239,20 @@ object ProfileSettingsSync {
         }
     }
 
-    /** One apply section on [stamp], timed; the block's result, or the refusal. */
-    private fun <T> applySection(stamp: WorkStamp, site: String, profileId: Int, block: (BoundScope) -> T): CommitResult<T> {
+    /**
+     * W4 test hook (review C2 r4, part B, finding 3): called at an apply section's entry, inside it,
+     * with its site. Null in production.
+     */
+    internal var applyEnteredForTest: ((site: String) -> Unit)? = null
+
+    /**
+     * One apply section on [stamp], timed; the block's result, or the refusal. Barrier mode, off
+     * the main thread by construction ([commitSettingsApplyOffMain], review C2 r4, part B, finding 3).
+     */
+    private suspend fun <T> applySection(stamp: WorkStamp, site: String, profileId: Int, block: (BoundScope) -> T): CommitResult<T> {
         var heldMs = -1L
-        val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site) { bound ->
+        val result = commitSettingsApplyOffMain(stamp, site) { bound ->
+            applyEnteredForTest?.invoke(site)
             val started = TimeSource.Monotonic.markNow()
             try {
                 block(bound)

@@ -7,6 +7,7 @@ import com.nuvio.app.core.auth.PushOutcome
 import com.nuvio.app.core.auth.SessionBoundRpc
 import com.nuvio.app.core.auth.SessionRpc
 import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.core.identity.BoundScope
 import com.nuvio.app.core.identity.CommitKind
 import com.nuvio.app.core.identity.CommitResult
 import com.nuvio.app.core.identity.IdentityGate
@@ -15,6 +16,9 @@ import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -215,6 +219,23 @@ internal fun completeConfirmedSettingsWrite(
     settingsSyncLog.i { "[SettingsSync] $what delivered outside its section slot=$slot settled=$ran" }
     return if (ran) ConfirmedWriteSettled.GuardedOutsideSection else ConfirmedWriteSettled.Dropped
 }
+
+/**
+ * W4 (review C2 r4, part B, finding 3; spec 10.6): a settings pull's APPLY section, on [stamp]
+ * (a [CommitKind.LocalWrite] [IdentityGate.commitBound]). Barrier mode: the section runs on
+ * [Dispatchers.Default] whatever dispatcher the pull was called on, so it can never run on the main
+ * thread (an apply holds the commit lock and reaches code, such as a changed TMDB language's
+ * `MetaDetailsRepository.clear()`, whose `Main.immediate` launch would run inline inside it on
+ * main). A caller already on Default (the `SyncManager` route) runs it in place, without a
+ * dispatch; [NonCancellable] keeps it running exactly when it ran before (no new cancellation
+ * point at its entry), so only its thread can change. Base mode: on the caller, as before.
+ */
+internal suspend fun <T> commitSettingsApplyOffMain(stamp: WorkStamp?, site: String, block: (BoundScope) -> T): CommitResult<T> =
+    if (IdentityGate.barrierMode) {
+        withContext(NonCancellable + Dispatchers.Default) { IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site, block) }
+    } else {
+        IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site, block)
+    }
 
 /** W4 (10.4): one console line for a section refused on its stamp; no value, key, token or URL. */
 internal fun logSettingsSectionRefused(what: String, slot: Int, result: CommitResult<*>) {

@@ -15,6 +15,7 @@ import com.nuvio.app.core.sync.SettingsAccountGeneration
 import com.nuvio.app.core.sync.SettingsPullToken
 import com.nuvio.app.core.sync.SettingsPushNotSent
 import com.nuvio.app.core.sync.TRACKING_SOURCE_SHARED_SYNC_PLATFORM
+import com.nuvio.app.core.sync.commitSettingsApplyOffMain
 import com.nuvio.app.core.sync.completeConfirmedSettingsWrite
 import com.nuvio.app.core.sync.currentSettingsPullToken
 import com.nuvio.app.core.sync.logSettingsSectionRefused
@@ -322,7 +323,7 @@ object TrackingSourceSettingsSyncService {
         // W4 (10.4 path (i)): the response is applied in ONE section on the pull's stamp, with its
         // bookkeeping. A push it decides on carries the selection captured in that section, so it
         // keeps the pull's stamp (10.4's exception) and runs after the section.
-        val applied = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "trackingSourcePullApply") { _ ->
+        val applied = commitSettingsApplyOffMain(pullStamp, "trackingSourcePullApply") { _ ->
             applyPulledSelection(profileId, pullToken, remoteJson, localSelection)
         }
         logSettingsSectionRefused("tracking source apply", profileId, applied)
