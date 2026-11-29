@@ -73,7 +73,18 @@ private data class SupabaseTrackingSourceSettingsBlob(
 class StampedSelectionSnapshot internal constructor(
     internal val profileId: Int,
     internal val stamp: WorkStamp,
-)
+    /**
+     * W4 (review C2 r4, part C, finding 2): the selection this snapshot represents, retained with
+     * it (the pair recorded in the singleton, by identity), so a barrier-mode restore restores
+     * THIS value and never whatever a later snapshot left in the singleton. Null: a snapshot that
+     * restores nothing (refused because its requested slot is not its stamp's).
+     */
+    internal val recorded: Pair<Int, TrackingSourceSelection>?,
+) {
+    /** Barrier mode: a snapshot is restored at most once, as the base's restore consumed the singleton. */
+    @Volatile
+    internal var consumed: Boolean = false
+}
 
 internal data class TrackingSourceSelection(
     val watchProgressSource: WatchProgressSource,
@@ -195,13 +206,20 @@ object TrackingSourceSettingsSyncService {
      */
     fun snapshotSelectionBeforePlatformApply(profileId: Int): StampedSelectionSnapshot? {
         val stamp = IdentityGate.stamp()
+        // W4 (review C2 r4, part C, finding 2): barrier mode, a snapshot requested for a slot its
+        // stamp does not name (a sync for A that resumed after B became active) is refused: it
+        // records nothing, so it cannot replace B's snapshot, and it restores nothing.
+        if (IdentityGate.barrierMode && stamp != null && stamp.token.scope.slot != profileId) {
+            log.i { "[SettingsSync] tracking snapshot refused slot=$profileId reason=slotMismatch" }
+            return StampedSelectionSnapshot(profileId = profileId, stamp = stamp, recorded = null)
+        }
         val recorded = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSelectionSnapshot") { _ ->
         TrackingSettingsRepository.ensureLoaded()
-        preSyncSelection = profileId to currentSelection()
+        (profileId to currentSelection()).also { preSyncSelection = it }
         }
         logSettingsSectionRefused("tracking snapshot", profileId, recorded)
         if (recorded !is CommitResult.Committed || stamp == null) return null
-        return StampedSelectionSnapshot(profileId = profileId, stamp = stamp)
+        return StampedSelectionSnapshot(profileId = profileId, stamp = stamp, recorded = recorded.value)
     }
 
     /**
@@ -212,8 +230,19 @@ object TrackingSourceSettingsSyncService {
         stamped ?: return
         val profileId = stamped.profileId
         val restored = IdentityGate.commitBound(stamped.stamp, CommitKind.LocalWrite, "trackingSelectionRestore") { _ ->
-        val snapshot = preSyncSelection?.takeIf { it.first == profileId } ?: return@commitBound
-        preSyncSelection = null
+        // W4 (review C2 r4, part C, finding 2): barrier mode restores the selection the snapshot
+        // retained (at most once), and clears the singleton only if it is still that snapshot's.
+        // Base mode: the singleton, exactly as before.
+        val snapshot = if (IdentityGate.barrierMode) {
+            val own = stamped.recorded?.takeIf { it.first == profileId && !stamped.consumed } ?: return@commitBound
+            stamped.consumed = true
+            if (preSyncSelection === own) preSyncSelection = null
+            own
+        } else {
+            val shared = preSyncSelection?.takeIf { it.first == profileId } ?: return@commitBound
+            preSyncSelection = null
+            shared
+        }
         // A user edit made since the snapshot is newer truth than the snapshot — never restore
         // over it (the pull's local-wins path owns pushing it on the retry).
         val hasUnreconciledEdit =

@@ -286,6 +286,56 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
         assertEquals(45, cap(), "refused: B's selection is unchanged")
     }
 
+    /** Moves the runtime and the active slot to [target] for the same account (a profile switch). */
+    private fun switchSlot(target: Int) {
+        SettingsSyncTestHooks.activeSlotForTest = { target }
+        epoch = epoch.next()
+        IdentityRuntime.setForTest(
+            BarrierState.initial(target).copy(scope = IdentityScope(userA, target), latestAccount = userA, epoch = epoch),
+        )
+    }
+
+    /**
+     * Review C2 r4, part C, finding 2: A's sync is descheduled before its snapshot; B becomes
+     * active, snapshots, and its platform value goes live; A resumes and snapshots under B's stamp
+     * (refused: its slot is not the stamp's, so it replaces nothing and restores nothing); B's
+     * shared pull fails and B's restore restores B's own pre-sync selection.
+     * Break: drop the slot check → A's snapshot restores its value over B's.
+     */
+    @Test
+    fun aResumedSnapshotForAnotherSlotNeverReplacesOrRestoresOverTheActiveSlots() = real {
+        val slotB = slot + 1
+        switchSlot(slotB)
+        val snapshotB = TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(slotB)
+        platformApply(45) // B's platform value is live
+        val snapshotA = TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(slot) // A resumes
+        remote.pullFailures = 1
+        assertFails { TrackingSourceSettingsSyncService.pullFromServer(slotB) }
+        TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(snapshotB)
+        assertEquals(60, cap(), "B's own pre-sync selection is restored")
+        platformApply(50)
+        TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(snapshotA)
+        assertEquals(50, cap(), "A's refused snapshot restores nothing")
+    }
+
+    /**
+     * Review C2 r4, part C, finding 2: the snapshot retains the selection it represents. Two
+     * snapshots for the same identity (the second taken after the platform apply): restoring the
+     * first restores the first's value, not what the second left in the singleton.
+     * Break: restore from the singleton.
+     */
+    @Test
+    fun aRestoreRestoresTheSelectionItsOwnSnapshotRetained() = real {
+        val first = TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(slot)
+        platformApply(45)
+        TrackingSourceSettingsSyncService.snapshotSelectionBeforePlatformApply(slot) // a later sync's snapshot (45)
+        TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(first)
+        assertEquals(60, cap(), "the first snapshot's own selection")
+        platformApply(50)
+        TrackingSourceSettingsSyncService.restoreSelectionAfterFailedPull(first)
+        assertEquals(50, cap(), "restored at most once")
+    }
+
     // ---- path (ii)
 
     /** T2 (tracking source): the observer's export is held before its capture; a new session arrives; nothing is sent with it. Break: capture the live session at send. */
