@@ -112,8 +112,18 @@ object AuthRepository {
      * A sync request taken under [ticket] failed. Returns true when the report cleared the session
      * (a deleted account): the caller stops. A report about an older session does nothing (I2).
      */
-    internal suspend fun reportSessionError(ticket: AuthTicket, error: Throwable, source: String): Boolean {
-        val kind = error.sessionErrorKind()
+    internal suspend fun reportSessionError(ticket: AuthTicket, error: Throwable, source: String): Boolean =
+        reportSessionErrorKind(ticket, error.sessionErrorKind(), source, error)
+
+    /**
+     * W4 (10.3, revision 36): [reportSessionError] for a request whose failure was already
+     * classified (the raw path's `sessionErrorKindOf`). Same report and return as the Throwable
+     * overload for the same kind; the log line carries no exception.
+     */
+    internal suspend fun reportSessionError(ticket: AuthTicket, kind: SessionErrorKind, source: String): Boolean =
+        reportSessionErrorKind(ticket, kind, source, error = null)
+
+    private suspend fun reportSessionErrorKind(ticket: AuthTicket, kind: SessionErrorKind, source: String, error: Throwable?): Boolean {
         if (kind != SessionErrorKind.Other) log.w(error) { "$source failed: $kind" }
         return driver.reportSessionError(ticket, kind)
     }
