@@ -535,6 +535,8 @@ object ProviderCredentialSync {
                 .getOrElse { throw CancellationException("Provider credential sync target changed") }
             val localByProvider = postPullSnapshot.values.associate { it.provider to it.value }
             val concurrentEdits = postPullSnapshot.providersDifferingFrom(localSnapshot)
+            // W4 (review C2 r4, part A, finding 2): the held providers this apply retired as undos.
+            var undone = emptySet<String>()
             if (IdentityGate.barrierMode) {
                 // W4 (10.4, r7-2): undo before overlay — the base's undo rule (handleLocalSnapshot),
                 // per held provider: one whose live value is back at the believed-server baseline
@@ -544,16 +546,20 @@ object ProviderCredentialSync {
                     val held = pendingEdits[credentialScope]
                     val baselineByProvider = baselineSnapshots[credentialScope]?.values?.associate { it.provider to it.value }
                     if (held != null && baselineByProvider != null) {
-                        held.keys.filter { provider ->
+                        undone = held.keys.filter { provider ->
                             val live = localByProvider[provider]
                             live != null && baselineByProvider[provider] == live
-                        }.forEach { provider -> held.remove(provider) }
+                        }.toSet()
+                        undone.forEach { provider -> held.remove(provider) }
                         if (held.isEmpty()) pendingEdits.remove(credentialScope)
                     }
                 }
             }
             val heldProviders = synchronized(stateLock) { pendingEdits[credentialScope]?.keys?.toSet() }.orEmpty()
-            val overlay = (heldProviders + concurrentEdits)
+            // W4 (review C2 r4, part A, finding 2), barrier mode: a provider retired as an undo is not
+            // overlaid or replayed, even when the undo happened during this pull (and so also reads
+            // as a concurrent edit): the server's value applies. Base mode: `undone` is empty.
+            val overlay = (heldProviders + concurrentEdits - undone)
                 .mapNotNull { provider -> localByProvider[provider]?.let { provider to it } }
                 .toMap()
             val finalSnapshot = mergedSnapshot.overlayingPendingEdits(overlay)

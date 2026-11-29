@@ -581,6 +581,34 @@ class ProviderCredentialSyncIdentityTest {
         assertEquals(emptyList(), transport.sent, "the undone edit is never replayed")
     }
 
+    /**
+     * Review C2 r4, part A, finding 2: the server and baseline hold A; a failed observer push holds
+     * B; a pull starts with local B; while its rows are in flight the user undoes to A; the pull
+     * returns C → C is applied locally and nothing is pushed for MDBList (the undo is retired, not
+     * overlaid as a concurrent edit). Break: do not exclude the undone providers from the overlay.
+     */
+    @Test
+    fun credentialUndoDuringAPull_theServersValueWinsAndNothingIsReplayed() = real {
+        baselinedAt("A", observe = true)
+        transport.failNext = 1
+        MdbListSettingsRepository.setApiKey("B")
+        eventually("the edit held") { bookkeeping().contains("pending user-a/$slot=mdblist:B") }
+        remote.rows = listOf(row("C"))
+        remote.pullEntered = CompletableDeferred()
+        remote.pullGate = CompletableDeferred()
+        val pull = async { syncCatching() }
+        remote.pullEntered!!.await() // the pull read local B
+        MdbListSettingsRepository.setApiKey("A") // the undo, while the rows are in flight
+        remote.pullGate!!.complete(Unit)
+        assertTrue(pull.await().isSuccess)
+        remote.pullEntered = null
+        remote.pullGate = null
+        delay(1_000) // the observer's queued emission for A
+        assertEquals("C", localKey())
+        assertEquals(listOf("push all p$slot mdblist=B $a1 failed"), transport.sent, "the undone edit is never replayed")
+        assertEquals(emptyList(), bookkeeping().filter { it.startsWith("pending") })
+    }
+
     // ---- path (iv): the observer
 
     /**
