@@ -7,11 +7,14 @@ import com.nuvio.app.core.auth.PushOutcome
 import com.nuvio.app.core.auth.SessionBoundRpc
 import com.nuvio.app.core.auth.SessionRpc
 import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.core.identity.CommitKind
 import com.nuvio.app.core.identity.CommitResult
 import com.nuvio.app.core.identity.IdentityGate
 import com.nuvio.app.core.identity.IdentityScope
 import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -125,6 +128,92 @@ internal suspend fun sendBoundSettingsPush(
     }
     val outcome = sender.post(capture, rpc, params, label = "slot=$slot")
     if (outcome !is PushOutcome.Delivered) throw SettingsPushNotSent("not delivered")
+}
+
+/**
+ * W4 (review C2 r4, part C, finding 3): what a delivered write's bookkeeping outside its result
+ * section is guarded by: the service's account wipe. [runIfUnwiped] runs [block] only if no wipe
+ * has happened since [generation()][generation] returned `sentAt`, atomically with the wipe, so the
+ * bookkeeping can never recreate state in an account state cleared after the send started.
+ */
+internal interface SettingsWipeGuard {
+    fun generation(): Long
+    fun runIfUnwiped(sentAt: Long, block: () -> Unit): Boolean
+}
+
+/**
+ * The [SettingsWipeGuard] the home-catalog and tracking-source services use: a generation bumped,
+ * under the same lock, by the service's own clear path ([clear]).
+ */
+internal class SettingsAccountGeneration : SettingsWipeGuard {
+    private val lock = SynchronizedObject()
+    private var value = 0L
+
+    override fun generation(): Long = synchronized(lock) { value }
+
+    /** The service's account-state clear, run under the guard's lock with the generation bumped first. */
+    fun clear(block: () -> Unit): Unit = synchronized(lock) {
+        value++
+        block()
+    }
+
+    override fun runIfUnwiped(sentAt: Long, block: () -> Unit): Boolean = synchronized(lock) {
+        if (value != sentAt) return@synchronized false
+        block()
+        true
+    }
+}
+
+/**
+ * The bookkeeping a confirmed settings write owes when its result section is refused: [block],
+ * run under [guard] with the generation read when the send started ([sentAt]). [block] itself
+ * must be keyed to the send's captured identity (its token / account and slot) and must only
+ * settle debts that existed when the send started, never one recorded after it.
+ */
+internal class GuardedDeliveredBookkeeping(
+    val guard: SettingsWipeGuard,
+    val sentAt: Long,
+    val block: () -> Unit,
+)
+
+/** How [completeConfirmedSettingsWrite] settled a confirmed write. */
+internal enum class ConfirmedWriteSettled {
+    /** The result section committed: [inSection] ran, exactly the base's bookkeeping. */
+    InSection,
+    /** The result section was refused and the guarded delivered bookkeeping ran. */
+    GuardedOutsideSection,
+    /** The result section was refused and the account was wiped since the send started (or nothing was owed): nothing ran. */
+    Dropped,
+}
+
+/**
+ * W4 (review C2 r4, part C, finding 3): the ONE completion of a bound settings write whose send was
+ * confirmed (a 2xx from the session-bound path, or a library call that returned). The write is
+ * delivered whatever happens to its result section, as in the base: [inSection] (the base's result
+ * bookkeeping, unchanged) runs in the result section on [stamp]; if that section is refused, the
+ * caller's delivered bookkeeping still runs, but only as [whenRefused]: keyed to the send's
+ * identity, guarded by the account wipe, and unable to erase a debt recorded after the send
+ * started. Callers report the write as delivered in every case; a failed send never comes here.
+ *
+ * The home-catalog and tracking-source services complete every bound write here. Another bound
+ * settings write (ProfileSettingsSync, ProviderCredentialSync) can adopt it by calling it after
+ * its confirmed send with its result section's body as [inSection] and its own identity-guarded
+ * delivered path as [whenRefused] (its wipe generation behind a [SettingsWipeGuard]).
+ */
+internal fun completeConfirmedSettingsWrite(
+    stamp: WorkStamp,
+    site: String,
+    what: String,
+    slot: Int,
+    inSection: () -> Unit,
+    whenRefused: GuardedDeliveredBookkeeping?,
+): ConfirmedWriteSettled {
+    val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, site) { _ -> inSection() }
+    logSettingsSectionRefused(what, slot, result)
+    if (result is CommitResult.Committed) return ConfirmedWriteSettled.InSection
+    val ran = whenRefused?.let { it.guard.runIfUnwiped(it.sentAt, it.block) } ?: false
+    settingsSyncLog.i { "[SettingsSync] $what delivered outside its section slot=$slot settled=$ran" }
+    return if (ran) ConfirmedWriteSettled.GuardedOutsideSection else ConfirmedWriteSettled.Dropped
 }
 
 /** W4 (10.4): one console line for a section refused on its stamp; no value, key, token or URL. */

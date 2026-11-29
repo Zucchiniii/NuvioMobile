@@ -10,9 +10,12 @@ import com.nuvio.app.core.identity.IdentityGate
 import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.core.sync.CachedSharedSettings
+import com.nuvio.app.core.sync.GuardedDeliveredBookkeeping
+import com.nuvio.app.core.sync.SettingsAccountGeneration
 import com.nuvio.app.core.sync.SettingsPullToken
 import com.nuvio.app.core.sync.SettingsPushNotSent
 import com.nuvio.app.core.sync.TRACKING_SOURCE_SHARED_SYNC_PLATFORM
+import com.nuvio.app.core.sync.completeConfirmedSettingsWrite
 import com.nuvio.app.core.sync.currentSettingsPullToken
 import com.nuvio.app.core.sync.logSettingsSectionRefused
 import com.nuvio.app.core.sync.mergeSharedSettingsJson
@@ -273,6 +276,13 @@ object TrackingSourceSettingsSyncService {
     @Volatile
     private var failedPush: FailedPush? = null
 
+    /**
+     * W4 (review C2 r4, part C, finding 3): bumped by [clearAccountState] under its lock, so a
+     * delivered push's bookkeeping outside its refused result section never writes into an account
+     * state wiped after the send started.
+     */
+    private val accountGeneration = SettingsAccountGeneration()
+
     private data class FailedPush(
         val token: SettingsPullToken,
         val selection: TrackingSourceSelection,
@@ -317,7 +327,7 @@ object TrackingSourceSettingsSyncService {
         }
         logSettingsSectionRefused("tracking source apply", profileId, applied)
         val owed = (applied as? CommitResult.Committed)?.value ?: return
-        val pushed = pushToRemote(pullToken, owed.selection, pullStamp)
+        val pushed = pushToRemote(pullToken, owed.selection, pullStamp, owed.reconcileCount)
         if (owed.settleAfterPush) {
             val settled = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "trackingSourceSeedResult") { _ ->
             markInitialPullComplete(pullToken)
@@ -494,7 +504,7 @@ object TrackingSourceSettingsSyncService {
                     }
                     logSettingsSectionRefused("tracking source push build", token.profileId, built)
                     val (payload, pushCount) = (built as? CommitResult.Committed)?.value ?: return@collect
-                    if (pushToRemote(token, payload, stamp)) {
+                    if (pushToRemote(token, payload, stamp, pushCount)) {
                         val reconciled = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourceObserverResult") { _ ->
                         reconcileEditCount(token.profileId, pushCount)
                         }
@@ -504,7 +514,7 @@ object TrackingSourceSettingsSyncService {
         }
     }
 
-    fun clearAccountState() {
+    fun clearAccountState() = accountGeneration.clear {
         observeJob?.cancel()
         observeJob = null
         completedInitialPull = null
@@ -518,11 +528,28 @@ object TrackingSourceSettingsSyncService {
      * W4 (10.4 path (ii)): every step on [stamp] (the caller chose it by the stamp rule): the
      * payload is built in the export section, sent with the session captured for the stamp, and
      * the result bookkeeping (success or the owed `failedPush`) is done in a section on it. A
-     * refused section is a failed send; a refused failure section records nothing.
+     * refused export is a failed send; a refused failure section records nothing.
+     *
+     * W4 (review C2 r4, part C, finding 3): a confirmed send is a delivered push, as in the base,
+     * whatever happens to its result section: it completes through [completeConfirmedSettingsWrite].
+     * The result section keeps the base's bookkeeping and also reconciles [reconcileCount] (the
+     * caller's own reconcile section after it stays, a no-op then). If the result section is
+     * refused, the debt this send settles is still settled, guarded: only the `failedPush` it
+     * observed when its export was built (never one recorded after), only [reconcileCount] (a count
+     * captured before the send, so a newer edit stays owed), and only if the account was not wiped
+     * since the send started. The cache is not written outside the section.
      */
-    private suspend fun pushToRemote(token: SettingsPullToken, selection: TrackingSourceSelection, stamp: WorkStamp): Boolean =
-        runCatching {
+    private suspend fun pushToRemote(
+        token: SettingsPullToken,
+        selection: TrackingSourceSelection,
+        stamp: WorkStamp,
+        reconcileCount: Int? = null,
+    ): Boolean {
+        val sentAt = accountGeneration.generation()
+        var debtAtSend: FailedPush? = null
+        return runCatching {
             val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "trackingSourcePushExport") { _ ->
+            debtAtSend = failedPush
             val jsonElement = mergedSharedPayloadJson(token, selection)
 
             val params = buildJsonObject {
@@ -545,13 +572,24 @@ object TrackingSourceSettingsSyncService {
                 beforeCapture = gatePauseForTest?.let { pause -> { pause("beforeCapture") } },
                 libraryPush = { remote.push(it) },
             )
-            val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourcePushResult") { _ ->
+            completeConfirmedSettingsWrite(
+                stamp = stamp,
+                site = "trackingSourcePushResult",
+                what = "tracking source push result",
+                slot = token.profileId,
+                inSection = {
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             if (failedPush?.token == token) failedPush = null
+            reconcileCount?.let { reconcileEditCount(token.profileId, it) }
             log.d { "pushToRemote — success" }
-            }
-            logSettingsSectionRefused("tracking source push result", token.profileId, result)
-            if (result !is CommitResult.Committed) throw SettingsPushNotSent("result refused")
+                },
+                whenRefused = GuardedDeliveredBookkeeping(accountGeneration, sentAt) {
+                    val settled = debtAtSend
+                    if (settled != null && settled.token == token && failedPush === settled) failedPush = null
+                    reconcileCount?.let { reconcileEditCount(token.profileId, it) }
+                },
+            )
+            Unit
         }.fold(
             onSuccess = { true },
             onFailure = { e ->
@@ -566,6 +604,7 @@ object TrackingSourceSettingsSyncService {
                 false
             },
         )
+    }
 
     private fun hasCompletedInitialPull(token: SettingsPullToken): Boolean =
         completedInitialPull == token

@@ -13,6 +13,7 @@ import com.nuvio.app.core.sync.CachedSharedSettings
 import com.nuvio.app.core.sync.HOME_CATALOG_SHARED_SYNC_PLATFORM
 import com.nuvio.app.core.sync.SettingsPullToken
 import com.nuvio.app.core.sync.SettingsPushNotSent
+import com.nuvio.app.core.sync.completeConfirmedSettingsWrite
 import com.nuvio.app.core.sync.currentSettingsPullToken
 import com.nuvio.app.core.sync.logSettingsSectionRefused
 import com.nuvio.app.core.sync.mergeSharedSettingsJson
@@ -401,14 +402,24 @@ object HomeCatalogSettingsSyncService {
                 beforeCapture = gatePauseForTest?.let { pause -> { pause("beforeCapture") } },
                 libraryPush = { remote.push(it) },
             )
-            val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "homeCatalogPushResult") { _ ->
+            // W4 (review C2 r2, the Home equivalent of finding 4; r4 part C, finding 3: through the
+            // shared completion): a refused result section after a confirmed send is still a
+            // delivered push, as in the base (one successful write, no re-recorded debt, no failed
+            // repair); only the cache write is refused with it. Nothing is owed outside the
+            // section: this service's debts are consumed before the send and re-recorded only on
+            // a failed send, so a debt recorded after the send started stays owed.
+            completeConfirmedSettingsWrite(
+                stamp = stamp,
+                site = "homeCatalogPushResult",
+                what = "home catalog push result",
+                slot = token.profileId,
+                inSection = {
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             log.d { "pushToRemote — success" }
-            }
-            // W4 (review C2 r2, the Home equivalent of finding 4): a refused result section after a
-            // confirmed send is still a delivered push, as in the base (one successful write, no
-            // re-recorded debt, no failed repair); only the cache write is refused with it.
-            logSettingsSectionRefused("home catalog push result", token.profileId, result)
+                },
+                whenRefused = null,
+            )
+            Unit
         }.fold(
             onSuccess = { true },
             onFailure = { e ->

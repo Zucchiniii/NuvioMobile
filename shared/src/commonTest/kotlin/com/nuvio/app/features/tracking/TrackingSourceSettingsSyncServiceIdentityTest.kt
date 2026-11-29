@@ -93,7 +93,15 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
     private class Transport : PushTransport {
         val sent = mutableListOf<String>()
         @Volatile var failures = 0
+        /** Holds the next request in flight until completed; [holdEntered] completes when it is held. */
+        @Volatile var holdNext: CompletableDeferred<Unit>? = null
+        @Volatile var holdEntered: CompletableDeferred<Unit>? = null
         override suspend fun post(url: String, headers: Map<String, String>, body: String): RawHttpResponse {
+            holdNext?.let { hold ->
+                holdNext = null
+                holdEntered?.complete(Unit)
+                hold.await()
+            }
             val parameters = Json.parseToJsonElement(body).jsonObject
             val json = parameters["p_settings_json"]!!.jsonObject
             val line = "push p${parameters["p_profile_id"]!!.jsonPrimitive.content} " +
@@ -373,6 +381,64 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
         afterDebounce()
         assertEquals(listOf("push p$slot $a1 cap=30 failed", "push p$slot ${bearer(userA, 3)} cap=30"), transport.sent)
         assertEquals(30, cap(), "the owed selection is restored locally")
+    }
+
+    /**
+     * A's edit fails (owed as `failedPush`); A's next pull retries it and the retry is held in the
+     * transport; the profile is switched away; the retry is delivered (its result section refused).
+     */
+    private suspend fun CoroutineScope.anOwedRetryDeliveredWhileSwitchedAway(duringHold: suspend () -> Unit = {}) {
+        settled()
+        observing()
+        transport.failures = 1
+        TrackingSettingsRepository.setContinueWatchingDaysCap(30)
+        afterDebounce() // fails: owed to A
+        val entered = CompletableDeferred<Unit>()
+        val hold = CompletableDeferred<Unit>()
+        transport.holdEntered = entered
+        transport.holdNext = hold
+        remote.json = remoteJson(60)
+        val pull = async { TrackingSourceSettingsSyncService.pullFromServer(slot) } // the owed edit wins and is retried
+        entered.await() // the retry is in flight
+        duringHold()
+        switchSlot(slot + 1) // switched away
+        hold.complete(Unit) // delivered; its result section is refused
+        pull.await()
+    }
+
+    /**
+     * Review C2 r4, part C, finding 3: the delivered retry settles its debt outside the refused
+     * result section, as the base did after a success: on the return, the pull resends nothing and
+     * the edit count is reconciled. Break: tie the delivered bookkeeping to the result section.
+     */
+    @Test
+    fun aRetryDeliveredWhileSwitchedAwayIsNotResentOnTheReturn() = real {
+        anOwedRetryDeliveredWhileSwitchedAway()
+        switchSlot(slot) // back to A
+        remote.json = remoteJson(30) // the server holds the delivered value
+        TrackingSourceSettingsSyncService.pullFromServer(slot)
+        afterDebounce()
+        assertEquals(listOf("push p$slot $a1 cap=30 failed", "push p$slot $a1 cap=30"), transport.sent, "nothing resent")
+        assertEquals(30, cap())
+    }
+
+    /**
+     * Review C2 r4, part C, finding 3: an edit made after the held send started is a newer debt the
+     * delivered send never settles: on the return, the pull pushes it. Break: let the completion
+     * reconcile the live edit count (erasing the newer debt).
+     */
+    @Test
+    fun anEditMadeAfterTheHeldSendStartedStaysOwed() = real {
+        anOwedRetryDeliveredWhileSwitchedAway(duringHold = { TrackingSettingsRepository.setContinueWatchingDaysCap(40) })
+        switchSlot(slot) // back to A
+        remote.json = remoteJson(30)
+        TrackingSourceSettingsSyncService.pullFromServer(slot)
+        assertEquals(
+            listOf("push p$slot $a1 cap=30 failed", "push p$slot $a1 cap=30", "push p$slot $a1 cap=40"),
+            transport.sent,
+            "the newer edit is pushed on the return",
+        )
+        assertEquals(40, cap())
     }
 
     /** A refused capture (expired session) is a failed send: owed, and the next pull sends it (today's handling). */
