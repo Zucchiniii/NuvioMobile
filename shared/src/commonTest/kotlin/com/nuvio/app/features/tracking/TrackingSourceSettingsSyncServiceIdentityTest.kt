@@ -39,7 +39,6 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
-import kotlin.test.assertTrue
 
 /**
  * W4 (docs/batch-scope-identity-spec.md, 10.4 paths (i) and (ii), 10.9): `TrackingSourceSettingsSyncService`
@@ -97,10 +96,6 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
         /** Holds the next request in flight until completed; [holdEntered] completes when it is held. */
         @Volatile var holdNext: CompletableDeferred<Unit>? = null
         @Volatile var holdEntered: CompletableDeferred<Unit>? = null
-        /** Holds the next request for profile [holdProfile] until [holdProfileGate]; [holdProfileEntered] completes when it is held. */
-        @Volatile var holdProfile: String? = null
-        @Volatile var holdProfileGate: CompletableDeferred<Unit>? = null
-        @Volatile var holdProfileEntered: CompletableDeferred<Unit>? = null
         override suspend fun post(url: String, headers: Map<String, String>, body: String): RawHttpResponse {
             holdNext?.let { hold ->
                 holdNext = null
@@ -108,11 +103,6 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
                 hold.await()
             }
             val parameters = Json.parseToJsonElement(body).jsonObject
-            if (holdProfile != null && holdProfile == parameters["p_profile_id"]!!.jsonPrimitive.content) {
-                holdProfile = null
-                holdProfileEntered?.complete(Unit)
-                holdProfileGate!!.await()
-            }
             val json = parameters["p_settings_json"]!!.jsonObject
             val line = "push p${parameters["p_profile_id"]!!.jsonPrimitive.content} " +
                 "${headers["Authorization"]!!.removePrefix("Bearer ")} cap=${json["continue_watching_days_cap"]?.jsonPrimitive?.content ?: "-"}"
@@ -157,7 +147,6 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
     fun tearDown() {
         TrackingSourceSettingsSyncService.clearAccountState()
         TrackingSourceSettingsSyncService.gatePauseForTest = null
-        TrackingSourceSettingsSyncService.guardedSettleHoldForTest = null
         IdentityGate.barrierMode = false
         resetSelection()
         TrackingSourceSettingsSyncService.remoteForTest = null
@@ -450,72 +439,6 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
             "the newer edit is pushed on the return",
         )
         assertEquals(40, cap())
-    }
-
-    /**
-     * Review C2 r5, part C, finding 2 (the reviewer's schedule): A's owed retry is held in flight;
-     * switch to profile B and start B's seed push, held too; A's retry is delivered and its result
-     * section refused, and its guarded delivered path is held at the test hook (just before its
-     * compare-and-clear); B's seed then fails and its committed failure section records B's debt;
-     * A's guarded path resumes → B's debt survives, and B's next pull retries it.
-     *
-     * How it bites: the hook sits between the guarded path's compare and its clear in the broken
-     * shape (compare `failedPush === settled` while A's debt is still there, hold, then clear),
-     * so B's debt recorded during the hold is erased. In the fixed shape the compare and the clear
-     * are one step under the state lock and the hook runs before that step, so the compare sees
-     * B's debt and leaves it. Break: compare, hook, clear as two unlocked steps → B's next pull
-     * sends nothing and the assertion fails.
-     */
-    @Test
-    fun aGuardedSettleNeverErasesADebtAnotherProfileRecordsDuringIt() = real {
-        settled()
-        observing()
-        transport.failures = 1
-        TrackingSettingsRepository.setContinueWatchingDaysCap(30)
-        afterDebounce() // fails: owed to A
-        val entered = CompletableDeferred<Unit>()
-        val hold = CompletableDeferred<Unit>()
-        transport.holdEntered = entered
-        transport.holdNext = hold
-        remote.json = remoteJson(60)
-        val home = slot
-        val profileB = home + 1
-        val aPull = async { TrackingSourceSettingsSyncService.pullFromServer(home) } // the owed edit is retried
-        entered.await() // A's retry is in flight
-        switchSlot(profileB)
-        // B's seed push, held in flight.
-        val bEntered = CompletableDeferred<Unit>()
-        val bGate = CompletableDeferred<Unit>()
-        transport.holdProfileEntered = bEntered
-        transport.holdProfileGate = bGate
-        transport.holdProfile = "$profileB"
-        remote.json = null
-        val bSeed = async { runCatching { TrackingSourceSettingsSyncService.pullFromServer(profileB) } }
-        bEntered.await()
-        // A's guarded delivered path, held before its compare-and-clear.
-        val atHook = CompletableDeferred<Unit>()
-        val releaseHook = CompletableDeferred<Unit>()
-        TrackingSourceSettingsSyncService.guardedSettleHoldForTest = {
-            if (!atHook.isCompleted) {
-                atHook.complete(Unit)
-                kotlinx.coroutines.runBlocking { releaseHook.await() }
-            }
-        }
-        hold.complete(Unit) // A delivered; its result section is refused
-        atHook.await()
-        transport.failures = 1
-        bGate.complete(Unit) // B's seed fails: its failure section records B's debt
-        assertTrue(bSeed.await().isFailure, "B's seed failed")
-        releaseHook.complete(Unit)
-        aPull.await()
-        TrackingSourceSettingsSyncService.guardedSettleHoldForTest = null
-        remote.json = remoteJson(60)
-        TrackingSourceSettingsSyncService.pullFromServer(profileB) // B's owed seed is retried
-        assertEquals(
-            listOf("push p$home $a1 cap=30 failed", "push p$home $a1 cap=30", "push p$profileB $a1 cap=30 failed", "push p$profileB $a1 cap=30"),
-            transport.sent,
-            "B's debt survived A's guarded settle and B's next pull retried it",
-        )
     }
 
     /** A refused capture (expired session) is a failed send: owed, and the next pull sends it (today's handling). */

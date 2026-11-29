@@ -292,8 +292,9 @@ object TrackingSourceSettingsSyncService {
     private val pushDebtLock = SynchronizedObject()
 
     /**
-     * W4 test hook (review C2 r5, part C, finding 2): called by the guarded delivered path just
-     * before its locked compare-and-clear, outside the lock. Null in production.
+     * W4 test hook (review C2 r5, part C, finding 2; C2 final delta, part Y): called by the guarded
+     * delivered path INSIDE its locked compare-and-clear, between the compare and the clear. Null
+     * in production.
      */
     internal var guardedSettleHoldForTest: (() -> Unit)? = null
 
@@ -610,12 +611,13 @@ object TrackingSourceSettingsSyncService {
                 },
                 whenRefused = GuardedDeliveredBookkeeping(accountGeneration, sentAt) {
                     val settled = debtAtSend
-                    guardedSettleHoldForTest?.invoke()
                     // Review C2 r5, part C, finding 2: ONE step under the state lock: the compare
                     // and the clear (and the count) can no longer be split by another profile's
                     // failure section recording its debt.
                     synchronized(pushDebtLock) {
-                        if (settled != null && settled.token == token && failedPush === settled) failedPush = null
+                        val matches = settled != null && settled.token == token && failedPush === settled
+                        guardedSettleHoldForTest?.invoke()
+                        if (matches) failedPush = null
                         reconcileCount?.let { reconcileEditCountLocked(token.profileId, it) }
                     }
                 },
