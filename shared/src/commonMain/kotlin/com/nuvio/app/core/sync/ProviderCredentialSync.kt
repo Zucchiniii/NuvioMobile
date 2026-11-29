@@ -152,10 +152,16 @@ object ProviderCredentialSync {
     private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
 
     /**
-     * W4 test hold points (null in production): "afterSeedExport", "beforeCapture:seed",
+     * W4 test hold points (null in production): "beforeLocalRead", "afterSeedExport", "beforeCapture:seed",
      * "beforeCapture:replay", "beforeCapture:observer", "beforeSanitise", "observerBeforeStamp".
      */
     internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
+
+    /** W4 test seam (null in production): called with the site at the entry of the pull's apply section. */
+    internal var applyEnteredForTest: ((site: String) -> Unit)? = null
+
+    /** W4 test seam (null in production): called at each [ensureRepositoriesLoaded]. */
+    internal var repositoriesLoadForTest: (() -> Unit)? = null
 
     /**
      * W4 test seam (null in production, where the reports go to `AuthRepository.reportSessionError`
@@ -365,7 +371,10 @@ object ProviderCredentialSync {
     }
 
     suspend fun syncFromRemote(profileId: Int): Boolean = syncMutex.withLock {
-        ensureRepositoriesLoaded()
+        // W4 (review C2 r4, part A, follow-on 2): the repository first load can read the slot's
+        // storage and install it in the repository's shared state, so in barrier mode it runs in
+        // the local-read section on the pull's stamp below, never before the stamp. Base mode: here.
+        if (!IdentityGate.barrierMode) ensureRepositoriesLoaded()
         val credentialScope = currentScope(profileId) ?: return@withLock false
         // W4 (10.4 path (iv)): the stamp every section of this pull decides on, taken at its entry
         // before any suspension (the pull itself stays on the library client). Barrier mode: null
@@ -376,8 +385,11 @@ object ProviderCredentialSync {
         }
         val ticket = AuthRepository.sessionTicket()
         try {
-            // W4 (10.4, r6-1): the seed's local input is captured in a section on the pull's stamp.
+            // W4 (10.4, r6-1): the seed's local input is captured in a section on the pull's stamp
+            // (barrier mode: with the repository first load, review C2 r4, part A, follow-on 2).
+            gatePauseForTest?.invoke("beforeLocalRead")
             val localSection = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "credentialPullLocal") { _ ->
+                if (IdentityGate.barrierMode) ensureRepositoriesLoaded()
                 currentSnapshot(profileId)
             }
             logSettingsSectionRefused("credential pull local", profileId, localSection)
@@ -525,8 +537,10 @@ object ProviderCredentialSync {
             requireCurrentScope(credentialScope)
             // W4 (10.4 path (iv), section 1): the post-pull read, the overlay, every setter and the
             // apply-time bookkeeping run in ONE section on the pull's stamp (every setter under
-            // applySnapshot is synchronous).
-            val applySection = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "credentialPullApply") { _ ->
+            // applySnapshot is synchronous). Review C2 r4, part A, follow-on 1: barrier mode runs it
+            // off the main thread (commitSettingsApplyOffMain); base mode on the caller, as before.
+            val applySection = commitSettingsApplyOffMain(pullStamp, "credentialPullApply") { _ ->
+            applyEnteredForTest?.invoke("credentialPullApply")
             // Fork: runCatching — a profile switch racing the guard above can still slip past it
             // before currentSnapshot()'s own `check` runs; surface that as a cancellation (like
             // every other post-pull guard here) instead of letting SyncManager.runStep treat a
@@ -1099,6 +1113,7 @@ object ProviderCredentialSync {
     }
 
     private fun ensureRepositoriesLoaded() {
+        repositoriesLoadForTest?.invoke()
         DebridSettingsRepository.ensureLoaded()
         TmdbSettingsRepository.ensureLoaded()
         MdbListSettingsRepository.ensureLoaded()
