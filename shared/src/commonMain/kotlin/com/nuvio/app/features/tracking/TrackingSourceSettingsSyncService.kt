@@ -163,7 +163,10 @@ object TrackingSourceSettingsSyncService {
     internal var sessionRpcForTest: SessionBoundRpc? = null
     private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
 
-    /** W4 test hold point: called with "beforeCapture" just before a barrier-mode capture. Null in production. */
+    /**
+     * W4 test hold points (null in production): "beforeInitialRead" between the pull's stamp and its
+     * initial-read section, "beforeCapture" just before a barrier-mode capture.
+     */
     internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
 
     @Volatile
@@ -255,8 +258,17 @@ object TrackingSourceSettingsSyncService {
             log.i { "[SettingsSync] tracking source pull refused slot=$profileId reason=notOpen" }
             return
         }
-        TrackingSettingsRepository.ensureLoaded()
-        val localSelection = currentSelection()
+        // W4 (review C2 r4, part C, finding 1): the initial read runs in a section on the pull's
+        // stamp: `ensureLoaded` can read the slot's storage and install it in the repository's
+        // shared state, so outside a section a profile switch could land between that read and
+        // that install. Refused: the pull stops here. Base mode: the block runs at once, as before.
+        gatePauseForTest?.invoke("beforeInitialRead")
+        val initialRead = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "trackingSourcePullInitialRead") { _ ->
+            TrackingSettingsRepository.ensureLoaded()
+            currentSelection()
+        }
+        logSettingsSectionRefused("tracking source initial read", profileId, initialRead)
+        val localSelection = (initialRead as? CommitResult.Committed)?.value ?: return
         // A fetch failure propagates so runOrderedProfileSync records this step as failed and the
         // full pull is retried, instead of the sync being stamped fresh with the shared selection
         // silently unapplied.

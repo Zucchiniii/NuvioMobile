@@ -248,6 +248,24 @@ class TrackingSourceSettingsSyncServiceIdentityTest {
     }
 
     /**
+     * Review C2 r4, part C, finding 1: the pull's initial read (`ensureLoaded` and the local
+     * selection) runs in a section on the pull's stamp; a stamp that no longer commits when the
+     * read is due stops the pull before it reads or fetches. Break: the read outside the section.
+     */
+    @Test
+    fun aPullWhoseStampIsStaleAtItsInitialReadReadsAndFetchesNothing() = real {
+        remote.json = remoteJson(90)
+        val (paused, release) = pauseAt("beforeInitialRead")
+        val pull = async { TrackingSourceSettingsSyncService.pullFromServer(slot) }
+        paused.await()
+        openAs(userA, serial = 2) // a new epoch on the same (account, slot)
+        release.complete(Unit)
+        pull.await()
+        assertEquals(emptyList(), remote.calls, "refused before the request")
+        assertEquals(60, cap(), "nothing applied")
+    }
+
+    /**
      * `TrackingRestoreHeldFailureTest`: the snapshot is taken under A; the pull is held; B signs in
      * on the same slot (and B's platform value is live); the pull fails, and the restore is refused:
      * B's selection is unchanged. Break: restore under a fresh stamp.

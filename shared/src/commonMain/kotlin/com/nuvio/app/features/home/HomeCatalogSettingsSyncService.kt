@@ -156,7 +156,8 @@ object HomeCatalogSettingsSyncService {
     private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
 
     /**
-     * W4 test hold points (null in production): "beforeCapture" just before a barrier-mode capture,
+     * W4 test hold points (null in production): "beforeInitialRead" between the pull's stamp and its
+     * initial-read section, "beforeCapture" just before a barrier-mode capture,
      * "beforeRepair" between the pull's apply section and its repair push, "deferredPush" before
      * an owed push takes its stamp.
      */
@@ -212,7 +213,18 @@ object HomeCatalogSettingsSyncService {
             log.i { "[SettingsSync] home catalog pull refused slot=$profileId reason=notOpen" }
             return
         }
-        val localPayload = HomeCatalogSettingsRepository.exportToSyncPayload()
+        // W4 (review C2 r4, part C, finding 1): the initial read runs in a section on the pull's
+        // stamp. On a first load it reads the slot's stored payload AND installs it in the
+        // repository's shared cache, so outside a section a profile switch could reset the
+        // repository and load the new slot between that read and that install, leaving this
+        // pull's slot's values live for the new one. Refused: the pull stops here (nothing read,
+        // nothing fetched). Base mode: the block runs at once, as before.
+        gatePauseForTest?.invoke("beforeInitialRead")
+        val initialRead = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "homeCatalogPullInitialRead") { _ ->
+            HomeCatalogSettingsRepository.exportToSyncPayload()
+        }
+        logSettingsSectionRefused("home catalog initial read", profileId, initialRead)
+        val localPayload = (initialRead as? CommitResult.Committed)?.value ?: return
         // A fetch failure propagates so runOrderedProfileSync records this step as failed and
         // the full pull is retried, instead of the sync being stamped fresh with the remote
         // catalog settings silently unapplied (same rule as TrackingSourceSettingsSyncService).
