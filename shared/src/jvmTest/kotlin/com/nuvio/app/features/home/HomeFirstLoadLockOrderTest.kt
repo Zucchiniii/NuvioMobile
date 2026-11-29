@@ -117,14 +117,21 @@ class HomeFirstLoadLockOrderTest {
 
     private fun identity(lock: Any) = System.identityHashCode(lock)
 
-    /** The worker's thread info at the moment it blocks on [lock], or null if it never does. */
-    @Suppress("DEPRECATION")
+    /**
+     * The thread info, at the moment it blocks on [lock], of the thread running the worker's pull,
+     * or null if none does while the worker runs. Review C2 r4, part B, finding 3: in barrier mode
+     * a pull's apply section runs on `Dispatchers.Default`, not on the worker's own thread, so every
+     * live thread but this one is read (only the worker's pull can block on the lock this test holds).
+     */
     private fun blockedOn(worker: Thread, lock: Any, timeoutMs: Long = 30_000): ThreadInfo? {
         val bean = ManagementFactory.getThreadMXBean()
+        val self = Thread.currentThread().threadId()
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline && worker.isAlive) {
-            val info = bean.getThreadInfo(longArrayOf(worker.id), true, true)[0]
-            if (info != null && info.threadState == Thread.State.BLOCKED && info.lockInfo?.identityHashCode == identity(lock)) return info
+            val info = bean.dumpAllThreads(true, false).firstOrNull {
+                it.threadId != self && it.threadState == Thread.State.BLOCKED && it.lockInfo?.identityHashCode == identity(lock)
+            }
+            if (info != null) return info
             Thread.sleep(2)
         }
         return null
