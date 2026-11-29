@@ -78,6 +78,7 @@ import com.nuvio.app.features.streams.StreamsRepository
 import com.nuvio.app.features.tmdb.TmdbSettingsRepository
 import com.nuvio.app.features.tracking.TrackingProviderRegistry
 import com.nuvio.app.features.trakt.TraktAuthRepository
+import com.nuvio.app.features.trakt.TraktCommentsSettings
 import com.nuvio.app.features.trakt.TraktScrobbleRepository
 import com.nuvio.app.features.trakt.TraktSettingsRepository
 import com.nuvio.app.features.upcoming.UpcomingEpisodesRepository
@@ -523,6 +524,9 @@ internal object TvOsProfileLifecycleCoordinator : ProfileLifecycleCoordinator {
         step("tvOsExtras") { TvOsExtraLifecycleHooks.onProfileChanged(profileIndex) }
         step("watched") { WatchedRepository.onProfileChanged(profileIndex) }
         step("traktSettings") { TraktSettingsRepository.onProfileChanged() }
+        // W4 (spec 10.4, kept): the per-slot Trakt comments toggle reloads with its profile, so the
+        // settings observer's signature and the export read the incoming profile's value.
+        step("traktComments") { TraktCommentsSettings.onProfileChanged() }
         step("traktAuth") { TraktAuthRepository.onProfileChanged(profileIndex) }
         // BUG-220: replay the incoming profile's pending Trakt scrobble stops (needs traktAuth
         // loaded first) and arm the watcher that replays again when Trakt auth turns on later.
