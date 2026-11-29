@@ -2,13 +2,23 @@ package com.nuvio.app.features.home
 
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import co.touchlab.kermit.Logger
+import com.nuvio.app.core.auth.SessionBoundRpc
+import com.nuvio.app.core.auth.SessionRpc
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.core.sync.CachedSharedSettings
 import com.nuvio.app.core.sync.HOME_CATALOG_SHARED_SYNC_PLATFORM
 import com.nuvio.app.core.sync.SettingsPullToken
+import com.nuvio.app.core.sync.SettingsPushNotSent
 import com.nuvio.app.core.sync.currentSettingsPullToken
+import com.nuvio.app.core.sync.logSettingsSectionRefused
 import com.nuvio.app.core.sync.mergeSharedSettingsJson
 import com.nuvio.app.core.sync.putSyncOriginClientId
+import com.nuvio.app.core.sync.sendBoundSettingsPush
+import com.nuvio.app.core.sync.settingsStampNames
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.rpc
 import kotlin.concurrent.Volatile
@@ -137,6 +147,21 @@ object HomeCatalogSettingsSyncService {
         }
     }
 
+    /**
+     * W4 (10.4 path (ii)): on tvOS (`IdentityGate.barrierMode`) every write is sent with the session
+     * captured for its stamp, through this sender; a test installs [sessionRpcForTest]. Base mode
+     * (composeApp) sends through [remote] exactly as before.
+     */
+    internal var sessionRpcForTest: SessionBoundRpc? = null
+    private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
+
+    /**
+     * W4 test hold points (null in production): "beforeCapture" just before a barrier-mode capture,
+     * "beforeRepair" between the pull's apply section and its repair push, "deferredPush" before
+     * an owed push takes its stamp.
+     */
+    internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
+
     @Volatile
     var isSyncingFromRemote: Boolean = false
 
@@ -180,11 +205,48 @@ object HomeCatalogSettingsSyncService {
 
     suspend fun pullFromServer(profileId: Int) {
         val pullToken = currentSettingsPullToken(profileId) ?: return
+        // W4 (10.4 path (i)): the stamp every section of this pull decides on, taken at its entry,
+        // before the request (the request itself stays on the library client). Barrier mode: null
+        // unless Open, and it must name the pull's (account, slot); base mode: always.
+        val pullStamp = IdentityGate.stamp()?.takeIf { settingsStampNames(it, pullToken) } ?: run {
+            log.i { "[SettingsSync] home catalog pull refused slot=$profileId reason=notOpen" }
+            return
+        }
         val localPayload = HomeCatalogSettingsRepository.exportToSyncPayload()
         // A fetch failure propagates so runOrderedProfileSync records this step as failed and
         // the full pull is retried, instead of the sync being stamped fresh with the remote
         // catalog settings silently unapplied (same rule as TrackingSourceSettingsSyncService).
         val remoteBlob = fetchRemoteBlob(profileId)
+        // W4 (10.4 path (i)): the response is applied in ONE section on the pull's stamp, with its
+        // bookkeeping (the cached remote, the debt consumed, the settle). Refused: nothing applied.
+        val applied = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "homeCatalogPullApply") { _ ->
+            applyPulledBlob(pullToken, remoteBlob, localPayload)
+        }
+        logSettingsSectionRefused("home catalog apply", profileId, applied)
+        val repair = (applied as? CommitResult.Committed)?.value ?: return
+        if (!repair) return
+        gatePauseForTest?.invoke("beforeRepair")
+        // W4 (10.4, a push that carries data captured in this pull): the repair pushes the pull's
+        // raced edit, so it keeps the pull's stamp and is refused whole if that stamp no longer commits.
+        if (!pushToRemote(pullToken, pullStamp)) {
+            // Keep the edit owed so the retried step attempts the repair again.
+            val kept = IdentityGate.commitBound(pullStamp, CommitKind.LocalWrite, "homeCatalogRepairOwed") { _ ->
+                localEditAwaitingInitialPull = pullToken
+            }
+            logSettingsSectionRefused("home catalog repair owed", profileId, kept)
+            error("pushing the raced local home catalog edit over the malformed remote blob failed")
+        }
+    }
+
+    /**
+     * The pull's apply, moved whole into its section (W4, 10.4 path (i)). True when the raced local
+     * edit must repair a malformed blob (the push runs after the section, on the pull's stamp).
+     */
+    private fun applyPulledBlob(
+        pullToken: SettingsPullToken,
+        remoteBlob: SupabaseHomeCatalogSettingsBlob?,
+        localPayload: SyncHomeCatalogPayload,
+    ): Boolean {
         cachedSharedSettings = CachedSharedSettings(
             token = pullToken,
             settingsJson = remoteBlob?.settingsJson ?: buildJsonObject { },
@@ -193,7 +255,7 @@ object HomeCatalogSettingsSyncService {
         if (remoteBlob == null) {
             log.i { "pullFromServer — no remote home catalog settings found; preserving local" }
             markInitialPullComplete(pullToken)
-            return
+            return false
         }
 
         val remotePayload = decodeHomeCatalogPayloadPreservingLocalDefaults(remoteBlob.settingsJson, localPayload)
@@ -215,24 +277,20 @@ object HomeCatalogSettingsSyncService {
             // markInitialPullComplete()'s retry doesn't also schedule a redundant duplicate push.
             consumePendingGatedPush(pullToken)
             markInitialPullComplete(pullToken)
-            if (!pushToRemote(pullToken)) {
-                // Keep the edit owed so the retried step attempts the repair again.
-                localEditAwaitingInitialPull = pullToken
-                error("pushing the raced local home catalog edit over the malformed remote blob failed")
-            }
-            return
+            return true
         }
 
         if (remotePayload.items.isEmpty()) {
             log.i { "pullFromServer — remote has empty items, preserving local catalog order" }
             applyRemotePayload(remotePayload)
             markInitialPullComplete(pullToken)
-            return
+            return false
         }
 
         applyRemotePayload(remotePayload)
         log.i { "pullFromServer — applied ${remotePayload.items.size} items from remote" }
         markInitialPullComplete(pullToken)
+        return false
     }
 
     fun triggerPush() {
@@ -270,7 +328,13 @@ object HomeCatalogSettingsSyncService {
             delay(500)
             if (isSyncingFromRemote) return@launch
             if (currentSettingsPullToken() != requestedToken) return@launch
-            pushToRemote(requestedToken)
+            // W4 (10.4, a fresh-stamp push): stamped when it runs; the payload is re-read in the
+            // push's export section. The trigger carries no data.
+            val stamp = IdentityGate.stamp()?.takeIf { settingsStampNames(it, requestedToken) } ?: run {
+                log.i { "[SettingsSync] home catalog push refused slot=${requestedToken.profileId} reason=notOpen" }
+                return@launch
+            }
+            pushToRemote(requestedToken, stamp)
         }
     }
 
@@ -294,8 +358,14 @@ object HomeCatalogSettingsSyncService {
         synchronized(pendingLock) { pendingGatedPushTokens.clear() }
     }
 
-    private suspend fun pushToRemote(token: SettingsPullToken): Boolean =
+    /**
+     * W4 (10.4 path (ii)): every step on [stamp] (the caller chose it by the stamp rule): the
+     * payload is read in the export section, sent with the session captured for the stamp, and the
+     * cached remote is recorded in the result section. A refused section is a failed send.
+     */
+    private suspend fun pushToRemote(token: SettingsPullToken, stamp: WorkStamp): Boolean =
         runCatching {
+            val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "homeCatalogPushExport") { _ ->
             val payload = HomeCatalogSettingsRepository.exportToSyncPayload()
             val jsonElement = mergedSharedPayloadJson(token, payload)
 
@@ -305,9 +375,26 @@ object HomeCatalogSettingsSyncService {
                 put("p_settings_json", jsonElement)
                 putSyncOriginClientId()
             }
-            remote.push(params)
+                jsonElement to params
+            }
+            logSettingsSectionRefused("home catalog push export", token.profileId, export)
+            val (jsonElement, params) = (export as? CommitResult.Committed)?.value
+                ?: throw SettingsPushNotSent("export refused")
+            sendBoundSettingsPush(
+                stamp = stamp,
+                rpc = SessionRpc.PushHomeCatalogSettings,
+                params = params,
+                slot = token.profileId,
+                sender = sessionRpc,
+                beforeCapture = gatePauseForTest?.let { pause -> { pause("beforeCapture") } },
+                libraryPush = { remote.push(it) },
+            )
+            val result = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "homeCatalogPushResult") { _ ->
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
             log.d { "pushToRemote — success" }
+            }
+            logSettingsSectionRefused("home catalog push result", token.profileId, result)
+            if (result !is CommitResult.Committed) throw SettingsPushNotSent("result refused")
         }.fold(
             onSuccess = { true },
             onFailure = { e ->
@@ -371,10 +458,18 @@ object HomeCatalogSettingsSyncService {
             recordPendingGatedPush(token)
             return
         }
+        gatePauseForTest?.invoke("deferredPush")
+        // W4 (10.4, a push owed to one identity): a fresh stamp, used only if it names the owed
+        // (account, slot); otherwise the debt stays owed to [token], as for an identity change above.
+        val stamp = IdentityGate.stamp()?.takeIf { settingsStampNames(it, token) } ?: run {
+            log.i { "[SettingsSync] home catalog deferred push refused slot=${token.profileId} reason=notOpen" }
+            recordPendingGatedPush(token)
+            return
+        }
         // A failed owed push must stay owed (Codex 2026-08-29 P2): re-record so the NEXT
         // settled pull for this identity retries it — without this, a transient network
         // failure here loses the edit until some unrelated mutation pushes again.
-        if (!pushToRemote(token)) {
+        if (!pushToRemote(token, stamp)) {
             recordPendingGatedPush(token)
         }
     }

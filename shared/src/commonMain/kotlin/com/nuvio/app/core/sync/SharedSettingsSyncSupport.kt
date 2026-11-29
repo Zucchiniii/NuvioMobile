@@ -1,7 +1,16 @@
 package com.nuvio.app.core.sync
 
+import co.touchlab.kermit.Logger
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
+import com.nuvio.app.core.auth.PushOutcome
+import com.nuvio.app.core.auth.SessionBoundRpc
+import com.nuvio.app.core.auth.SessionRpc
+import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.IdentityScope
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -77,6 +86,53 @@ internal fun currentSettingsPullToken(
         profileId = profileId,
     )
 }
+
+/**
+ * W4 (docs/batch-scope-identity-spec.md, 10.4): barrier mode, whether [stamp] names [token]'s
+ * (account, slot). Base mode: always (base-mode sections never decide on a stamp).
+ */
+internal fun settingsStampNames(stamp: WorkStamp, token: SettingsPullToken): Boolean =
+    !IdentityGate.barrierMode || stamp.token.scope == IdentityScope(AccountKey.Account(token.userId), token.profileId)
+
+/** W4 (10.4): a bound settings push that was not sent or not delivered (no value, key, token or URL). */
+internal class SettingsPushNotSent(reason: String) : Exception(reason)
+
+/**
+ * W4 (10.4 path (ii)), the home-catalog and tracking-source sends. Base mode ([IdentityGate.barrierMode]
+ * off: composeApp and most tests): [libraryPush], exactly as before. Barrier mode: the session
+ * captured for [stamp] (`SessionBoundRpc.capture` + `post`, error classification off: the base
+ * reports no settings push failure). A refused capture or an undelivered send throws
+ * [SettingsPushNotSent], so every call site handles it exactly as a failed library send.
+ * [beforeCapture] is a test hold point (null in production).
+ */
+internal suspend fun sendBoundSettingsPush(
+    stamp: WorkStamp,
+    rpc: SessionRpc,
+    params: JsonObject,
+    slot: Int,
+    sender: SessionBoundRpc,
+    beforeCapture: (suspend () -> Unit)?,
+    libraryPush: suspend (JsonObject) -> Unit,
+) {
+    if (!IdentityGate.barrierMode) {
+        libraryPush(params)
+        return
+    }
+    beforeCapture?.invoke()
+    val capture = sender.capture(stamp.token) ?: run {
+        settingsSyncLog.i { "[SettingsSync] push refused slot=$slot reason=capture" }
+        throw SettingsPushNotSent("capture refused")
+    }
+    val outcome = sender.post(capture, rpc, params, label = "slot=$slot")
+    if (outcome !is PushOutcome.Delivered) throw SettingsPushNotSent("not delivered")
+}
+
+/** W4 (10.4): one console line for a section refused on its stamp; no value, key, token or URL. */
+internal fun logSettingsSectionRefused(what: String, slot: Int, result: CommitResult<*>) {
+    if (result is CommitResult.Rejected) settingsSyncLog.i { "[SettingsSync] $what refused slot=$slot reason=${result.reason}" }
+}
+
+private val settingsSyncLog = Logger.withTag("SettingsSync")
 
 /**
  * Pure merge of the shared-namespace remote blob with this client's local payload: remote entries
