@@ -53,6 +53,8 @@ import com.nuvio.app.features.watchprogress.ContinueWatchingPreferencesStorage
 import com.nuvio.app.features.watchprogress.ContinueWatchingPreferencesRepository
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.rpc
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.TimeSource
@@ -159,8 +161,20 @@ object ProfileSettingsSync {
     // BEFORE the first pull settles is pushed right after it does (Codex 2026-08-28 P2) —
     // `distinctUntilChanged` would otherwise never re-emit it, leaving the edit local-only
     // until some unrelated setting changes.
-    @Volatile
-    private var pendingGatedPushSignature: KeyedSignature? = null
+    // W4 (review C2 r1 findings 2 and 3): owned per identity by the pure [SettingsPushDebt]; every
+    // site that records, spends, re-owes or clears it goes through [debtLock].
+    private val debtLock = SynchronizedObject()
+    private var pushDebt = SettingsPushDebt()
+
+    private inline fun <T> withDebt(block: (SettingsPushDebt) -> Pair<SettingsPushDebt, T>): T =
+        synchronized(debtLock) {
+            val (next, value) = block(pushDebt)
+            pushDebt = next
+            value
+        }
+
+    /** Tests only: the debt as it stands. */
+    internal fun pushDebtForTest(): SettingsPushDebt = synchronized(debtLock) { pushDebt }
 
     // Identity of the most recent pull — used only to drop a stale `skipNextPushSignature` when
     // the (user, profile) changes between pulls (see the reset in `pull`).
@@ -218,12 +232,15 @@ object ProfileSettingsSync {
     }
 
     /**
-     * W4 (10.4): barrier mode only. A push owed to [token] that could not run for it stays owed
-     * to it (unless a newer pending was recorded meanwhile).
+     * W4 (10.4; review C2 r1 finding 2): the outcome of a spent debt's push. Delivered: settled.
+     * Anything else, barrier mode: owed to its identity again unless a newer edit was recorded for
+     * it meanwhile ([SettingsPushDebt.notSent]). Base mode: the base never re-owed a spent push, so
+     * the entry is settled either way.
      */
-    private fun keepOwed(token: SettingsPullToken, owed: String?) {
-        if (IdentityGate.barrierMode && owed != null && pendingGatedPushSignature == null) {
-            pendingGatedPushSignature = KeyedSignature(token, owed)
+    private fun reportDeferredPush(ticket: SettingsPushDebt.Ticket, delivered: Boolean) {
+        withDebt { debt ->
+            val next = if (delivered || !IdentityGate.barrierMode) debt.delivered(ticket) else debt.notSent(ticket)
+            next to Unit
         }
     }
 
@@ -256,24 +273,28 @@ object ProfileSettingsSync {
     /// visible-in-UI setting reverting to the account's value, and the pre-gate behavior for the
     /// same window was pushing the whole unhydrated blob over the account.
     private fun maybeRetryGatedPush(token: SettingsPullToken) {
-        val pending = pendingGatedPushSignature.valueFor(token)
+        // W4 (10.4; review C2 r1 finding 3): only this identity's debt is tested and spent; with
+        // none, nothing moves (the base's no-pending case), and another identity's debt stays owed
+        // to it. Spent, it is in flight until its push reports ([reportDeferredPush]).
+        val ticket = withDebt { debt -> debt.consume(token).let { it.debt to it.ticket } }
         val decision = gatedPushDecision(
-            pending = pending,
+            pending = ticket?.signature,
             marker = skipNextPushSignature.valueFor(token),
             signature = currentObservedStateSignature(),
         )
-        // W4 (10.4): only this identity's pending is tested and consumed; with none, nothing moves
-        // (the base's no-pending case), and another identity's pending stays owed to it.
-        if (pending != null) {
-            pendingGatedPushSignature = decision.remainingPending?.let { KeyedSignature(token, it) }
-            skipNextPushSignature = decision.remainingMarker?.let { KeyedSignature(token, it) }
+        if (ticket == null) return
+        skipNextPushSignature = decision.remainingMarker?.let { KeyedSignature(token, it) }
+        if (!decision.shouldPush) {
+            // The marker matched: the server already holds this state, so nothing is owed
+            // (gatedPushDecision's remainingPending is always null once tested).
+            reportDeferredPush(ticket, delivered = true)
+            return
         }
-        if (!decision.shouldPush) return
         // The launch runs after the settling pull releases syncMutex; the identity can change in
         // that gap, and pushCurrentProfileToRemote() exports whatever profile is active at push
         // time — so the push must be pinned to the settled token and revalidated under the mutex
         // (Codex 2026-08-28 P1 round 6), or a profile switched to mid-gap would be pushed unpulled.
-        scope.launch { pushProfileToRemoteIfCurrent(token, owed = pending) }
+        scope.launch { pushProfileToRemoteIfCurrent(token, ticket) }
     }
 
     /// pushCurrentProfileToRemote(), but only if the given settled identity is STILL the live
@@ -282,35 +303,39 @@ object ProfileSettingsSync {
     ///
     /// W4 (10.4, a push owed to one identity): it runs on a fresh stamp, only if that stamp names
     /// the owed (account, slot); the payload is re-read in the stamped export section and sent with
-    /// the session captured for the stamp. Otherwise it stays owed to [token] ([owed], barrier mode).
-    private suspend fun pushProfileToRemoteIfCurrent(token: SettingsPullToken, owed: String?): Boolean {
-        ensureRepositoriesLoaded()
-        return syncMutex.withLock {
-            if (token != currentSettingsPullToken()) {
-                log.d { "deferred push skipped — identity changed before it ran (profile ${token.profileId})" }
-                keepOwed(token, owed)
-                return@withLock false
-            }
-            val stamp = IdentityGate.stamp()?.takeIf { stampMatches(it, token) } ?: run {
-                log.i { "[SettingsSync] push refused slot=${token.profileId} reason=notOpen" }
-                keepOwed(token, owed)
-                return@withLock false
-            }
-            runCatching {
-                val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "settingsDeferredPushExport") { _ ->
-                    exportSettingsBlob()
+    /// the session captured for the stamp. Review C2 r1 finding 2: EVERY exit reports the spent
+    /// [ticket] exactly once — delivered only when the send was delivered and its result section
+    /// committed; any other exit (identity changed, not Open, export refused, capture refused, an
+    /// undelivered send, a refused result section, a failure, a cancellation) is not sent, and the
+    /// debt stays owed to [token] in barrier mode ([reportDeferredPush]).
+    private suspend fun pushProfileToRemoteIfCurrent(token: SettingsPullToken, ticket: SettingsPushDebt.Ticket): Boolean {
+        var delivered = false
+        try {
+            ensureRepositoriesLoaded()
+            return syncMutex.withLock {
+                if (token != currentSettingsPullToken()) {
+                    log.d { "deferred push skipped — identity changed before it ran (profile ${token.profileId})" }
+                    return@withLock false
                 }
-                logRefused("push export", token.profileId, export)
-                val blob = export.valueOrNull() ?: run {
-                    keepOwed(token, owed)
-                    return@runCatching false
+                val stamp = IdentityGate.stamp()?.takeIf { stampMatches(it, token) } ?: run {
+                    log.i { "[SettingsSync] push refused slot=${token.profileId} reason=notOpen" }
+                    return@withLock false
                 }
-                pushToRemoteLocked(token.profileId, blob, stamp)
-                pushResultSection(stamp, token.profileId)
-            }.onFailure { error ->
-                rethrowIfCancelled(error)
-                log.e(error) { "deferred push for profile ${token.profileId} FAILED" }
-            }.getOrDefault(false)
+                runCatching {
+                    val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "settingsDeferredPushExport") { _ ->
+                        exportSettingsBlob()
+                    }
+                    logRefused("push export", token.profileId, export)
+                    val blob = export.valueOrNull() ?: return@runCatching false
+                    pushToRemoteLocked(token.profileId, blob, stamp)
+                    pushResultSection(stamp, token.profileId).also { delivered = it }
+                }.onFailure { error ->
+                    rethrowIfCancelled(error)
+                    log.e(error) { "deferred push for profile ${token.profileId} FAILED" }
+                }.getOrDefault(false)
+            }
+        } finally {
+            reportDeferredPush(ticket, delivered)
         }
     }
 
@@ -340,7 +365,7 @@ object ProfileSettingsSync {
         observeJob = null
         skipNextPushSignature = null
         completedInitialPull = null
-        pendingGatedPushSignature = null
+        withDebt { debt -> debt.clearAll() to Unit }
         lastPullToken = null
         ProviderCredentialSync.clearAccountState()
         TrackingSourceSettingsSyncService.clearAccountState()
@@ -662,7 +687,7 @@ object ProfileSettingsSync {
                         // signature, so a genuine pre-settle user edit is owed a push once the
                         // pull settles — see maybeRetryGatedPush().
                         gatePauseForTest?.invoke("beforePending")
-                        pendingGatedPushSignature = KeyedSignature(token, signature)
+                        withDebt { debt -> debt.record(token, signature) to Unit }
                         gatePauseForTest?.invoke("afterPending")
                         // Re-check AFTER recording (Codex 2026-08-28 P2 round 6): settling can
                         // race this collector between the gate read above and the record — the

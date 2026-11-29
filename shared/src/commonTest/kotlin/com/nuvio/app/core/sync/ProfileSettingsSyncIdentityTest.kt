@@ -37,6 +37,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.concurrent.Volatile
+import kotlin.time.TimeSource
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -419,6 +420,80 @@ class ProfileSettingsSyncIdentityTest {
         assertFalse(ProfileSettingsSync.pull(slot), "A settles again")
         afterDebounce()
         assertEquals(listOf("push own p$slot ${bearer(userA, 3)} comments=false mdblistKey=-"), transport.sent)
+    }
+
+    private fun tokenOf(account: AccountKey.Account) = SettingsPullToken(account.userId, slot)
+
+    private fun owedTo(account: AccountKey.Account) = ProfileSettingsSync.pushDebtForTest().owedTo(tokenOf(account))
+
+    private suspend fun eventually(what: String, condition: () -> Boolean) {
+        val mark = TimeSource.Monotonic.markNow()
+        while (!condition()) {
+            if (mark.elapsedNow().inWholeMilliseconds > 5_000) error("timed out waiting for $what: ${transport.sent}")
+            delay(20)
+        }
+    }
+
+    /**
+     * A's gated edit is owed; A's settle launches the deferred push, which is held after its export
+     * section and before its capture; B opens on the slot; release → the capture is refused and the
+     * debt is owed to A again (the push has spent it and reported it not sent).
+     */
+    private suspend fun aDeferredPushRefusedAtItsCapture() {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce() // deferred for A
+        assertTrue(owedTo(userA) != null, "A's gated edit is owed")
+        val (paused, release) = pauseBeforeCapture()
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles; its owed push is launched")
+        paused.await() // the deferred push's export ran under A; its capture has not
+        assertEquals(null, owedTo(userA), "spent: in flight")
+        openAs(userB, serial = 2)
+        release.complete(Unit)
+        eventually("A's debt owed again") { owedTo(userA) != null }
+        assertEquals(emptyList(), transport.sent, "refused at the capture: nothing sent")
+    }
+
+    /**
+     * Review C2 r1 finding 2: the deferred push refused between its export and its capture (the
+     * identity changes there) leaves the debt owed; it is sent, as A, after returning to A and
+     * settling. Break: report the deferred push delivered on every exit.
+     */
+    @Test
+    fun deferredDebt_aPushRefusedBetweenItsExportAndItsCaptureStaysOwed() = real {
+        aDeferredPushRefusedAtItsCapture()
+        openAs(userA, serial = 3)
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles again")
+        afterDebounce()
+        assertEquals(listOf("push own p$slot ${bearer(userA, 3)} comments=false mdblistKey=-"), transport.sent)
+        assertTrue(ProfileSettingsSync.pushDebtForTest().tokens.isEmpty(), "nothing owed after the delivery")
+    }
+
+    /**
+     * Review C2 r1 finding 3: both identities owe a push at once (A's deferred push re-owed after
+     * the switch, then B's gated edit before B's first pull settles); B's never replaces A's, and
+     * each is sent on its own identity's settle. Break: one slot for all identities.
+     */
+    @Test
+    fun deferredDebt_twoIdentitiesOweAtOnceAndEachIsSentOnItsOwnSettle() = real {
+        aDeferredPushRefusedAtItsCapture()
+        TraktCommentsSettings.setEnabled(true) // B's edit; B's gate has not settled
+        afterDebounce()
+        assertTrue(owedTo(userB) != null, "B's gated edit is owed to B")
+        assertTrue(owedTo(userA) != null, "A's debt is not replaced")
+        assertFalse(ProfileSettingsSync.pull(slot), "B settles")
+        afterDebounce()
+        assertEquals(listOf("push own p$slot $b2 comments=true mdblistKey=-"), transport.sent, "B's settle sends B's only")
+        assertTrue(owedTo(userA) != null, "A's debt is still owed to A")
+        openAs(userA, serial = 3)
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles again")
+        afterDebounce()
+        assertEquals(
+            listOf("push own p$slot $b2 comments=true mdblistKey=-", "push own p$slot ${bearer(userA, 3)} comments=true mdblistKey=-"),
+            transport.sent,
+        )
+        assertTrue(ProfileSettingsSync.pushDebtForTest().tokens.isEmpty())
     }
 
     /**
