@@ -1,0 +1,468 @@
+package com.nuvio.app.core.sync
+
+import com.nuvio.app.core.auth.AuthState
+import com.nuvio.app.core.auth.LaneSession
+import com.nuvio.app.core.auth.PushEndpoint
+import com.nuvio.app.core.auth.PushTransport
+import com.nuvio.app.core.auth.SessionBoundRpc
+import com.nuvio.app.core.auth.SessionLane
+import com.nuvio.app.core.identity.AccountKey
+import com.nuvio.app.core.identity.BarrierState
+import com.nuvio.app.core.identity.IdentityEpoch
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.IdentityRuntime
+import com.nuvio.app.core.identity.IdentityScope
+import com.nuvio.app.core.identity.resetIdentityForTest
+import com.nuvio.app.core.network.BackendRateLimitCoordinator
+import com.nuvio.app.features.addons.RawHttpResponse
+import com.nuvio.app.features.home.HomeCatalogSettingsSyncService
+import com.nuvio.app.features.home.SupabaseHomeCatalogSettingsBlob
+import com.nuvio.app.features.mdblist.MdbListSettingsRepository
+import com.nuvio.app.features.tracking.TrackingSourceSettingsSyncService
+import com.nuvio.app.features.trakt.TraktCommentsSettings
+import com.nuvio.app.features.trakt.TraktCommentsStorage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * W4 (docs/batch-scope-identity-spec.md, 10.4 paths (i) and (ii), 10.9): `ProfileSettingsSync` on
+ * tvOS (`IdentityGate.barrierMode` on). The pull runs on the library client through the seam; every
+ * settings write is sent through a session-bound sender whose lane and transport are fakes, so each
+ * request shows which session (bearer) it carried. Identity changes are driven as the identity
+ * tests drive them (`IdentityRuntime.setForTest`), with the auth state and the lane's session moved
+ * with them. Real time, as the characterisation test (the observer debounces 1.5 s).
+ *
+ * Method names carry the spec's test names (T1, T2, T4–T7, PullHeldSessionSwapTest,
+ * LegacySeedHandOffTest).
+ */
+class ProfileSettingsSyncIdentityTest {
+
+    private class SettingsRemote : ProfileSettingsSync.Remote {
+        val calls = mutableListOf<String>()
+        val blobs = mutableMapOf<String, JsonObject?>()
+        var pullGate: CompletableDeferred<Unit>? = null
+        var pullEntered: CompletableDeferred<Unit>? = null
+        var responseGate: CompletableDeferred<Unit>? = null
+        var responseReady: CompletableDeferred<Unit>? = null
+
+        override suspend fun pullSettingsJson(profileId: Int, platform: String): JsonObject? {
+            pullEntered?.complete(Unit)
+            pullGate?.await()
+            calls += "pull ${if (platform == SyncPlatformProvider.platform) "own" else platform}"
+            val response = blobs[platform]
+            responseReady?.complete(Unit)
+            responseGate?.await()
+            return response
+        }
+
+        override suspend fun push(parameters: JsonObject) {
+            calls += "library push" // never in barrier mode
+        }
+    }
+
+    /** The lane the sender captures in: the live session, an optional hold, a scripted cancellation. */
+    private class Lane : SessionLane {
+        @Volatile var session: LaneSession? = null
+        @Volatile var hold: CompletableDeferred<Unit>? = null
+        @Volatile var entered: CompletableDeferred<Unit>? = null
+        @Volatile var cancelNext = false
+
+        override suspend fun <T> run(block: (LaneSession?) -> T): T {
+            entered?.complete(Unit)
+            hold?.await()
+            if (cancelNext) {
+                cancelNext = false
+                throw CancellationException("scripted cancellation before the send")
+            }
+            return block(session)
+        }
+    }
+
+    /** Records each raw settings push: platform, profile, the bearer it carried, and two settings. */
+    private class Transport : PushTransport {
+        val sent = mutableListOf<String>()
+        override suspend fun post(url: String, headers: Map<String, String>, body: String): RawHttpResponse {
+            val parameters = Json.parseToJsonElement(body).jsonObject
+            val features = parameters["p_settings_json"]!!.jsonObject["features"]!!.jsonObject
+            val comments = features["trakt_comments_settings"]?.jsonObject?.decodeSyncBoolean("comments_enabled")
+            val key = features["mdblist_settings"]?.jsonObject?.decodeSyncString("mdblist_api_key")
+            val platform = if (parameters["p_platform"]!!.jsonPrimitive.content == SyncPlatformProvider.platform) "own" else "other"
+            sent += "push $platform p${parameters["p_profile_id"]!!.jsonPrimitive.content} " +
+                "${headers["Authorization"]!!.removePrefix("Bearer ")} comments=${comments ?: "-"} mdblistKey=${key ?: "-"}"
+            return RawHttpResponse(204, "", url, "", emptyMap())
+        }
+    }
+
+    private class CredentialRemote : ProviderCredentialSync.Remote {
+        val calls = mutableListOf<String>()
+        override suspend fun pullRows(profileId: Int): List<SupabaseProviderCredential> = emptyList<SupabaseProviderCredential>().also { calls += "pull $profileId" }
+        override suspend fun seed(parameters: JsonObject) {
+            calls += "seed " + (parameters["p_credentials"] as JsonArray).size
+        }
+        override suspend fun push(parameters: JsonObject) {
+            calls += "push"
+        }
+    }
+
+    private class SilentTrackingRemote : TrackingSourceSettingsSyncService.Remote {
+        override suspend fun pullSettingsJson(profileId: Int): JsonObject? = null
+        override suspend fun push(parameters: JsonObject) = Unit
+    }
+
+    private class SilentHomeRemote : HomeCatalogSettingsSyncService.Remote {
+        override suspend fun pullBlob(profileId: Int): SupabaseHomeCatalogSettingsBlob? = null
+        override suspend fun push(parameters: JsonObject) = Unit
+    }
+
+    private val remote = SettingsRemote()
+    private val credentials = CredentialRemote()
+    private val lane = Lane()
+    private val transport = Transport()
+    private var savedLegacyPlatforms: List<String> = emptyList()
+    private var slot = 1
+    private var epoch = IdentityEpoch(4)
+    private val userA = AccountKey.Account("user-a")
+    private val userB = AccountKey.Account("user-b")
+
+    @BeforeTest
+    fun setUp() {
+        SettingsSyncTestHooks.activeSlotForTest = null
+        slot = settingsSyncActiveSlot()
+        resetIdentityForTest(slot = slot, serial = 1)
+        IdentityGate.barrierMode = true
+        openAs(userA, serial = 1)
+        ProfileSettingsSync.clearAccountState()
+        ProfileSettingsSync.remoteForTest = remote
+        ProfileSettingsSync.sessionRpcForTest = SessionBoundRpc(
+            lane = lane,
+            transport = transport,
+            rateLimit = BackendRateLimitCoordinator(),
+            endpoint = { PushEndpoint("https://backend.invalid/rest/v1/", "publishable") },
+            userAgent = { "test" },
+        )
+        ProviderCredentialSync.remoteForTest = credentials
+        TrackingSourceSettingsSyncService.remoteForTest = SilentTrackingRemote()
+        HomeCatalogSettingsSyncService.remoteForTest = SilentHomeRemote()
+        savedLegacyPlatforms = SyncPlatformProvider.legacySettingsPlatforms
+        SyncPlatformProvider.legacySettingsPlatforms = emptyList()
+        resetStores()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        ProfileSettingsSync.clearAccountState()
+        ProfileSettingsSync.gatePauseForTest = null
+        IdentityGate.barrierMode = false
+        resetStores()
+        ProfileSettingsSync.remoteForTest = null
+        ProfileSettingsSync.sessionRpcForTest = null
+        ProviderCredentialSync.remoteForTest = null
+        TrackingSourceSettingsSyncService.remoteForTest = null
+        HomeCatalogSettingsSyncService.remoteForTest = null
+        SyncPlatformProvider.legacySettingsPlatforms = savedLegacyPlatforms
+        SettingsSyncTestHooks.resetForTest()
+        resetIdentityForTest()
+    }
+
+    /** Open for [account] on the test slot: a new epoch, the auth state, and that session in the lane. */
+    private fun openAs(account: AccountKey.Account, serial: Long) {
+        epoch = epoch.next()
+        IdentityRuntime.setForTest(
+            BarrierState.initial(slot).copy(scope = IdentityScope(account, slot), latestAccount = account, epoch = epoch),
+        )
+        IdentityRuntime.authSerial = { serial }
+        SettingsSyncTestHooks.authStateForTest = { AuthState.Authenticated(userId = account.userId, email = null, isAnonymous = false) }
+        lane.session = LaneSession(bearer(account, serial), null)
+    }
+
+    private fun bearer(account: AccountKey.Account, serial: Long) = "${account.userId}#$serial"
+
+    private fun resetStores() {
+        TraktCommentsStorage.replaceFromSyncPayload(JsonObject(emptyMap()))
+        TraktCommentsSettings.onProfileChanged()
+        MdbListSettingsRepository.ensureLoaded()
+        MdbListSettingsRepository.setApiKey("")
+    }
+
+    private fun real(block: suspend CoroutineScope.() -> Unit) =
+        runTest { withContext(Dispatchers.Default) { withTimeout(90_000) { block() } } }
+
+    private suspend fun afterDebounce() = delay(2_200)
+
+    private fun comments() = TraktCommentsSettings.enabled.value
+
+    private fun blob(comments: Boolean? = null, mdbListKey: String? = null) = buildJsonObject {
+        put("version", 4)
+        put("features", buildJsonObject {
+            if (comments != null) put("trakt_comments_settings", buildJsonObject { put("comments_enabled", encodeSyncBoolean(comments)) })
+            if (mdbListKey != null) put("mdblist_settings", buildJsonObject { put("mdblist_api_key", encodeSyncString(mdbListKey)) })
+        })
+    }
+
+    /** A's gate settled with nothing applied: the server's namespace is provably empty. */
+    private suspend fun settledByAnEmptyPull() {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        assertFalse(ProfileSettingsSync.pull(slot))
+        remote.calls.clear()
+    }
+
+    private suspend fun observing() {
+        ProfileSettingsSync.startObserving()
+        delay(300)
+    }
+
+    private val a1 get() = bearer(userA, 1)
+    private val b2 get() = bearer(userB, 2)
+
+    // ---- path (i)
+
+    /** T1 `SettingsPullHeldResponseAccountChangeTest`. Break: apply without the section. */
+    @Test
+    fun t1_aPullResponseHeldAcrossASameSlotAccountChangeAppliesNothing() = real {
+        remote.blobs[SyncPlatformProvider.platform] = blob(comments = false, mdbListKey = "K-a")
+        remote.responseReady = CompletableDeferred()
+        remote.responseGate = CompletableDeferred()
+        val pull = async { ProfileSettingsSync.pull(slot) }
+        remote.responseReady!!.await()
+        openAs(userB, serial = 2)
+        remote.responseGate!!.complete(Unit)
+        assertFalse(pull.await(), "refused: nothing applied")
+        assertTrue(comments(), "no setter ran")
+        ProviderCredentialSync.syncFromRemote(slot)
+        assertEquals(listOf("pull $slot"), credentials.calls, "nothing was staged, so nothing is seeded for B")
+        assertEquals("", MdbListSettingsRepository.snapshot().apiKey)
+        assertEquals(emptyList(), transport.sent)
+    }
+
+    /** `PullHeldSessionSwapTest` (settings). Break: apply under a stamp taken after the response. */
+    @Test
+    fun pullHeldSessionSwap_theRequestGoesOutWithTheNewSessionAndNothingApplies() = real {
+        remote.blobs[SyncPlatformProvider.platform] = blob(comments = false)
+        remote.pullEntered = CompletableDeferred()
+        remote.pullGate = CompletableDeferred()
+        val pull = async { ProfileSettingsSync.pull(slot) }
+        remote.pullEntered!!.await()
+        openAs(userB, serial = 2) // the held request now goes out on B's session
+        remote.pullGate!!.complete(Unit)
+        assertFalse(pull.await())
+        assertEquals(listOf("pull own"), remote.calls)
+        assertTrue(comments(), "nothing applied")
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce()
+        assertEquals(emptyList(), transport.sent, "B's gate was not settled by A's pull: B's edit stays deferred")
+    }
+
+    // ---- path (ii)
+
+    /** T2 `SettingsExportHeldBeforeSendTest`. Break: capture the live session at send. */
+    @Test
+    fun t2_anExportHeldBeforeItsCaptureIsNeverSentWithTheNewSession() = real {
+        settledByAnEmptyPull()
+        TraktCommentsSettings.setEnabled(false)
+        lane.entered = CompletableDeferred()
+        lane.hold = CompletableDeferred()
+        val push = async { ProfileSettingsSync.pushCurrentProfileToRemote() }
+        lane.entered!!.await() // A's export section has run; the capture waits
+        openAs(userB, serial = 2)
+        lane.hold!!.complete(Unit)
+        assertFalse(push.await(), "the capture is refused")
+        assertEquals(emptyList(), transport.sent)
+        assertEquals(emptyList(), remote.calls)
+    }
+
+    /**
+     * T4 `TriggerAfterSwitchPushesNewIdentityTest`: A's edit triggers the debounced push, which
+     * waits for the sync mutex (held by a sanitise rewrite whose capture is held); the account
+     * changes and B's stored value is loaded; the push then carries B's stored settings, slot and
+     * session, nothing of A's. Break: export the payload at the trigger.
+     */
+    @Test
+    fun t4_aTriggerFiredBeforeASwitchPushesTheNewIdentitysStoredSettings() = real {
+        settledByAnEmptyPull()
+        observing()
+        lane.entered = CompletableDeferred()
+        lane.hold = CompletableDeferred()
+        val holder = async { ProfileSettingsSync.rewriteLegacyBlobSanitized(slot, IdentityGate.stamp()) }
+        lane.entered!!.await()
+        TraktCommentsSettings.setEnabled(false) // A's edit
+        afterDebounce() // the trigger fired under A and waits for the mutex
+        openAs(userB, serial = 2)
+        TraktCommentsStorage.replaceFromSyncPayload(JsonObject(emptyMap())) // B's stored value, as the reload loads it
+        TraktCommentsSettings.onProfileChanged()
+        lane.entered = null
+        lane.hold!!.complete(Unit)
+        holder.await()
+        afterDebounce()
+        // B's stored payload is the empty (default) one; A's edit would read comments=false.
+        assertEquals(listOf("push own p$slot $b2 comments=- mdblistKey=-"), transport.sent)
+    }
+
+    // ---- same-identity suppression (T5–T7)
+
+    private fun gatedSettleRace(point: String) = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        val paused = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        ProfileSettingsSync.gatePauseForTest = { at ->
+            if (at == point && !paused.isCompleted) {
+                paused.complete(Unit)
+                release.await()
+            }
+        }
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        paused.await()
+        assertFalse(ProfileSettingsSync.pull(slot), "provably empty: settles")
+        release.complete(Unit)
+        afterDebounce()
+        assertEquals(listOf("push own p$slot $a1 comments=false mdblistKey=-"), transport.sent, "the base's push, once ($point)")
+    }
+
+    /** T5 `GatedPushSettleRaceTest`, paused before the pending record. Break: drop the recheck. */
+    @Test
+    fun t5_gatedPushSettleRace_beforeThePendingRecord() = gatedSettleRace("beforePending")
+
+    /** T5, paused after the pending record (before the recheck). */
+    @Test
+    fun t5_gatedPushSettleRace_afterThePendingRecord() = gatedSettleRace("afterPending")
+
+    /** T5, paused after a recheck that found the gate closed. */
+    @Test
+    fun t5_gatedPushSettleRace_afterTheRecheck() = gatedSettleRace("afterRecheck")
+
+    /**
+     * T6 `GatedDebtCancelledBeforeSendTest` (a): the deferred push consumes the debt and is
+     * cancelled before its send; nothing is sent, and the next trigger pushes the owed edit.
+     */
+    @Test
+    fun t6_aDeferredPushCancelledBeforeItsSendIsMadeAtTheNextTrigger() = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce() // deferred
+        lane.cancelNext = true
+        assertFalse(ProfileSettingsSync.pull(slot))
+        afterDebounce()
+        assertEquals(emptyList(), transport.sent, "cancelled before the send")
+        MdbListSettingsRepository.setApiKey("K-next") // the next trigger (a credential, stripped from the blob)
+        afterDebounce()
+        assertEquals(listOf("push own p$slot $a1 comments=false mdblistKey=-"), transport.sent, "the owed edit goes with it")
+    }
+
+    /**
+     * T6 (b): the deferred push for A cannot run for A (B is active when it runs); it stays owed to
+     * A and is made, as A, when A's identity settles again. Break: drop the re-owe.
+     */
+    @Test
+    fun t6_aDeferredPushThatCannotRunForItsIdentityStaysOwedToIt() = real {
+        remote.blobs[SyncPlatformProvider.platform] = null
+        observing()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce() // deferred for A
+        val firstGate = CompletableDeferred<Unit>()
+        val firstEntered = CompletableDeferred<Unit>()
+        remote.pullGate = firstGate
+        remote.pullEntered = firstEntered
+        val first = async { ProfileSettingsSync.pull(slot) }
+        firstEntered.await()
+        val secondGate = CompletableDeferred<Unit>()
+        val secondEntered = CompletableDeferred<Unit>()
+        remote.pullGate = secondGate
+        remote.pullEntered = secondEntered
+        val second = async { ProfileSettingsSync.pull(slot) } // queued on the mutex ahead of the owed push
+        delay(300)
+        firstGate.complete(Unit) // settles A; the owed push is launched and queues behind the second pull
+        assertFalse(first.await())
+        secondEntered.await()
+        openAs(userB, serial = 2) // the owed push will run under B
+        secondGate.complete(Unit)
+        assertFalse(second.await(), "stamped under A: its settle is refused")
+        afterDebounce()
+        assertEquals(emptyList(), transport.sent, "never sent for B")
+        remote.pullGate = null
+        remote.pullEntered = null
+        openAs(userA, serial = 3)
+        assertFalse(ProfileSettingsSync.pull(slot), "A settles again")
+        afterDebounce()
+        assertEquals(listOf("push own p$slot ${bearer(userA, 3)} comments=false mdblistKey=-"), transport.sent)
+    }
+
+    /** T7 `SkipMarkerMismatchReturnTest`. Break: keep the marker on a mismatch. */
+    @Test
+    fun t7_anEditBackToTheMarkedStateIsPushed() = real {
+        observing()
+        remote.blobs[SyncPlatformProvider.platform] = blob(comments = false)
+        assertTrue(ProfileSettingsSync.pull(slot))
+        afterDebounce() // the echo: suppressed
+        TraktCommentsSettings.setEnabled(true)
+        afterDebounce()
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce()
+        assertEquals(
+            listOf("push own p$slot $a1 comments=true mdblistKey=-", "push own p$slot $a1 comments=false mdblistKey=-"),
+            transport.sent,
+        )
+    }
+
+    // ---- the legacy seed (10.4 exception)
+
+    /** `LegacySeedHandOffTest` (settings side). Break: a fresh stamp for the seed's capture. */
+    @Test
+    fun legacySeedHandOff_anAccountChangeBeforeTheSeedRefusesTheWholeSeed() = real {
+        SyncPlatformProvider.legacySettingsPlatforms = listOf("legacy-a")
+        remote.blobs[SyncPlatformProvider.platform] = null
+        remote.blobs["legacy-a"] = blob(comments = false, mdbListKey = "K-legacy")
+        lane.entered = CompletableDeferred()
+        lane.hold = CompletableDeferred()
+        val pull = async { ProfileSettingsSync.pull(slot) }
+        lane.entered!!.await() // the legacy blob is applied; the seed's capture waits
+        assertFalse(comments(), "the legacy apply ran under A")
+        openAs(userB, serial = 2)
+        lane.hold!!.complete(Unit)
+        assertFalse(pull.await(), "the seed is refused")
+        assertEquals(emptyList(), transport.sent, "nothing sent, and A's legacy credentials never reach B's session")
+    }
+
+    // ---- a refused capture (expired session)
+
+    /**
+     * The lane's session has expired: the observer's push is refused (treated as a failed send:
+     * not owed); with a valid session the next trigger pushes. (The refresh kick of the brief's
+     * item 4 is not built: see the stage report.)
+     */
+    @Test
+    fun aRefusedCaptureIsAFailedSendAndTheNextTriggerPushes() = real {
+        settledByAnEmptyPull()
+        observing()
+        lane.session = LaneSession(a1, expiresAtEpochMs = 1)
+        TraktCommentsSettings.setEnabled(false)
+        afterDebounce()
+        assertEquals(emptyList(), transport.sent, "refused: expired")
+        lane.session = LaneSession(a1, null)
+        MdbListSettingsRepository.setApiKey("K-next")
+        afterDebounce()
+        assertEquals(listOf("push own p$slot $a1 comments=false mdblistKey=-"), transport.sent)
+    }
+}

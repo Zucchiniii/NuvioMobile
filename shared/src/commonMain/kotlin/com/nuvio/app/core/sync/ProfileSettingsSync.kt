@@ -118,6 +118,9 @@ object ProfileSettingsSync {
      * Base mode (composeApp) sends through [remote] exactly as before.
      */
     internal var sessionRpcForTest: SessionBoundRpc? = null
+
+    /** W4 test hook (spec 10.9, T5): a pause at a named point of the observer's gated branch. Null in production. */
+    internal var gatePauseForTest: (suspend (point: String) -> Unit)? = null
     private val sessionRpc: SessionBoundRpc get() = sessionRpcForTest ?: SessionBoundRpc.Default
 
     private val syncMutex = Mutex()
@@ -654,7 +657,9 @@ object ProfileSettingsSync {
                         // Remembered, not dropped: `distinctUntilChanged` never re-emits this
                         // signature, so a genuine pre-settle user edit is owed a push once the
                         // pull settles — see maybeRetryGatedPush().
+                        gatePauseForTest?.invoke("beforePending")
                         pendingGatedPushSignature = KeyedSignature(token, signature)
+                        gatePauseForTest?.invoke("afterPending")
                         // Re-check AFTER recording (Codex 2026-08-28 P2 round 6): settling can
                         // race this collector between the gate read above and the record — the
                         // marker's retry would have found no pending yet. Either the marker sees
@@ -667,6 +672,7 @@ object ProfileSettingsSync {
                             maybeRetryGatedPush(token)
                         } else {
                             log.d { "push — deferred until initial settings pull settles for profile ${token.profileId}" }
+                            gatePauseForTest?.invoke("afterRecheck")
                         }
                         return@collect
                     }
