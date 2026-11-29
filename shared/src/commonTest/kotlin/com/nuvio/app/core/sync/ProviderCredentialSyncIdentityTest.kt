@@ -27,6 +27,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -192,6 +195,8 @@ class ProviderCredentialSyncIdentityTest {
         ProviderCredentialSync.remoteForTest = null
         ProviderCredentialSync.sessionRpcForTest = null
         ProviderCredentialSync.reportSessionErrorForTest = null
+        ProviderCredentialSync.observerBeforeHandleForTest = null
+        ProviderCredentialSync.observerHandledForTest = null
         ProfileSettingsSync.sessionRpcForTest = null
         MdbListSettingsRepository.setApiKey("")
         TmdbSettingsRepository.setApiKey("")
@@ -854,41 +859,71 @@ class ProviderCredentialSyncIdentityTest {
             provider = ProviderCredentialIds.TMDB,
             credentialJson = buildJsonObject { put(PROVIDER_API_KEY_FIELD, value) },
         )
+        // C2 final delta, part Y: no fixed sleeps. Every wait is on an observed signal (the
+        // observer's handled emissions, the transport's hold) with a generous timeout; the debounce
+        // stays real-time, and the final pull is ordered against the observer by a gate.
+        fun ProviderCredentialSnapshot.v(provider: String) = values.firstOrNull { it.provider == provider }?.value
+        val mdb = ProviderCredentialIds.MDBLIST
+        val tm = ProviderCredentialIds.TMDB
+        val handled = kotlinx.coroutines.flow.MutableStateFlow<List<ProviderCredentialSnapshot>>(emptyList())
+        ProviderCredentialSync.observerHandledForTest = { snapshot -> handled.update { it + snapshot } }
+        suspend fun handledWhere(what: String, condition: (ProviderCredentialSnapshot) -> Boolean) {
+            val found = withTimeoutOrNull(30_000) { handled.first { list -> list.any(condition) } }
+            assertTrue(found != null, "the observer handled $what: ${handled.value.map { it.v(mdb) to it.v(tm) }}")
+        }
         TmdbSettingsRepository.setApiKey("A")
         MdbListSettingsRepository.setApiKey("A")
         remote.rows = listOf(row("A"), tmdb("A"))
         ProviderCredentialSync.syncFromRemote(slot)
         ProviderCredentialSync.startObserving()
-        delay(800) // the observer's first emission only meets the baseline
+        handledWhere("the observer's first emission (A, A)") { it.v(mdb) == "A" && it.v(tm) == "A" } // initialised: it only meets the baseline
         transport.sent.clear()
         val home = slot
         transport.failNext = 1
         TmdbSettingsRepository.setApiKey("B")
-        eventually("Y=B held") { bookkeeping().contains("pending user-a/$home=${ProviderCredentialIds.TMDB}:B") }
-        delay(1_200) // the failed send's completion and its session-error report settle
+        // The failed emission handled: its failure bookkeeping and its session-error report are done.
+        handledWhere("the failed (A, B) emission") { it.v(mdb) == "A" && it.v(tm) == "B" }
+        assertTrue(bookkeeping().contains("pending user-a/$home=$tm:B"), "Y=B held")
         val entered = CompletableDeferred<Unit>()
         val hold = CompletableDeferred<Unit>()
         transport.holdEntered = entered
         transport.holdNext = hold
         TmdbSettingsRepository.setApiKey("A") // the undo of Y
-        MdbListSettingsRepository.setApiKey("B") // the edit of X, in the same emission
+        MdbListSettingsRepository.setApiKey("B") // the edit of X, in the same debounced emission
         entered.await() // (B, A) is in flight
         switchToSlot(home + 1, serial = 1)
         switchToSlot(home, serial = 1) // a new epoch: the held send's stamp no longer commits
         ProviderCredentialSync.onProfileChanged() // the return observes (B, A)
         hold.complete(Unit)
-        eventually("(B, A) delivered") { transport.sent.size == 2 }
-        delay(1_200)
+        // The delivered emission handled: its refused result section and the delivered bookkeeping are done.
+        handledWhere("the delivered (B, A) emission") { it.v(mdb) == "B" && it.v(tm) == "A" }
+        assertEquals(
+            1,
+            handled.value.count { it.v(mdb) == "A" && it.v(tm) == "A" },
+            "the undo and the edit were one emission (no second (A, A)): ${handled.value.map { it.v(mdb) to it.v(tm) }}",
+        )
         assertEquals(
             listOf("push all p$home mdblist=A,tmdb=B $a1 failed", "push all p$home mdblist=B,tmdb=A $a1"),
             transport.sent,
         )
         assertEquals(emptyList(), bookkeeping().filter { it.startsWith("pending") }, "the older Y=B debt is retired")
-        remote.rows = listOf(row("B"), tmdb("D")) // another device moved Y to D
+        // Another device moved Y to D; the user edits Y to C; the pull runs BEFORE the observer
+        // handles that edit: the observer's next emission is held at its entry until the pull is done.
+        remote.rows = listOf(row("B"), tmdb("D"))
+        val handledBefore = handled.value.size
+        val pullDone = CompletableDeferred<Unit>()
+        ProviderCredentialSync.observerBeforeHandleForTest = { pullDone.await() }
         TmdbSettingsRepository.setApiKey("C")
-        ProviderCredentialSync.syncFromRemote(slot) // ahead of the observer's debounce
-        assertEquals("D", TmdbSettingsRepository.snapshot().apiKey, "the server's later value is applied")
+        ProviderCredentialSync.syncFromRemote(slot)
+        val localAfterPull = TmdbSettingsRepository.snapshot().apiKey
+        val sentAfterPull = transport.sent.toList()
+        pullDone.complete(Unit)
+        // The observer's next emission handled (C, or the D the pull applied, whichever the debounce carried).
+        assertTrue(withTimeoutOrNull(30_000) { handled.first { it.size > handledBefore } } != null, "the observer handled its next emission")
+        assertEquals("D", localAfterPull, "the server's later value is applied")
+        assertEquals(2, sentAfterPull.size, "the pull replays nothing over D: $sentAfterPull")
         assertEquals(2, transport.sent.size, "nothing replays C over D: ${transport.sent}")
+        assertEquals("D", TmdbSettingsRepository.snapshot().apiKey)
     }
 
     /**

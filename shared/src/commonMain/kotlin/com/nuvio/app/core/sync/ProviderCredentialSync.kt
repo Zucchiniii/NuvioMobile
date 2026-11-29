@@ -167,6 +167,14 @@ object ProviderCredentialSync {
      * W4 test seam (null in production, where the reports go to `AuthRepository.reportSessionError`
      * exactly as before): records each session-error report with its ticket and kind.
      */
+    /**
+     * W4 test hooks (C2 final delta, part Y): called by the observer before it handles a debounced
+     * emission (before it takes `syncMutex`) and after it has handled it (its send, result or failure
+     * bookkeeping and its session-error report all done). Null in production.
+     */
+    internal var observerBeforeHandleForTest: (suspend (snapshot: ProviderCredentialSnapshot) -> Unit)? = null
+    internal var observerHandledForTest: ((snapshot: ProviderCredentialSnapshot) -> Unit)? = null
+
     internal var reportSessionErrorForTest: (suspend (ticket: AuthTicket, kind: SessionErrorKind, source: String) -> Unit)? = null
 
     private val syncMutex = Mutex()
@@ -307,7 +315,11 @@ object ProviderCredentialSync {
             observeCredentialSnapshots()
                 .distinctUntilChanged()
                 .debounce(PROVIDER_CREDENTIAL_PUSH_DEBOUNCE_MS)
-                .collect(::handleLocalSnapshot)
+                .collect { snapshot ->
+                    observerBeforeHandleForTest?.invoke(snapshot)
+                    handleLocalSnapshot(snapshot)
+                    observerHandledForTest?.invoke(snapshot)
+                }
         }
     }
 
