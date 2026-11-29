@@ -231,16 +231,29 @@ internal fun simklSyncResponseLogMessage(
 }
 
 internal object SimklApi {
+    /**
+     * Test seam (W4 C3, spec 10.16.5 commit 1): when set, every request of [client] goes to this
+     * engine instead of the network. Read per call, so a test can set it after [client] was built.
+     * Null in production.
+     */
+    @kotlin.concurrent.Volatile
+    var engineForTest: SimklHttpEngine? = null
+
     val client: SimklApiClient by lazy {
         SimklApiClient(
             engine = SimklHttpEngine { method, url, headers, body ->
-                httpRequestRaw(
-                    method = method,
-                    url = url,
-                    headers = headers,
-                    body = body,
-                    maxResponseBodyBytes = SIMKL_MAX_RESPONSE_BODY_BYTES,
-                )
+                val testEngine = engineForTest
+                if (testEngine != null) {
+                    testEngine.execute(method, url, headers, body)
+                } else {
+                    httpRequestRaw(
+                        method = method,
+                        url = url,
+                        headers = headers,
+                        body = body,
+                        maxResponseBodyBytes = SIMKL_MAX_RESPONSE_BODY_BYTES,
+                    )
+                }
             },
             accessToken = SimklAuthRepository::authorizedAccessToken,
             onUnauthorized = SimklAuthRepository::onUnauthorizedResponse,

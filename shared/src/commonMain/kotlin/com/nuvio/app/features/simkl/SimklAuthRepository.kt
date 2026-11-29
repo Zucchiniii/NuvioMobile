@@ -135,7 +135,8 @@ object SimklAuthRepository : TrackingAuthProvider {
     }
 
     /** The PIN flow authenticates with a client id alone — there is no secret to configure. */
-    fun hasRequiredCredentials(): Boolean = SimklConfig.CLIENT_ID.isNotBlank()
+    fun hasRequiredCredentials(): Boolean =
+        (SimklTestHooks.clientIdForTest ?: SimklConfig.CLIENT_ID).isNotBlank()
 
     // ---------------------------------------------------------------------
     // PIN flow
