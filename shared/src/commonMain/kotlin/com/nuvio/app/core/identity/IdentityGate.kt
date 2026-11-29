@@ -49,6 +49,23 @@ data class WorkStamp(val token: IdentityToken)
 /** W4 (10.3): what a bound section's block receives; [stamp] is passed to nested calls. */
 class BoundScope internal constructor(val stamp: WorkStamp)
 
+/**
+ * W4 C3 (10.16.3): what a Simkl publication may rely on, read under the commit lock. Valid only
+ * inside the [IdentityGate.withLiveView] block that made it.
+ */
+class LiveView internal constructor(val slot: Int?) {
+    @Volatile
+    internal var expired: Boolean = false
+
+    /** Whether work stamped [stamp] may make a local write now (CommitDecision, R1–R8), as `commitBound` decides it. */
+    fun commits(stamp: WorkStamp): Boolean {
+        if (IdentityLocks.strictLockOrder && (expired || IdentityLocks.commitDepth == 0)) {
+            error("[Identity] LiveView.commits called outside its withLiveView block (10.16.3)")
+        }
+        return IdentityGate.decideLocked(stamp.token, CommitKind.LocalWrite) == Verdict.Commit
+    }
+}
+
 object IdentityGate {
     private val log = Logger.withTag("Identity")
     private const val UNNAMED_SITE = "unnamed"
@@ -326,6 +343,37 @@ object IdentityGate {
         if (token == null) return Verdict.Reject(RejectReason.WritesClosed)
         val model = IdentityRuntime.snapshot()
         return CommitDecision.decide(token, model.phase, model.scope, model.epoch, IdentityRuntime.authSerial(), kind)
+    }
+
+    /**
+     * W4 C3 (10.16.3): [block] under the commit lock with the live view. Read-only: it writes no
+     * state and logs nothing; the block may take a store lock inside it (commit → store order).
+     */
+    fun <T> withLiveView(block: (LiveView) -> T): T = IdentityLocks.withCommit {
+        val view = LiveView(liveSlotLocked())
+        try {
+            block(view)
+        } finally {
+            view.expired = true
+        }
+    }
+
+    /**
+     * W4 C3 (10.16.3, truth table): the slot a Simkl publication may act for, decided on the hold
+     * fields, not on `phase` (which reports Applying while a window or a recovery hold overlaps a
+     * profile apply). Null while an auth window or a recovery hold is set, in Preempted, and in an
+     * account-kind Applying; otherwise the active slot (Open, Draining, profile-kind Applying).
+     * Under the commit lock (reentrant).
+     */
+    internal fun liveSlotLocked(): Int? {
+        val m = IdentityRuntime.snapshot()
+        if (m.window != null || m.recovery != null) return null
+        val d = m.drained ?: return IdentityRuntime.activeSlot()
+        return when (d.stage) {
+            DrainedStage.Draining -> IdentityRuntime.activeSlot()
+            DrainedStage.Applying -> if (d.kind.isProfileKind) IdentityRuntime.activeSlot() else null
+            DrainedStage.Preempted -> null
+        }
     }
 
     /** Under the commit lock. */
