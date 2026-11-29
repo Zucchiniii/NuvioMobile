@@ -110,6 +110,8 @@ class ProviderCredentialSyncIdentityTest {
     private class Transport : PushTransport {
         val sent = mutableListOf<String>()
         @Volatile var failNext = 0
+        /** The status and body a scripted failure answers with; null: 401 "JWT expired". */
+        @Volatile var failResponse: Pair<Int, String>? = null
         @Volatile var hangNext = 0
         /** Holds the next request in flight until completed; [holdEntered] completes when it is held. */
         @Volatile var holdNext: CompletableDeferred<Unit>? = null
@@ -146,7 +148,8 @@ class ProviderCredentialSyncIdentityTest {
             if (failNext > 0) {
                 failNext--
                 sent += "$line failed"
-                return RawHttpResponse(401, "", url, """{"code":"PGRST301","details":null,"hint":null,"message":"JWT expired"}""", emptyMap())
+                val (status, failBody) = failResponse ?: (401 to """{"code":"PGRST301","details":null,"hint":null,"message":"JWT expired"}""")
+                return RawHttpResponse(status, "", url, failBody, emptyMap())
             }
             sent += line
             return RawHttpResponse(204, "", url, "", emptyMap())
@@ -972,5 +975,43 @@ class ProviderCredentialSyncIdentityTest {
         transport.failNext = 1
         assertTrue(syncCatching().isFailure)
         assertEquals(listOf("report 41 JwtExpired Provider credential sync"), reports)
+    }
+
+    /**
+     * Decision BP (2026-11-29): the raw send path never classifies a deleted account. A classified
+     * observer push that fails with a deleted-account body (409, the foreign key on user_id) reports
+     * Other with the captured ticket (the driver does nothing for Other), never DeletedAccount; the
+     * edit stays held. Waits on the observer's handled signal, not on time.
+     */
+    @Test
+    fun aFailedObserverPushWithADeletedAccountBodyReportsOtherNeverDeletedAccount() = real {
+        baselinedAt("A", observe = true)
+        val handled = CompletableDeferred<Unit>()
+        ProviderCredentialSync.observerHandledForTest = { snapshot ->
+            if (snapshot.values.any { it.provider == ProviderCredentialIds.MDBLIST && it.value == "B" }) handled.complete(Unit)
+        }
+        transport.failResponse = 409 to DELETED_ACCOUNT_BODY
+        transport.failNext = 1
+        MdbListSettingsRepository.setApiKey("B")
+        handled.await()
+        assertEquals(listOf("push all p$slot mdblist=B $a1 failed"), transport.sent)
+        assertEquals(listOf("report 41 Other Provider credential push"), reports)
+        assertTrue("pending user-a/$slot=mdblist:B" in bookkeeping())
+    }
+
+    /** Decision BP: the seed likewise: a deleted-account body (400 "User does not exist") reports Other, never DeletedAccount. */
+    @Test
+    fun aFailedSeedWithADeletedAccountBodyReportsOtherNeverDeletedAccount() = real {
+        stage("K-a")
+        transport.failResponse = 400 to """{"code":"P0001","details":null,"hint":null,"message":"User does not exist"}"""
+        transport.failNext = 1
+        assertTrue(syncCatching().isFailure)
+        assertEquals(listOf("report 41 Other Provider credential sync"), reports)
+    }
+
+    private companion object {
+        const val DELETED_ACCOUNT_BODY =
+            """{"code":"23503","details":"Key (user_id)=(fixture) is not present in table \"users\".","hint":null,""" +
+                """"message":"insert or update on table \"profiles\" violates foreign key constraint \"profiles_user_id_fkey\""}"""
     }
 }

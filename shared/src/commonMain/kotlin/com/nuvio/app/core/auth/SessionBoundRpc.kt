@@ -18,27 +18,9 @@ import com.nuvio.app.features.addons.httpRequestRaw
 import io.github.jan.supabase.BuildConfig
 import io.github.jan.supabase.OSInformation
 import io.github.jan.supabase.annotations.SupabaseInternal
-import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import io.github.jan.supabase.supabaseJson
-import io.ktor.client.HttpClient
-import io.ktor.client.call.HttpClientCall
-import io.ktor.client.engine.HttpClientEngineBase
-import io.ktor.client.engine.HttpClientEngineConfig
-import io.ktor.client.request.HttpRequestData
-import io.ktor.client.request.HttpResponseData
-import io.ktor.http.ContentType
-import io.ktor.http.Headers
-import io.ktor.http.HttpMethod
-import io.ktor.http.HttpProtocolVersion
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.Url
-import io.ktor.http.content.TextContent
-import io.ktor.util.Attributes
 import io.ktor.util.date.GMTDate
-import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.InternalAPI
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -117,12 +99,6 @@ internal sealed interface PushOutcome {
          * did not opt in (the add-on push) is never classified, whatever the failure.
          */
         val classified: Boolean = false,
-        /**
-         * Review r5 part C, finding 1: a classifying call's response failure, classified at the
-         * response by `Throwable.sessionErrorKind()` on the library's own `PostgrestRestException`
-         * built for that request and response ([libraryErrorKind]). Null otherwise.
-         */
-        val kind: SessionErrorKind? = null,
     ) : PushOutcome
 }
 
@@ -153,10 +129,15 @@ internal class RpcErrorBody(val code: String?, val message: String?, val hint: S
          * hint or details it would not have carried. Any other decoding failure (the library would
          * throw out of its parser) gives the same fallback: classified [SessionErrorKind.Other].
          */
-        fun parse(body: String): RpcErrorBody = of(LibraryErrorResponse.decode(body))
-
-        /** The fields of a decoded (or fallback) response, details as its text. */
-        fun of(decoded: LibraryErrorResponse): RpcErrorBody {
+        @OptIn(SupabaseInternal::class) // supabaseJson: the Json instance the library decodes with
+        fun parse(body: String): RpcErrorBody {
+            val decoded = try {
+                supabaseJson.decodeFromString(LibraryErrorResponse.serializer(), body)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
+            } ?: return RpcErrorBody(code = null, message = LIBRARY_FALLBACK_MESSAGE, hint = null, details = null)
             val details = when (val value = decoded.details) {
                 null -> null
                 is JsonPrimitive -> value.content
@@ -184,142 +165,43 @@ internal data class LibraryErrorResponse(
     val hint: String? = null,
     val details: JsonElement? = null,
     val code: String? = null,
-) {
-    internal companion object {
-        /**
-         * [body] decoded as `PostgrestImpl.parseErrorResponse` decodes it (see [RpcErrorBody.parse]):
-         * the library's Json, and on any decoding failure the library's fallback, `"Unknown error"`
-         * with no other field.
-         */
-        @OptIn(SupabaseInternal::class) // supabaseJson: the Json instance the library decodes with
-        fun decode(body: String): LibraryErrorResponse = try {
-            supabaseJson.decodeFromString(serializer(), body)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Throwable) {
-            LibraryErrorResponse(RpcErrorBody.LIBRARY_FALLBACK_MESSAGE)
-        }
-    }
-}
-
-/**
- * Review r5 part C, finding 1 (the second finding on this classification, so fixed structurally):
- * the raw path has ONE classifier, the library path's own. For a failed response it builds the
- * exception the library's `PostgrestImpl.parseErrorResponse` (postgrest-kt 3.4.1) would throw for
- * the same request and response, `PostgrestRestException(message, hint, details, code, response)`
- * (public constructor; the library builds its message and `error`/`description` itself), and runs
- * `Throwable.sessionErrorKind()` on it, so the kind is the library's for that request, quirks
- * included: the exception text carries the message, the labelled `Code:` / `Hint:` / `Details:`
- * lines (details as JSON text), the masked URL, the masked request headers (the header name
- * `User-Agent` supplies "user") and the HTTP method.
- *
- * The response's request is the one the raw path sent: [url], POST, [requestHeaders] in the
- * library request's header order ([LIBRARY_HEADER_ORDER]) with `Content-Type` carried by the body
- * as the library carries it (its request headers have no `Content-Type`), and the response's
- * status, headers and body. SessionBoundRpcErrorKindTest compares this exception's message to the
- * library's own, byte for byte, for the same response.
- *
- * Any failure to build it classifies [SessionErrorKind.Other]: a wrong DeletedAccount wipes a
- * person's data, a wrong Other only waits for the next pull (which goes through the library).
- */
-internal fun libraryErrorKind(
-    url: String,
-    requestHeaders: Map<String, String>,
-    requestBody: String,
-    response: RawHttpResponse,
-): SessionErrorKind = try {
-    libraryRestException(url, requestHeaders, requestBody, response).sessionErrorKind()
-} catch (error: CancellationException) {
-    throw error
-} catch (_: Throwable) {
-    SessionErrorKind.Other
-}
-
-/** The library's exception for this request and response (see [libraryErrorKind]). Never logged. */
-@OptIn(InternalAPI::class) // HttpClientCall / HttpRequestData / HttpResponseData constructors, as an engine builds them
-internal fun libraryRestException(
-    url: String,
-    requestHeaders: Map<String, String>,
-    requestBody: String,
-    response: RawHttpResponse,
-): PostgrestRestException {
-    val decoded = LibraryErrorResponse.decode(response.body)
-    val contentType = requestHeaders.entries.firstOrNull { it.key.equals(CONTENT_TYPE, ignoreCase = true) }?.value
-    val sent = requestHeaders.filterKeys { !it.equals(CONTENT_TYPE, ignoreCase = true) }
-    val headers = Headers.build {
-        LIBRARY_HEADER_ORDER.forEach { name -> sent.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.let { append(it.key, it.value) } }
-        sent.forEach { (name, value) -> if (LIBRARY_HEADER_ORDER.none { it.equals(name, ignoreCase = true) }) append(name, value) }
-    }
-    val request = HttpRequestData(
-        url = Url(url),
-        method = HttpMethod.Post,
-        headers = headers,
-        body = TextContent(requestBody, contentType?.let(ContentType::parse) ?: ContentType.Application.Json),
-        executionContext = Job(),
-        attributes = Attributes(),
-    )
-    val responseData = HttpResponseData(
-        statusCode = HttpStatusCode.fromValue(response.status),
-        requestTime = GMTDate(),
-        headers = Headers.build { response.headers.forEach { (name, value) -> append(name, value) } },
-        version = HttpProtocolVersion.HTTP_1_1,
-        body = ByteReadChannel(response.bodyBytes),
-        callContext = Job(),
-    )
-    val call = HttpClientCall(ErrorTextClient.client, request, responseData)
-    return PostgrestRestException(decoded.message, decoded.hint, decoded.details, decoded.code, call.response)
-}
-
-private const val CONTENT_TYPE = "Content-Type"
-
-/**
- * The order the library's `rpc` request carries its headers in (recorded from its request on a
- * MockEngine: auth plugin, Postgrest builder, client defaults, UserAgent, Accept). Only the text
- * of the exception depends on it (no session-error marker can span two header entries);
- * SessionBoundRpcErrorKindTest pins the exact message.
- */
-private val LIBRARY_HEADER_ORDER = listOf(
-    "Authorization",
-    "Prefer",
-    "Content-Profile",
-    "apikey",
-    "X-Client-Info",
-    "X-Supabase-Client-Platform",
-    "X-Supabase-Client-Platform-Version",
-    "User-Agent",
-    "Accept",
 )
 
-/** A client that never sends: it only owns the [HttpClientCall] an exception's response hangs from. */
-private object ErrorTextClient {
-    val client: HttpClient by lazy { HttpClient(NoRequestEngine()) }
-
-    private class NoRequestEngine : HttpClientEngineBase("session-bound-rpc-error") {
-        override val config: HttpClientEngineConfig = HttpClientEngineConfig()
-
-        @InternalAPI
-        override suspend fun execute(data: HttpRequestData): HttpResponseData = error("never sends")
-    }
-}
-
 /**
- * W4 (10.3, revision 36): the session-error kind of a raw outcome, by the rule
- * `Throwable.sessionErrorKind()` applies to the library's exception for the same response.
+ * W4 (10.3, revision 36; decision BP, 2026-11-29): the session-error kind of a raw outcome. The raw
+ * path NEVER decides a deleted account: copying the library's decision over a different transport
+ * kept diverging (field joins, header text, response charset), and a wrong DeletedAccount signs the
+ * person out and wipes the account's data. A deleted account is found by the next pull, which goes
+ * through the library.
  * - [PushOutcome.Delivered]: null (no failure).
  * - A failure with no response (transport, timeout) from a classifying call: [SessionErrorKind.Other].
- * - A response failure from a classifying call: `Throwable.sessionErrorKind()` on the library's
- *   own exception for that request and response ([libraryErrorKind]).
+ * - A response failure from a classifying call: [SessionErrorKind.JwtExpired] for the expired-session
+ *   case ([isExpiredSessionResponse]), otherwise [SessionErrorKind.Other].
  * - Any failure from a call that did not opt in (the add-on push): null, never classified
  *   (review r4 part C, finding 5: transport failures and timeouts included).
  */
 internal fun sessionErrorKindOf(outcome: PushOutcome): SessionErrorKind? = when (outcome) {
     is PushOutcome.Delivered -> null
-    is PushOutcome.Failed -> when (outcome.failure) {
+    is PushOutcome.Failed -> when (val failure = outcome.failure) {
         is PushFailure.Transport, PushFailure.TimedOut -> if (outcome.classified) SessionErrorKind.Other else null
-        // Review r5 part C, finding 1: the library classifier's kind, taken at the response.
-        is PushFailure.Rejected, is PushFailure.Status -> outcome.kind
+        is PushFailure.Rejected, is PushFailure.Status -> outcome.error?.let { error ->
+            val status = (failure as? PushFailure.Rejected)?.status ?: (failure as PushFailure.Status).status
+            if (isExpiredSessionResponse(status, error)) SessionErrorKind.JwtExpired else SessionErrorKind.Other
+        }
     }
 }
+
+/**
+ * Decision BP: the expired-session case, decided from the status and the decoded `message` only:
+ * HTTP 401 whose decoded message contains the library classifier's marker, "jwt expired" (any
+ * case). PostgREST answers an expired JWT with 401 and the message "JWT expired". Nothing else
+ * (code, hint, details, headers) is read. A false positive is harmless: a JwtExpired report only
+ * asks the library to refresh the session.
+ */
+internal fun isExpiredSessionResponse(status: Int, error: RpcErrorBody): Boolean =
+    status == 401 && error.message?.lowercase()?.contains(JWT_EXPIRED_MARKER) == true
+
+private const val JWT_EXPIRED_MARKER = "jwt expired"
 
 internal sealed interface PushFailure {
     /** 401 or 403: never delivered and never reported as a session error. */
@@ -441,26 +323,18 @@ internal class SessionBoundRpc(
             }
             401, 403 -> {
                 log.w { "$tag push rejected status=$status" }
-                PushOutcome.Failed(PushFailure.Rejected(status), errorBody(classifyErrors, response), classifyErrors, errorKind(classifyErrors, url, headers, body, response))
+                PushOutcome.Failed(PushFailure.Rejected(status), errorBody(classifyErrors, response), classifyErrors)
             }
             else -> {
                 val length = response.bodyBytes.size
                 log.w { "$tag push failed status=$status bodyLength=$length" }
-                PushOutcome.Failed(PushFailure.Status(status, length), errorBody(classifyErrors, response), classifyErrors, errorKind(classifyErrors, url, headers, body, response))
+                PushOutcome.Failed(PushFailure.Status(status, length), errorBody(classifyErrors, response), classifyErrors)
             }
         }
     }
 
     private fun errorBody(classifyErrors: Boolean, response: RawHttpResponse): RpcErrorBody? =
         if (classifyErrors) RpcErrorBody.parse(response.body) else null
-
-    private fun errorKind(
-        classifyErrors: Boolean,
-        url: String,
-        headers: Map<String, String>,
-        body: String,
-        response: RawHttpResponse,
-    ): SessionErrorKind? = if (classifyErrors) libraryErrorKind(url, headers, body, response) else null
 
     private sealed interface CaptureRead {
         class Taken(val capture: PushCapture) : CaptureRead
