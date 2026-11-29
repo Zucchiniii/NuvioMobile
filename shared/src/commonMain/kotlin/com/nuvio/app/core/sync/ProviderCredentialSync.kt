@@ -322,9 +322,24 @@ object ProviderCredentialSync {
             // recorded only when there is a scope (the base recorded it by slot either way).
             if (credentialScope != null) {
                 observedSnapshots[credentialScope] = snapshot
-                baselineSnapshots[credentialScope] = snapshot
+                baselineSnapshots[credentialScope] = rebaselinedKeepingDebt(credentialScope, snapshot)
             }
         }
+    }
+
+    /**
+     * W4 (review C2 r1 finding 1), under [stateLock]: the re-baseline for [scope] at [snapshot].
+     * Barrier mode: a provider with a held edit for this (account, slot) keeps the value the server
+     * is believed to hold (the previous baseline's), because the held value is still owed: baselining
+     * it would let the pull's undo reconcile take it for an undo and drop it. No previous baseline:
+     * nothing is known of the server, so the snapshot stands (as the base). Base mode: the snapshot,
+     * exactly as before.
+     */
+    private fun rebaselinedKeepingDebt(scope: ProviderCredentialScope, snapshot: ProviderCredentialSnapshot): ProviderCredentialSnapshot {
+        if (!IdentityGate.barrierMode) return snapshot
+        val held = pendingEdits[scope]?.keys.orEmpty()
+        val previous = baselineSnapshots[scope] ?: return snapshot
+        return snapshot.replacingValues(from = previous, providers = held)
     }
 
     suspend fun syncFromRemote(profileId: Int): Boolean = syncMutex.withLock {

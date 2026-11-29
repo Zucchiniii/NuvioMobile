@@ -613,6 +613,32 @@ class ProviderCredentialSyncIdentityTest {
         assertEquals(listOf("push only p$slot mdblist=B $a1"), transport.sent)
     }
 
+    /**
+     * Review C2 r1 finding 1: an observer push changing A to B fails (B is held); the profile round
+     * trip's return re-baselines this (account, slot); the next pull (server still A) replays B, as
+     * the base did, instead of taking the held B for an undo and applying A. The return's fan-out
+     * is [ProviderCredentialSync.onProfileChanged] on this scope (the outgoing leg's re-baseline is
+     * of the other slot's scope and never touches this one). Break: re-baseline at the local value.
+     */
+    @Test
+    fun credentialProfileRoundTrip_aHeldEditSurvivesTheReturnsRebaseline() = real {
+        baselinedAt("A", observe = true)
+        transport.failNext = 1
+        MdbListSettingsRepository.setApiKey("B")
+        eventually("the edit held") { bookkeeping().contains("pending user-a/$slot=mdblist:B") }
+        ProviderCredentialSync.onProfileChanged() // the return's fan-out
+        assertEquals(
+            listOf("baseline user-a/$slot=A", "observed user-a/$slot=B", "pending user-a/$slot=mdblist:B"),
+            bookkeeping(),
+            "the believed-server baseline is kept for the held provider",
+        )
+        remote.rows = listOf(row("A"))
+        ProviderCredentialSync.syncFromRemote(slot)
+        assertEquals(listOf("push all p$slot mdblist=B $a1 failed", "push only p$slot mdblist=B $a1"), transport.sent)
+        assertEquals("B", localKey())
+        assertEquals(listOf("baseline user-a/$slot=B", "observed user-a/$slot=B"), bookkeeping())
+    }
+
     /** A failed classified observer push reports once, with the captured ticket and the right kind. */
     @Test
     fun aFailedObserverPushReportsOnceWithTheCapturedTicket() = real {
