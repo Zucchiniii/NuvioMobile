@@ -29,6 +29,8 @@ import com.nuvio.app.features.trakt.normalizeTraktContinueWatchingDaysCap
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.rpc
 import kotlin.concurrent.Volatile
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -278,6 +280,24 @@ object TrackingSourceSettingsSyncService {
     private var failedPush: FailedPush? = null
 
     /**
+     * W4 (review C2 r5, part C, finding 2): the state lock around EVERY compare, replace and clear
+     * of [failedPush] and every update of [editCountsReconciled], in the pull's apply, the
+     * observer's build, the export, the result and failure sections, the guarded delivered path
+     * and the account clear. A leaf: taken after the commit lock (and after [accountGeneration]'s
+     * lock, in the clear and the guarded path), never the other way, and nothing is taken or
+     * logged while it is held. So the guarded path's compare-and-clear is one step: another
+     * profile's committed failure section can no longer record a debt between its compare and its
+     * clear and have it erased.
+     */
+    private val pushDebtLock = SynchronizedObject()
+
+    /**
+     * W4 test hook (review C2 r5, part C, finding 2): called by the guarded delivered path just
+     * before its locked compare-and-clear, outside the lock. Null in production.
+     */
+    internal var guardedSettleHoldForTest: (() -> Unit)? = null
+
+    /**
      * W4 (review C2 r4, part C, finding 3): bumped by [clearAccountState] under its lock, so a
      * delivered push's bookkeeping outside its refused result section never writes into an account
      * state wiped after the send started.
@@ -395,7 +415,7 @@ object TrackingSourceSettingsSyncService {
         val edit = TraktSettingsRepository.lastUserTrackingEdit(profileId)
         val liveCount = edit?.count ?: 0
         val hasUnreconciledEdit = liveCount != (editCountsReconciled[profileId] ?: 0)
-        val owedPush = failedPush?.takeIf { it.token == pullToken }
+        val owedPush = synchronized(pushDebtLock) { failedPush?.takeIf { it.token == pullToken } }
         if (hasUnreconciledEdit || owedPush != null) {
             log.i { "pullFromServer — local tracking source edit raced the initial pull; keeping local and pushing" }
             markInitialPullComplete(pullToken)
@@ -479,7 +499,7 @@ object TrackingSourceSettingsSyncService {
                     // publish. Every other emission — a remote apply's echo, or the ProfileSettings
                     // step transiently applying a stale platform blob while a shared pull is still
                     // in flight — carries nothing user-made and must never reach the namespace.
-                    val owed = failedPush?.takeIf { it.token == token }
+                    val owed = synchronized(pushDebtLock) { failedPush?.takeIf { it.token == token } }
                     // The edit record is read ONCE for a consistent count+selection pair: the
                     // count reconciled below is exactly the count of the selection pushed, so an
                     // edit landing after this read stays dirty and re-emits its own push.
@@ -498,7 +518,7 @@ object TrackingSourceSettingsSyncService {
                     if (payload == cachedRemoteSelection(token)) {
                         // Already what the server holds — reconcile without a redundant push.
                         reconcileEditCount(token.profileId, pushCount)
-                        if (failedPush?.token == token) failedPush = null
+                        synchronized(pushDebtLock) { if (failedPush?.token == token) failedPush = null }
                         return@commitBound null
                     }
                     payload to pushCount
@@ -520,8 +540,10 @@ object TrackingSourceSettingsSyncService {
         observeJob = null
         completedInitialPull = null
         cachedSharedSettings = null
-        failedPush = null
-        editCountsReconciled = emptyMap()
+        synchronized(pushDebtLock) {
+            failedPush = null
+            editCountsReconciled = emptyMap()
+        }
         preSyncSelection = null
     }
 
@@ -550,7 +572,7 @@ object TrackingSourceSettingsSyncService {
         var debtAtSend: FailedPush? = null
         return runCatching {
             val export = IdentityGate.commitBound(stamp, CommitKind.Publish, "trackingSourcePushExport") { _ ->
-            debtAtSend = failedPush
+            debtAtSend = synchronized(pushDebtLock) { failedPush }
             val jsonElement = mergedSharedPayloadJson(token, selection)
 
             val params = buildJsonObject {
@@ -580,14 +602,22 @@ object TrackingSourceSettingsSyncService {
                 slot = token.profileId,
                 inSection = {
             cachedSharedSettings = CachedSharedSettings(token = token, settingsJson = jsonElement)
-            if (failedPush?.token == token) failedPush = null
-            reconcileCount?.let { reconcileEditCount(token.profileId, it) }
+            synchronized(pushDebtLock) {
+                if (failedPush?.token == token) failedPush = null
+                reconcileCount?.let { reconcileEditCountLocked(token.profileId, it) }
+            }
             log.d { "pushToRemote — success" }
                 },
                 whenRefused = GuardedDeliveredBookkeeping(accountGeneration, sentAt) {
                     val settled = debtAtSend
-                    if (settled != null && settled.token == token && failedPush === settled) failedPush = null
-                    reconcileCount?.let { reconcileEditCount(token.profileId, it) }
+                    guardedSettleHoldForTest?.invoke()
+                    // Review C2 r5, part C, finding 2: ONE step under the state lock: the compare
+                    // and the clear (and the count) can no longer be split by another profile's
+                    // failure section recording its debt.
+                    synchronized(pushDebtLock) {
+                        if (settled != null && settled.token == token && failedPush === settled) failedPush = null
+                        reconcileCount?.let { reconcileEditCountLocked(token.profileId, it) }
+                    }
                 },
             )
             Unit
@@ -598,7 +628,7 @@ object TrackingSourceSettingsSyncService {
                 val failed = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "trackingSourcePushFailed") { _ ->
                 // Keep the selection owed: the next pull retries it (local-wins branch), and any
                 // later emission bypasses the echo skip while this is set.
-                failedPush = FailedPush(token, selection)
+                synchronized(pushDebtLock) { failedPush = FailedPush(token, selection) }
                 }
                 logSettingsSectionRefused("tracking source push failure", token.profileId, failed)
                 log.e(e) { "pushToRemote — FAILED" }
@@ -616,7 +646,12 @@ object TrackingSourceSettingsSyncService {
 
     // Only ever advances, and only to a count captured BEFORE the push it reconciles — an edit
     // that lands during a push stays dirty rather than being silently absorbed.
-    private fun reconcileEditCount(profileId: Int, count: Int) {
+    private fun reconcileEditCount(profileId: Int, count: Int) = synchronized(pushDebtLock) {
+        reconcileEditCountLocked(profileId, count)
+    }
+
+    /** [reconcileEditCount]'s update; the caller holds [pushDebtLock]. */
+    private fun reconcileEditCountLocked(profileId: Int, count: Int) {
         val current = editCountsReconciled[profileId] ?: 0
         if (count > current) {
             editCountsReconciled = editCountsReconciled + (profileId to count)
