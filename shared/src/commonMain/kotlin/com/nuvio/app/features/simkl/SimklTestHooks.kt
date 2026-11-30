@@ -71,4 +71,7 @@ internal object SimklTestHooks {
 
     /** W4 C3 fix round 1 (F3): the snapshot loader under `saveLock`, its claim re-checked, right before the storage read. */
     const val INSIDE_SNAPSHOT_READ = "insideSnapshotRead"
+
+    /** W4 C3 fix round 1 (F4): a refresh inside the refresh gate and `snapshotMutex`, before its capture (no non-suspending lock held). */
+    const val BEFORE_REFRESH_CAPTURE = "beforeRefreshCapture"
 }

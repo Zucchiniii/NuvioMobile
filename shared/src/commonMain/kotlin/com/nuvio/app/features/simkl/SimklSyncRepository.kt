@@ -712,8 +712,19 @@ object SimklSyncRepository : TrackingProfileStore {
         stamp: WorkStamp?,
     ): Boolean {
         ensureLoaded()
+        // Fix round 1 (review B3 / C2): a stale entry never enters the refresh gate. The gate records
+        // a coalescible completion for the generation a refresh entered with, whenever its block ran,
+        // even when the block's capture was then refused; so a stale refresh that had read the NEW
+        // profile's generation could make that profile's queued refresh coalesce and never run. The
+        // stamp is checked (it commits, and names [requested] when one is given) in the same
+        // live-view hold in which the generation is read; a refused entry returns false here, as a
+        // refused capture does. An entry that goes stale later can record only the generation it
+        // read while its stamp still committed, its own profile's, which a refresh of the next
+        // profile (begun after that profile's load bumped the generation) never shares.
+        val entryGeneration = refreshEntryGeneration(stamp, requested) ?: return false
+        val liveStamp = checkNotNull(stamp)
         val requestId = refreshRequestSequence.incrementAndGet()
-        val requestedGeneration = profileGeneration.value
+        val requestedGeneration = entryGeneration
         val requestedProfileId = ProfileRepository.activeProfileId
         val before = _state.value
         SimklWatchDiagnostics.logRefreshRequest(
@@ -734,6 +745,9 @@ object SimklSyncRepository : TrackingProfileStore {
                 val nowEpochMs = SimklPlatformClock.nowEpochMs()
                 val eligible = requestedGeneration == profileGeneration.value &&
                     authenticated &&
+                    // Fix round 1: a refresh whose stamp went stale while it waited does not run
+                    // (and so records no completion).
+                    IdentityGate.withLiveView { view -> view.commits(liveStamp) } &&
                     shouldRunSimklRefresh(
                         intent = intent,
                         lastCheckedAtEpochMs = current.snapshot.lastCheckedAtEpochMs,
@@ -779,6 +793,27 @@ object SimklSyncRepository : TrackingProfileStore {
      * refused capture or loading publication ends the refresh with nothing sent.
      */
     /**
+     * The refresh entry check (fix round 1, review B3 / C2): in one live-view hold, [stamp] commits
+     * and, when [requested] is given, is for it; then the snapshot generation, read under
+     * [stateLock] in the same hold. Null (logged once, and only while Simkl is connected, so a
+     * disconnected profile prints nothing) when refused.
+     */
+    private fun refreshEntryGeneration(stamp: WorkStamp?, requested: Int?): Long? {
+        val generation = if (stamp == null) {
+            null
+        } else {
+            IdentityGate.withLiveView { view ->
+                val admitted = view.commits(stamp) && (requested == null || requested == stamp.token.scope.slot)
+                if (admitted) synchronized(stateLock) { profileGeneration.value } else null
+            }
+        }
+        if (generation == null && SimklAuthRepository.isAuthenticated.value) {
+            logRefusal("simklRefresh", stamp?.token?.scope?.slot ?: requested ?: 0, if (stamp == null) "noStamp" else "identity")
+        }
+        return generation
+    }
+
+    /**
      * Fix round 1 (review C1): a mutation's reconciliation, launched as today's `refreshAsync` but
      * bound to the mutation's profile and stamp, so a follow-up that has gone stale by the time it
      * runs is refused at its entry instead of running for whoever is live. It captures its own
@@ -800,6 +835,7 @@ object SimklSyncRepository : TrackingProfileStore {
     }
 
     private suspend fun refreshSnapshotBound(generation: Long, stamp: WorkStamp?, requested: Int?) = snapshotMutex.withLock {
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_REFRESH_CAPTURE)
         val op = beginSnapshotOperation(stamp, requested, expectedSyncGeneration = generation, site = "simklRefresh")
             ?: return@withLock
         val profileId = op.credential.profileId
