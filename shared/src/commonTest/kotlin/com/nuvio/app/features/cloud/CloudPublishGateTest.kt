@@ -38,6 +38,13 @@ import kotlin.test.assertTrue
 private fun real(block: suspend CoroutineScope.() -> Unit) = runTest { withContext(Dispatchers.Default) { block() } }
 
 private val guest = AccountKey.Guest("g")
+
+/**
+ * Auth serials no earlier test can hold: unique across the test process (each test gets a new class
+ * instance, so this is top-level), and far above the fixed 1 and 2 the other tests use.
+ */
+private var lastUniqueSerial = 1_000L
+private fun uniqueSerial(): Long = ++lastUniqueSerial
 private val keyA = DebridServiceCredential(DebridProviders.Torbox, "key-of-a")
 private val keyB = DebridServiceCredential(DebridProviders.Premiumize, "key-of-b")
 
@@ -132,9 +139,14 @@ class CloudPublishGateTest {
      * stale once it reopens), waits for the earlier jobs to end, then installs a fresh fake. The
      * caller asks while the gate is closed (wanted, refused at the start) and reopens it: the load
      * is served by the observer alone, one sequential collector, so it starts exactly once.
+     * Every reset restarts at the same epoch, serial and slot, so a reopen alone would make an
+     * earlier test's token valid again (a pass admitted but not yet launched is no child job to
+     * wait for): the serial set here is one no earlier pass can hold.
      */
     private suspend fun closeTheGateAndQuiesce() {
         IdentityImmediate.serialChanging()
+        val serial = uniqueSerial()
+        IdentityRuntime.authSerial = { serial }
         eventually { CloudLibraryRepository.scope.coroutineContext[Job]?.children?.none() ?: true }
         backend = FakeBackend()
         CloudLibraryRepository.backend = backend
@@ -454,7 +466,8 @@ class CloudPublishGateTest {
         IdentityImmediate.chainEnded() // one initial start, by the observer
         eventually { backend.started.value == 1 }
         com.nuvio.app.core.identity.IdentityImmediate.serialChanging() // same account, new session: the gate closes
-        IdentityRuntime.authSerial = { 2 }
+        val newSession = uniqueSerial()
+        IdentityRuntime.authSerial = { newSession }
         CloudLibraryRepository.cancelJobsForTest() // the drain cancels the refresh
         eventually { !state().isRefreshing }
         delay(200)
@@ -496,7 +509,8 @@ class CloudPublishGateTest {
         CloudLibraryRepository.beforeAutoCaptureForTest = {
             if (!closedOnce) { closedOnce = true; com.nuvio.app.core.identity.IdentityImmediate.serialChanging() }
         }
-        IdentityRuntime.authSerial = { 2 }
+        val newSession = uniqueSerial()
+        IdentityRuntime.authSerial = { newSession }
         CloudLibraryRepository.cancelJobsForTest() // the tick re-runs the observer; it closes the gate before capturing
         eventually { closedOnce }
         delay(150)
@@ -536,8 +550,10 @@ class CloudPublishGateTest {
         CloudLibraryRepository.ensureLoaded()
         IdentityImmediate.chainEnded() // one initial start, by the observer
         eventually { backend.started.value == 1 }
-        CloudLibraryRepository.beforeAutoCaptureForTest = { CloudLibraryRepository.clear() }
+        val hookRan = CompletableDeferred<Unit>()
+        CloudLibraryRepository.beforeAutoCaptureForTest = { CloudLibraryRepository.clear(); hookRan.complete(Unit) }
         CloudLibraryRepository.cancelJobsForTest()
+        eventually { hookRan.isCompleted } // the clear raced the observer's capture
         delay(300)
         assertEquals(1, backend.started.value, "nothing is wanted after the clear")
         assertEquals(CloudLibraryUiState(), state())
