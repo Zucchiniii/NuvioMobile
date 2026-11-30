@@ -1149,36 +1149,60 @@ object SimklAuthRepository : TrackingAuthProvider {
 
     // --- Disconnect ---------------------------------------------------------
 
-    private fun onDisconnectRequestedBarrier(profileId: Int) {
-        val stamp = IdentityGate.stamp()
-        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
-        if (stamp == null || !simklEntryAdmits(requested = profileId, acting = stamp.token.scope.slot)) {
+    /**
+     * What a disconnect was asked to remove (fix round 2, review B1): the profile, the identity
+     * stamp and the credential generation, captured together in ONE hold ([captureDisconnectRequest]).
+     */
+    private class SimklDisconnectRequest(val profileId: Int, val stamp: WorkStamp, val credentialGeneration: Long)
+
+    /**
+     * The disconnect's request, as the first thing its entry does, in ONE live-view hold (the
+     * commit lock, then [authLock]): the stamp is taken, the entry rule applied and, in the stamped
+     * publication step nested in the same hold, the slot loaded if it is not and its credential
+     * generation read. Nothing can land between "stamp taken" and "generation read": a replacement
+     * credential (an install, a reload) needs the commit lock, so it lands before the stamp (and is
+     * the generation read) or after the whole capture (and the clear step drops). Null when refused
+     * (logged once, outside the hold).
+     */
+    private fun captureDisconnectRequest(profileId: Int): SimklDisconnectRequest? {
+        var entryRefused = false
+        val request = IdentityGate.withLiveView { _ ->
+            val stamp = IdentityGate.stamp()
+            if (stamp == null || !simklEntryAdmits(requested = profileId, acting = stamp.token.scope.slot)) {
+                entryRefused = true
+                null
+            } else {
+                SimklTestHooks.pause(SimklTestHooks.INSIDE_DISCONNECT_CAPTURE)
+                IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
+                    admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
+                        if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
+                        SimklDisconnectRequest(profileId, stamp, credentialGeneration)
+                    }.valueOrNull()
+                }.committedOrNull()
+            }
+        }
+        if (entryRefused) {
             logOnce("simklDisconnect|entry") { "[Simkl] disconnect refused profile=$profileId reason=entry" }
-            return
-        }
-        // Fix round 1 (review A1): the disconnect is bound to the credential generation present when
-        // it was requested, read here in its own stamped publication step (commit → authLock; the
-        // slot is loaded first if it is not, as the clear step did). A replacement credential
-        // installed on the same profile before the clear step (same stamp, new generation) is
-        // never cleared by it.
-        val expected = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
-            admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
-                if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
-                credentialGeneration
-            }.valueOrNull()
-        }.committedOrNull()
-        if (expected == null) {
+        } else if (request == null) {
             logOnce("simklDisconnect|refused") { "[Simkl] disconnect refused profile=$profileId" }
-            return
         }
+        return request
+    }
+
+    private fun onDisconnectRequestedBarrier(profileId: Int) {
+        // Fix round 2 (review B1): the request (profile, stamp, credential generation) is one value
+        // captured in one hold; the clear step below compares the stamp (it commits) and that
+        // generation under authLock before either store is cleared.
+        val request = captureDisconnectRequest(profileId) ?: return
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
         SimklTestHooks.pause(SimklTestHooks.BEFORE_DISCONNECT_STEP)
-        val done = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
-            admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
-                if (!(hasLoaded && currentProfileId == profileId) || credentialGeneration != expected) {
+        val done = IdentityGate.commitBound(request.stamp, CommitKind.LocalWrite, "simklDisconnect") {
+            admitted(request.profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
+                if (!(hasLoaded && currentProfileId == request.profileId) || credentialGeneration != request.credentialGeneration) {
                     // Compared under authLock before either store is cleared: the credential this
                     // disconnect was asked to remove was replaced (or the profile reloaded).
                     logOnceLocked("simklDisconnect|credential") {
-                        "[Simkl] simklDisconnect dropped profile=$profileId reason=credential"
+                        "[Simkl] simklDisconnect dropped profile=${request.profileId} reason=credential"
                     }
                     false
                 } else {
@@ -1186,8 +1210,8 @@ object SimklAuthRepository : TrackingAuthProvider {
                     cancelDeviceFlowInternalLocked()
                     authState = SimklAuthState()
                     credentialGeneration += 1L
-                    persist(profileId)
-                    SimklSyncRepository.clearLocalStateFor(profileId)
+                    persist(request.profileId)
+                    SimklSyncRepository.clearLocalStateFor(request.profileId)
                     publish(
                         isLoading = false,
                         statusMessage = "Disconnected from Simkl",
@@ -1197,7 +1221,7 @@ object SimklAuthRepository : TrackingAuthProvider {
                 }
             }.valueOrNull()
         }.committedOrNull()
-        if (done == null) logOnce("simklDisconnect|refused") { "[Simkl] disconnect refused profile=$profileId" }
+        if (done == null) logOnce("simklDisconnect|refused") { "[Simkl] disconnect refused profile=${request.profileId}" }
     }
 
     // --- Settings (auth sinks) ------------------------------------------------

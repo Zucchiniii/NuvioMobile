@@ -63,8 +63,11 @@ internal object SimklTestHooks {
     const val AFTER_OUTER_CAPTURE = "afterOuterCapture"
     const val BEFORE_DISCONNECT_CLEAR = "beforeDisconnectClear"
 
-    /** W4 C3 fix round 1 (F1): a disconnect between the step that read its credential generation and its clear step (no lock held). */
+    /** W4 C3 fix round 2 (review B1): a disconnect after its one request capture (stamp and credential generation), before its clear step (no lock held). */
     const val BEFORE_DISCONNECT_STEP = "beforeDisconnectStep"
+
+    /** W4 C3 fix round 2 (review B1): inside the disconnect's request capture, its stamp taken, its generation not yet read (under the commit lock, nothing else). */
+    const val INSIDE_DISCONNECT_CAPTURE = "insideDisconnectCapture"
 
     /** W4 C3 fix round 2 (review A3): the snapshot loader after its publication step, before its `finally` (no lock held). */
     const val AFTER_LOADER_PUBLICATION = "afterLoaderPublication"
