@@ -1,5 +1,7 @@
 package com.nuvio.app.features.simkl
 
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.library.LibraryItem
 import com.nuvio.app.features.library.LibrarySection
 import com.nuvio.app.features.profiles.ProfileRepository
@@ -75,6 +77,10 @@ object SimklLibraryRepository {
         desiredMembership: Map<String, Boolean>,
         destructiveRemovalConfirmed: Boolean = false,
     ): TrackingMembershipResolution? {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return applyStatusMembershipBound(profileId, item, desiredMembership, destructiveRemovalConfirmed, stamp)
+        }
         if (profileId != ProfileRepository.activeProfileId) return null
         ensureLoaded()
         val desiredStatuses = simklLibraryStatusDefinitions.filter { definition ->
@@ -134,6 +140,91 @@ object SimklLibraryRepository {
         return resolution
     }
 
+    /**
+     * W4 C3 (10.16.3, Capture): `applyStatusMembership` on [stamp]. The operation is captured here,
+     * at the outermost entry; the current status, the media reference and the removal confirmation
+     * are read from its input snapshot (inside the capture step), and the same operation is passed
+     * inward.
+     */
+    private suspend fun applyStatusMembershipBound(
+        profileId: Int,
+        item: LibraryItem,
+        desiredMembership: Map<String, Boolean>,
+        destructiveRemovalConfirmed: Boolean,
+        stamp: WorkStamp?,
+    ): TrackingMembershipResolution? {
+        if (profileId != ProfileRepository.activeProfileId) return null
+        ensureLoaded()
+        val desiredStatuses = simklLibraryStatusDefinitions.filter { definition ->
+            desiredMembership[definition.key] == true
+        }
+        require(desiredStatuses.size <= 1) { "A Simkl item can have only one list status" }
+        val desiredStatus = desiredStatuses.singleOrNull()
+        require(desiredStatus == null || desiredStatus.supportedContentTypes.any { supported ->
+            supported.equals(item.type, ignoreCase = true)
+        }) { "${desiredStatus?.title} does not support ${item.type}" }
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = SimklSyncRepository.beginSnapshotOperation(
+            stamp = stamp,
+            requested = profileId,
+            expectedSyncGeneration = null,
+            site = "simklStatusMembership",
+        ) ?: return null
+        SimklTestHooks.pause(SimklTestHooks.AFTER_OUTER_CAPTURE)
+        val snapshot = op.inputSnapshot
+        val currentStatus = findItemIn(snapshot.toSimklLibraryProjection().items, item.id, item.type)?.listKeys.orEmpty()
+            .firstNotNullOfOrNull(::simklLibraryStatusDefinition)
+        if (desiredStatus == currentStatus) return null
+
+        val media = snapshot.mediaReference(
+            contentId = item.id,
+            contentType = item.type,
+            title = item.name,
+            releaseInfo = item.releaseInfo,
+            posterUrl = item.poster,
+        )
+        val result = when {
+            desiredStatus != null -> SimklMutationRepository.moveToListBound(
+                profileId = profileId,
+                items = listOf(media),
+                destination = desiredStatus.trackingStatus,
+                entry = SimklEntry.Supplied(op),
+            )
+
+            currentStatus != null -> {
+                require(
+                    snapshot.membershipRemovalConfirmation(item.id) == null ||
+                        destructiveRemovalConfirmed,
+                ) {
+                    "Removing this item from Simkl would also clear watched history or a rating"
+                }
+                SimklMutationRepository.removeFromListBound(
+                    profileId = profileId,
+                    items = listOf(media),
+                    entry = SimklEntry.Supplied(op),
+                )
+            }
+
+            else -> return null
+        }
+        check(result.isComplete) {
+            "Simkl could not match ${result.notFoundCount} of ${result.attemptedCount} library items"
+        }
+        val resolution = desiredStatus?.let { requested ->
+            result.resolvedListStatuses
+                .singleOrNull()
+                ?.let(::simklLibraryStatusDefinition)
+                ?.let { resolved ->
+                    TrackingMembershipResolution(
+                        providerId = TrackingProviderId.SIMKL,
+                        requestedListKey = requested.key,
+                        resolvedListKey = resolved.key,
+                    )
+                }
+        }
+        return resolution
+    }
+
     fun membershipRemovalConfirmation(
         item: LibraryItem,
         desiredMembership: Map<String, Boolean>,
@@ -161,6 +252,13 @@ object SimklLibraryRepository {
 
     private fun findItem(contentId: String, contentType: String?): LibraryItem? =
         uiState.value.items.firstOrNull { item ->
+            item.id.equals(contentId, ignoreCase = true) &&
+                (contentType == null || item.type.equals(contentType, ignoreCase = true))
+        }
+
+    /** [findItem]'s rule over [items] (W4 C3: the operation's input projection, not the live state). */
+    private fun findItemIn(items: List<LibraryItem>, contentId: String, contentType: String?): LibraryItem? =
+        items.firstOrNull { item ->
             item.id.equals(contentId, ignoreCase = true) &&
                 (contentType == null || item.type.equals(contentType, ignoreCase = true))
         }

@@ -4,8 +4,9 @@ internal class SimklSyncEngine(
     private val remote: SimklSyncRemote,
     private val nowEpochMs: () -> Long,
 ) {
-    suspend fun synchronize(current: SimklSyncSnapshot): SimklSyncSnapshot {
-        if (!current.isInitialized) return initialSync()
+    /** W4 C3 (10.16.5): [remote] is the operation's (bound to its credential); the field remote by default. */
+    suspend fun synchronize(current: SimklSyncSnapshot, remote: SimklSyncRemote = this.remote): SimklSyncSnapshot {
+        if (!current.isInitialized) return initialSync(remote)
 
         val activities = remote.fetchActivities()
         if (activities.all == current.watermark) {
@@ -14,7 +15,7 @@ internal class SimklSyncEngine(
                 lastCheckedAtEpochMs = nowEpochMs(),
             )
         }
-        if (current.watermark == null) return initialSync()
+        if (current.watermark == null) return initialSync(remote)
 
         var entries = current.entries
         if (hasAllItemsActivityChanged(current.activities, activities)) {
@@ -44,7 +45,7 @@ internal class SimklSyncEngine(
         ).reconcileWatchedPlayback()
     }
 
-    private suspend fun initialSync(): SimklSyncSnapshot {
+    private suspend fun initialSync(remote: SimklSyncRemote): SimklSyncSnapshot {
         val entries = buildList {
             SimklMediaType.entries.forEach { type ->
                 addAll(

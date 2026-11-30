@@ -161,6 +161,48 @@ internal class SimklBarrierFixture {
 
     fun snapshotFile(profile: Int): String? = SimklSyncStorage.loadPayload(profile)
 
+    // --- Snapshot helpers (W4 C3 part B) -----------------------------------------
+
+    /** The sync side of a profile load, as the fan-out runs it: reset, then the active profile's file. */
+    fun loadSync() = SimklSyncRepository.onProfileChanged()
+
+    /** [switchTo], then the sync reload of the new profile, as the fan-out does. */
+    fun switchWithSync(profile: Int) {
+        switchTo(profile)
+        loadSync()
+    }
+
+    fun storeSnapshot(profile: Int, snapshot: SimklSyncSnapshot) = storeSnapshotFile(profile, json.encodeToString(snapshot))
+
+    fun storedSnapshot(profile: Int): SimklSyncSnapshot? =
+        snapshotFile(profile)?.trim()?.takeIf(String::isNotEmpty)?.let { json.decodeFromString(it) }
+
+    fun syncState(): SimklSyncUiState = SimklSyncRepository.state.value
+
+    /** A held engine response: the first call to [path] waits (bounded) until [release]. */
+    fun holdResponse(path: String, response: () -> RawHttpResponse, others: (FakeEngine.Call) -> RawHttpResponse = { ok("{}") }): HeldResponse {
+        val held = HeldResponse(path)
+        engine.respond = { call ->
+            if (call.path == path && held.entered.count > 0L) {
+                held.entered.countDown()
+                check(held.released.await(HOLD_TIMEOUT_S, TimeUnit.SECONDS)) { "response $path timed out" }
+                held.override?.invoke() ?: response()
+            } else {
+                others(call)
+            }
+        }
+        return held
+    }
+
+    class HeldResponse(val path: String) {
+        val entered = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        @Volatile var override: (() -> RawHttpResponse)? = null
+
+        fun awaitEntered() = assertTrue(entered.await(HOLD_TIMEOUT_S, TimeUnit.SECONDS), "entered $path")
+        fun release() = released.countDown()
+    }
+
     fun captureAuth(requested: Int? = null): SimklAuthOperation =
         assertNotNull(SimklAuthRepository.beginAuthOperation(stamp(), requested, "test"), "captured")
 
@@ -215,6 +257,36 @@ internal class SimklBarrierFixture {
             encodeDefaults = true
             explicitNulls = false
         }
+
+        const val W1 = "2026-01-01T00:00:00Z"
+        const val W2 = "2026-01-02T00:00:00Z"
+        const val MOVIE_IMDB = "tt9000001"
+
+        fun showJson(id: Long, title: String) =
+            """{"status":"watching","show":{"title":"$title","ids":{"simkl":$id}}}"""
+
+        fun activitiesJson(all: String, showsCompleted: String? = null, settings: String? = null): String {
+            val completed = showsCompleted?.let { ""","completed":"$it"""" }.orEmpty()
+            val settingsPart = settings?.let { ""","settings":{"all":"$it"}""" }.orEmpty()
+            return """{"all":"$all"$settingsPart,"tv_shows":{"all":"$all"$completed}}"""
+        }
+
+        /** An initialized snapshot with one show, at watermark [W1]. */
+        fun seeded(showId: Long, lastCheckedAtEpochMs: Long? = 1L, playback: List<SimklPlaybackSession> = emptyList()): SimklSyncSnapshot =
+            json.decodeFromString<SimklAllItemsResponse>("""{"shows":[${showJson(showId, "Fake Seeded Show $showId")}]}""")
+                .let { items ->
+                    SimklSyncSnapshot(
+                        isInitialized = true,
+                        watermark = W1,
+                        activities = json.decodeFromString<SimklActivities>(activitiesJson(all = W1)),
+                        entries = items.entriesFor(SimklMediaType.SHOWS),
+                        playback = playback,
+                        lastSyncedAtEpochMs = 1L,
+                        lastCheckedAtEpochMs = lastCheckedAtEpochMs,
+                    )
+                }
+
+        fun SimklSyncSnapshot.keys(): Set<String> = entries.mapNotNull { it.stableKey() }.toSet()
 
         fun ok(body: String, status: Int = 200) = RawHttpResponse(
             status = status,

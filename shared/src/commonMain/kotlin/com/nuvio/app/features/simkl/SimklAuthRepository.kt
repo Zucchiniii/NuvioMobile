@@ -795,6 +795,7 @@ object SimklAuthRepository : TrackingAuthProvider {
         val fetch = IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "simklSettingsWatermark") {
             admitted(credential.profileId, SimklFlowCheck.NoFlow, "simklSettingsWatermark") {
                 val verdict = simklAuthSinkVerdict(simklProceed(identityCommits = true, credentialCurrent = credentialCurrentLocked(credential)))
+                SimklTestHooks.pause(SimklTestHooks.INSIDE_VERDICT)
                 if (verdict != SimklAuthSinkVerdict.Commit) {
                     logOnceLocked("simklSettingsWatermark|$verdict") {
                         "[Simkl] simklSettingsWatermark refused profile=${credential.profileId} reason=$verdict"
@@ -847,6 +848,7 @@ object SimklAuthRepository : TrackingAuthProvider {
         val stored = IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "simklSettingsStore") {
             admitted(credential.profileId, SimklFlowCheck.NoFlow, "simklSettingsStore") {
                 val verdict = simklAuthSinkVerdict(simklProceed(identityCommits = true, credentialCurrent = credentialCurrentLocked(credential)))
+                SimklTestHooks.pause(SimklTestHooks.INSIDE_VERDICT)
                 if (verdict != SimklAuthSinkVerdict.Commit) {
                     logOnceLocked("simklSettingsStore|$verdict") {
                         "[Simkl] simklSettingsStore refused profile=${credential.profileId} reason=$verdict"

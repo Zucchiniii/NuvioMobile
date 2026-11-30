@@ -1,6 +1,10 @@
 package com.nuvio.app.features.simkl
 
 import co.touchlab.kermit.Logger
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.tracking.TrackingProfileStore
 import com.nuvio.app.features.tracking.TrackingProviderId
@@ -85,6 +89,10 @@ object SimklSyncRepository : TrackingProfileStore {
     }
 
     fun ensureLoaded() {
+        if (IdentityGate.barrierMode) {
+            ensureLoadedBarrier()
+            return
+        }
         val request = synchronized(stateLock) {
             val active = ProfileRepository.activeProfileId
             if (loadedProfileId == active) {
@@ -134,6 +142,10 @@ object SimklSyncRepository : TrackingProfileStore {
         intent: TrackingRefreshIntent,
         origin: SimklRefreshOrigin,
     ): Boolean {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return refreshStamped(intent, origin, requested = null, stamp = stamp)
+        }
         ensureLoaded()
         val requestId = refreshRequestSequence.incrementAndGet()
         val requestedGeneration = profileGeneration.value
@@ -228,7 +240,13 @@ object SimklSyncRepository : TrackingProfileStore {
         }
     }
 
-    internal suspend fun commitPlaybackRemoval(sessionIds: Set<Long>) {
+    internal suspend fun commitPlaybackRemoval(sessionIds: Set<Long>, op: SimklSnapshotOperation? = null) {
+        if (IdentityGate.barrierMode) {
+            if (sessionIds.isEmpty()) return
+            val bound = op ?: beginSnapshotOperation(IdentityGate.stamp(), requested = null, expectedSyncGeneration = null, site = "simklPlaybackRemoval") ?: return
+            commitPlaybackRemovalBound(sessionIds, bound)
+            return
+        }
         if (sessionIds.isEmpty()) return
         ensureLoaded()
         val generation = profileGeneration.value
@@ -248,7 +266,12 @@ object SimklSyncRepository : TrackingProfileStore {
         }
     }
 
-    internal suspend fun commitScrobble(result: SimklScrobbleResult) {
+    internal suspend fun commitScrobble(result: SimklScrobbleResult, op: SimklSnapshotOperation? = null) {
+        if (IdentityGate.barrierMode) {
+            val bound = op ?: beginSnapshotOperation(IdentityGate.stamp(), requested = null, expectedSyncGeneration = null, site = "simklScrobbleCommit") ?: return
+            commitScrobbleBound(result, bound)
+            return
+        }
         ensureLoaded()
         val generation = profileGeneration.value
         val profileId = ProfileRepository.activeProfileId
@@ -271,7 +294,12 @@ object SimklSyncRepository : TrackingProfileStore {
         }
     }
 
-    internal suspend fun commitMutation(receipt: SimklMutationReceipt) {
+    internal suspend fun commitMutation(receipt: SimklMutationReceipt, op: SimklSnapshotOperation? = null) {
+        if (IdentityGate.barrierMode) {
+            val bound = op ?: beginSnapshotOperation(IdentityGate.stamp(), requested = null, expectedSyncGeneration = null, site = "simklMutationCommit") ?: return
+            commitMutationBound(receipt, bound)
+            return
+        }
         ensureLoaded()
         val generation = profileGeneration.value
         val profileId = ProfileRepository.activeProfileId
@@ -392,5 +420,389 @@ object SimklSyncRepository : TrackingProfileStore {
 
     override fun removeStoredProfile(profileId: Int) {
         SimklSyncStorage.removeProfile(profileId)
+    }
+
+    // ---------------------------------------------------------------------
+    // W4 C3: barrier mode (docs/batch-scope-identity-spec.md, 10.16.3)
+    // ---------------------------------------------------------------------
+
+    /** "<site>|<reason>|<generation>" already logged. Under [stateLock]. */
+    private val loggedRefusals = mutableSetOf<String>()
+
+    private fun logRefusal(site: String, profileId: Int, reason: String) {
+        val first = synchronized(stateLock) { loggedRefusals.add("$site|$reason|${profileGeneration.value}") }
+        if (first) log.i { "[Simkl] $site refused profile=$profileId reason=$reason" }
+    }
+
+    /**
+     * The snapshot loader in barrier mode (10.16.3, the snapshot loader): today's claim logic, taken
+     * only while the gate is live on the active profile; the file read between the claim and the
+     * publication with no lock held; the publication in a live-view step (it cannot land after a
+     * slot write); a refused publication releases its own claim only (same profile, same
+     * generation, nothing published over it). Never called under the auth or a sync lock.
+     */
+    private fun ensureLoadedBarrier() {
+        var deferred = false
+        val request = IdentityGate.withLiveView { view ->
+            synchronized(stateLock) {
+                val active = ProfileRepository.activeProfileId
+                if (view.slot == null || view.slot != active) {
+                    deferred = true
+                    null
+                } else if (loadedProfileId == active) {
+                    null
+                } else {
+                    if (loadedProfileId != null) {
+                        // As the base: the active profile changed without onProfileChanged.
+                        profileGeneration.incrementAndGet()
+                        _state.value = SimklSyncUiState()
+                    }
+                    loadedProfileId = active
+                    profileGeneration.value to active
+                }
+            }
+        }
+        if (deferred) {
+            log.i { "[Simkl] snapshot load deferred" }
+            return
+        }
+        val (generation, profileId) = request ?: return
+        SimklTestHooks.pause(SimklTestHooks.INSIDE_SNAPSHOT_LOAD)
+        val snapshot = SimklSyncStorage.loadPayload(profileId)
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?.let { payload ->
+                runCatching { json.decodeFromString<SimklSyncSnapshot>(payload) }
+                    .onFailure { error -> log.w { "Failed to parse Simkl sync snapshot: ${error.message}" } }
+                    .getOrNull()
+            }
+            ?: SimklSyncSnapshot()
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_LOADER_PUBLICATION)
+        val published = IdentityGate.withLiveView { view ->
+            synchronized(stateLock) {
+                if (view.slot == profileId && isCurrent(generation, profileId)) {
+                    _state.update { SimklSyncUiState(snapshot = snapshot, hasLoaded = true) }
+                    true
+                } else {
+                    if (loadedProfileId == profileId && profileGeneration.value == generation && !_state.value.hasLoaded) {
+                        loadedProfileId = null
+                    }
+                    false
+                }
+            }
+        }
+        if (published) {
+            SimklWatchDiagnostics.logSnapshot(stage = "cache-load", snapshot = snapshot)
+        } else {
+            log.i { "[Simkl] snapshot load refused profile=$profileId" }
+        }
+    }
+
+    /**
+     * W4 C3 (10.16.3, generation table, install row): the install's sync side, in memory only:
+     * bump the snapshot generation under [saveLock] (so a save that has not checked yet is refused)
+     * and, when no load has published, release the loader's claim so the next [ensureLoaded]
+     * re-reads. No state reset, no file write. Called inside the install's publication step
+     * (lock order auth → save → state).
+     */
+    internal fun bumpGenerationForInstall() {
+        synchronized(saveLock) {
+            synchronized(stateLock) {
+                profileGeneration.incrementAndGet()
+                if (!_state.value.hasLoaded) loadedProfileId = null
+            }
+        }
+    }
+
+    /**
+     * W4 C3 (10.16.3, check/effect row 24): [profileId]'s published snapshot while the gate is live
+     * on it, else an empty one (what `pull` already returns for another profile).
+     */
+    internal fun snapshotIfLive(profileId: Int): SimklSyncSnapshot = IdentityGate.withLiveView { view ->
+        synchronized(stateLock) {
+            if (view.slot == profileId && loadedProfileId == profileId && _state.value.hasLoaded) {
+                _state.value.snapshot
+            } else {
+                SimklSyncSnapshot()
+            }
+        }
+    }
+
+    /**
+     * W4 C3 (10.16.3, Capture): one snapshot operation, captured at its outermost entry. Loads the
+     * active profile's snapshot, then the capture section ([SimklAuthRepository.beginCapture]): the
+     * snapshot side (claim, published, generation, [expectedSyncGeneration]) and the operation's
+     * input snapshot are read in one [stateLock] hold inside it, after the credential is decided.
+     * Null on any outcome but Capture. Never called under the auth or a sync lock.
+     */
+    internal fun beginSnapshotOperation(
+        stamp: WorkStamp?,
+        requested: Int?,
+        expectedSyncGeneration: Long?,
+        site: String,
+    ): SimklSnapshotOperation? {
+        ensureLoaded()
+        val captured = SimklAuthRepository.beginCapture(stamp, requested, site) {
+            synchronized(stateLock) {
+                val generation = profileGeneration.value
+                val current = _state.value
+                SimklSnapshotRead(
+                    side = SimklSnapshotSide(
+                        claimedProfile = loadedProfileId,
+                        published = current.hasLoaded,
+                        generation = generation,
+                        expected = expectedSyncGeneration,
+                    ),
+                    value = current.snapshot to generation,
+                )
+            }
+        } ?: return null
+        val (input, generation) = captured.read ?: return null
+        return SimklSnapshotOperation(captured.credential, syncGeneration = generation, inputSnapshot = input)
+    }
+
+    /**
+     * The verdict section of a snapshot sink (10.16.3): identity (the bound section commits),
+     * credential ([SimklAuthRepository.withCurrentCredential]), snapshot generation (under
+     * [stateLock]), in that order, decided by `simklSnapshotSinkVerdict`. Writes nothing.
+     */
+    private fun sinkVerdict(op: SimklSnapshotOperation, site: String): Boolean {
+        val credential = op.credential
+        val verdict = IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "${site}Verdict") {
+            SimklAuthRepository.withCurrentCredential(credential) { current ->
+                val snapshotCurrent = synchronized(stateLock) { isCurrent(op.syncGeneration, credential.profileId) }
+                val decided = simklSnapshotSinkVerdict(simklProceed(identityCommits = true, credentialCurrent = current), snapshotCurrent)
+                SimklTestHooks.pause(SimklTestHooks.INSIDE_VERDICT)
+                decided
+            }
+        }.boundVerdict()
+        if (verdict != SimklSnapshotSinkVerdict.Commit) logRefusal(site, credential.profileId, verdict.logReason())
+        return verdict == SimklSnapshotSinkVerdict.Commit
+    }
+
+    /**
+     * The publish section of a snapshot sink (10.16.3): the same three checks, then today's
+     * [publishIfCurrent] for the operation's generation and profile, in one bound section. No I/O.
+     */
+    private fun publishSection(
+        op: SimklSnapshotOperation,
+        site: String,
+        transform: (SimklSyncUiState) -> SimklSyncUiState,
+    ): Boolean {
+        val credential = op.credential
+        val verdict = IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "${site}Publish") {
+            SimklAuthRepository.withCurrentCredential(credential) { current ->
+                val proceed = simklProceed(identityCommits = true, credentialCurrent = current)
+                SimklTestHooks.pause(SimklTestHooks.INSIDE_PUBLISH)
+                val published = proceed == SimklProceed.Proceed &&
+                    publishIfCurrent(op.syncGeneration, credential.profileId, transform)
+                simklSnapshotSinkVerdict(proceed, snapshotCurrent = published)
+            }
+        }.boundVerdict()
+        if (verdict != SimklSnapshotSinkVerdict.Commit) logRefusal(site, credential.profileId, verdict.logReason())
+        return verdict == SimklSnapshotSinkVerdict.Commit
+    }
+
+    private fun CommitResult<SimklSnapshotSinkVerdict>.boundVerdict(): SimklSnapshotSinkVerdict =
+        (this as? CommitResult.Committed)?.value ?: SimklSnapshotSinkVerdict.RefusedIdentity
+
+    private fun SimklSnapshotSinkVerdict.logReason(): String = when (this) {
+        SimklSnapshotSinkVerdict.Commit -> "none"
+        SimklSnapshotSinkVerdict.RefusedIdentity -> "identity"
+        SimklSnapshotSinkVerdict.RefusedCredential -> "credential"
+        SimklSnapshotSinkVerdict.RefusedSnapshot -> "snapshot"
+    }
+
+    /**
+     * W4 C3 (10.16.3, refresh): today's `refresh` with the stamp taken at its entry ([stamp]) and
+     * the operation begun in [refreshSnapshotBound]; [requested] is the named profile of `pull`,
+     * `pullExtraWatchedKeys` and the install's follow-up (refused at capture unless the stamp's slot
+     * is it), or null. The return value is today's (check/effect row 26, known).
+     */
+    internal suspend fun refreshStamped(
+        intent: TrackingRefreshIntent,
+        origin: SimklRefreshOrigin,
+        requested: Int?,
+        stamp: WorkStamp?,
+    ): Boolean {
+        ensureLoaded()
+        val requestId = refreshRequestSequence.incrementAndGet()
+        val requestedGeneration = profileGeneration.value
+        val requestedProfileId = ProfileRepository.activeProfileId
+        val before = _state.value
+        SimklWatchDiagnostics.logRefreshRequest(
+            requestId = requestId,
+            origin = origin,
+            intent = intent,
+            profileId = requestedProfileId,
+            profileGeneration = requestedGeneration,
+            authenticated = SimklAuthRepository.isAuthenticated.value,
+            snapshot = before.snapshot,
+            errorMessage = before.errorMessage,
+        )
+        val outcome = refreshGate.runIfNeeded(
+            profileGeneration = requestedGeneration,
+            shouldRun = {
+                val current = _state.value
+                val authenticated = SimklAuthRepository.isAuthenticated.value
+                val nowEpochMs = SimklPlatformClock.nowEpochMs()
+                val eligible = requestedGeneration == profileGeneration.value &&
+                    authenticated &&
+                    shouldRunSimklRefresh(
+                        intent = intent,
+                        lastCheckedAtEpochMs = current.snapshot.lastCheckedAtEpochMs,
+                        nowEpochMs = nowEpochMs,
+                        hasError = current.errorMessage != null,
+                    )
+                SimklWatchDiagnostics.logRefreshDecision(
+                    requestId = requestId,
+                    origin = origin,
+                    intent = intent,
+                    nowEpochMs = nowEpochMs,
+                    lastCheckedAtEpochMs = current.snapshot.lastCheckedAtEpochMs,
+                    authenticated = authenticated,
+                    hasError = current.errorMessage != null,
+                    eligible = eligible,
+                )
+                eligible
+            },
+        ) {
+            refreshSnapshotBound(requestedGeneration, stamp, requested)
+        }
+        SimklWatchDiagnostics.logRefreshCompletion(
+            requestId = requestId,
+            origin = origin,
+            intent = intent,
+            outcome = outcome,
+            before = before,
+            after = _state.value,
+        )
+        val completed = _state.value
+        return requestedGeneration == profileGeneration.value &&
+            requestedProfileId == ProfileRepository.activeProfileId &&
+            SimklAuthRepository.isAuthenticated.value &&
+            completed.hasLoaded &&
+            completed.errorMessage == null
+    }
+
+    /**
+     * W4 C3 (10.16.3): one refresh on one operation, begun after [snapshotMutex] expecting
+     * [generation]. Its loading and failure publications are publish sections (F9); the engine runs
+     * on the operation's input with a remote bound to the operation's credential; the settings step
+     * is handed the same credential; the commit is verdict, today's [saveIfCurrent], publish. A
+     * refused capture or loading publication ends the refresh with nothing sent.
+     */
+    private suspend fun refreshSnapshotBound(generation: Long, stamp: WorkStamp?, requested: Int?) = snapshotMutex.withLock {
+        val op = beginSnapshotOperation(stamp, requested, expectedSyncGeneration = generation, site = "simklRefresh")
+            ?: return@withLock
+        val profileId = op.credential.profileId
+        var observed: SimklSyncUiState? = null
+        val loading = publishSection(op, "simklRefreshLoading") { state ->
+            observed = state
+            state.copy(isLoading = true, errorMessage = null)
+        }
+        val previous = observed
+        if (!loading || previous == null) return@withLock
+
+        val result = try {
+            engine.synchronize(op.inputSnapshot, SimklApiSyncRemote(credential = op.credential))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            log.w { "Simkl sync failed: ${error.message}" }
+            publishSection(op, "simklRefreshFailure") {
+                previous.copy(
+                    isLoading = false,
+                    hasLoaded = true,
+                    errorMessage = error.message ?: "Unable to sync Simkl",
+                )
+            }
+            return@withLock
+        }
+
+        if (!isCurrent(generation, profileId)) {
+            return@withLock
+        }
+        SimklTestHooks.pause(SimklTestHooks.AFTER_REFRESH_CHECK)
+        SimklAuthRepository.synchronizeUserSettings(result.activities?.settings?.all, SimklAuthOperation(op.credential))
+        if (!isCurrent(generation, profileId)) {
+            return@withLock
+        }
+        if (!sinkVerdict(op, "simklRefreshCommit")) return@withLock
+        if (!saveIfCurrent(generation, profileId, result)) return@withLock
+        if (publishSection(op, "simklRefreshCommit") { SimklSyncUiState(snapshot = result, hasLoaded = true) }) {
+            SimklWatchDiagnostics.logSnapshot(stage = "network-commit", snapshot = result)
+        }
+    }
+
+    /** Today's `commitPlaybackRemoval` on [op]'s generation and profile, with the three checks around the save. */
+    private suspend fun commitPlaybackRemovalBound(sessionIds: Set<Long>, op: SimklSnapshotOperation) {
+        ensureLoaded()
+        val generation = op.syncGeneration
+        val profileId = op.credential.profileId
+        withContext(commitDispatcher) {
+            snapshotMutex.withLock {
+                if (!isCurrent(generation, profileId)) return@withLock
+                val current = _state.value
+                val updatedPlayback = current.snapshot.playback.filterNot { session -> session.id in sessionIds }
+                if (updatedPlayback.size == current.snapshot.playback.size) return@withLock
+                val updatedSnapshot = current.snapshot.copy(playback = updatedPlayback)
+                if (!sinkVerdict(op, "simklPlaybackRemoval")) return@withLock
+                if (!saveIfCurrent(generation, profileId, updatedSnapshot)) return@withLock
+                if (publishSection(op, "simklPlaybackRemoval") { it.copy(snapshot = updatedSnapshot) }) {
+                    SimklWatchDiagnostics.logSnapshot(stage = "playback-removal", snapshot = updatedSnapshot)
+                }
+            }
+        }
+    }
+
+    /** Today's `commitScrobble` on [op]'s generation and profile, with the three checks around the save. */
+    private suspend fun commitScrobbleBound(result: SimklScrobbleResult, op: SimklSnapshotOperation) {
+        ensureLoaded()
+        val generation = op.syncGeneration
+        val profileId = op.credential.profileId
+        withContext(commitDispatcher) {
+            snapshotMutex.withLock {
+                if (!isCurrent(generation, profileId)) {
+                    return@withLock
+                }
+                val current = _state.value
+                val snapshot = current.snapshot.applyScrobbleResult(
+                    result = result,
+                    committedAtEpochMs = SimklPlatformClock.nowEpochMs(),
+                )
+                if (snapshot == current.snapshot) return@withLock
+                if (!sinkVerdict(op, "simklScrobbleCommit")) return@withLock
+                if (!saveIfCurrent(generation, profileId, snapshot)) return@withLock
+                if (publishSection(op, "simklScrobbleCommit") { it.copy(snapshot = snapshot) }) {
+                    SimklWatchDiagnostics.logSnapshot(stage = "scrobble-commit", snapshot = snapshot)
+                }
+            }
+        }
+    }
+
+    /** Today's `commitMutation` on [op]'s generation and profile, with the three checks around the save. */
+    private suspend fun commitMutationBound(receipt: SimklMutationReceipt, op: SimklSnapshotOperation) {
+        ensureLoaded()
+        val generation = op.syncGeneration
+        val profileId = op.credential.profileId
+        withContext(commitDispatcher) {
+            snapshotMutex.withLock {
+                if (!isCurrent(generation, profileId)) {
+                    return@withLock
+                }
+                val current = _state.value
+                val snapshot = current.snapshot.applyMutationReceipt(
+                    receipt = receipt,
+                    committedAtEpochMs = SimklPlatformClock.nowEpochMs(),
+                )
+                if (snapshot == current.snapshot) return@withLock
+                if (!sinkVerdict(op, "simklMutationCommit")) return@withLock
+                if (!saveIfCurrent(generation, profileId, snapshot)) return@withLock
+                if (publishSection(op, "simklMutationCommit") { it.copy(snapshot = snapshot) }) {
+                    SimklWatchDiagnostics.logSnapshot(stage = "mutation-commit", snapshot = snapshot)
+                }
+            }
+        }
     }
 }

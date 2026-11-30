@@ -1,6 +1,8 @@
 package com.nuvio.app.features.simkl
 
 import co.touchlab.kermit.Logger
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.tracking.TrackingHistoryItem
 import com.nuvio.app.features.tracking.TrackingProviderId
@@ -29,6 +31,10 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
     private val log = Logger.withTag("SimklWatched")
     override val providerId: TrackingProviderId = TrackingProviderId.SIMKL
     override suspend fun pull(profileId: Int, pageSize: Int): List<WatchedItem> {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return pullBound(profileId, stamp)
+        }
         if (profileId != ProfileRepository.activeProfileId) return emptyList()
         SimklSyncRepository.refresh(
             intent = TrackingRefreshIntent.AUTOMATIC,
@@ -51,6 +57,10 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
     }
 
     override suspend fun pullExtraWatchedKeys(profileId: Int): Set<String> {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return pullExtraWatchedKeysBound(profileId, stamp)
+        }
         if (profileId != ProfileRepository.activeProfileId) return emptySet()
         SimklSyncRepository.refresh(
             intent = TrackingRefreshIntent.AUTOMATIC,
@@ -69,6 +79,11 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
             .distinctUntilChanged()
 
     override suspend fun push(profileId: Int, items: Collection<WatchedItem>) {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            pushBound(profileId, items, stamp)
+            return
+        }
         if (profileId != ProfileRepository.activeProfileId || items.isEmpty()) return
         val pushableItems = simklHistoryPushItems(items)
         if (pushableItems.isEmpty()) {
@@ -99,6 +114,11 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
     }
 
     override suspend fun delete(profileId: Int, items: Collection<WatchedItem>) {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            deleteBound(profileId, items, stamp)
+            return
+        }
         if (profileId != ProfileRepository.activeProfileId || items.isEmpty()) return
         // Fork: upstream filters to episode entries here and returns early when there are none,
         // so unmarking a MOVIE never reached /sync/history/remove — it vanished locally and
@@ -140,6 +160,136 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
             "Simkl could not match ${result.notFoundCount} of ${result.attemptedCount} watched items"
         }
     }
+
+    // ---------------------------------------------------------------------
+    // W4 C3: barrier mode (docs/batch-scope-identity-spec.md, 10.16.3)
+    // ---------------------------------------------------------------------
+
+    /** `pull` on [stamp]: the refresh for this profile, then the projection of its live snapshot only. */
+    private suspend fun pullBound(profileId: Int, stamp: WorkStamp?): List<WatchedItem> {
+        if (profileId != ProfileRepository.activeProfileId) return emptyList()
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        SimklSyncRepository.refreshStamped(
+            intent = TrackingRefreshIntent.AUTOMATIC,
+            origin = SimklRefreshOrigin.WATCHED_ITEMS,
+            requested = profileId,
+            stamp = stamp,
+        )
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_PULL_READ)
+        val snapshot = SimklSyncRepository.snapshotIfLive(profileId)
+        val projection = snapshot.toSimklWatchedProjection()
+        SimklWatchDiagnostics.logProjection(
+            stage = "items-pull",
+            snapshot = snapshot,
+            projection = projection,
+        )
+        return projection.items
+    }
+
+    private suspend fun pullExtraWatchedKeysBound(profileId: Int, stamp: WorkStamp?): Set<String> {
+        if (profileId != ProfileRepository.activeProfileId) return emptySet()
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        SimklSyncRepository.refreshStamped(
+            intent = TrackingRefreshIntent.AUTOMATIC,
+            origin = SimklRefreshOrigin.WATCHED_ITEMS,
+            requested = profileId,
+            stamp = stamp,
+        )
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_PULL_READ)
+        val snapshot = SimklSyncRepository.snapshotIfLive(profileId)
+        return snapshot.animeAlternateWatchedKeys() + snapshot.movieAlternateWatchedKeys()
+    }
+
+    /**
+     * `push` on [stamp]: the operation is captured here, at the outermost entry, and the media
+     * references are read from its input snapshot (inside the capture step), then the same
+     * operation is passed inward (10.16.3, Capture).
+     */
+    private suspend fun pushBound(profileId: Int, items: Collection<WatchedItem>, stamp: WorkStamp?) {
+        if (profileId != ProfileRepository.activeProfileId || items.isEmpty()) return
+        val pushableItems = simklHistoryPushItems(items)
+        if (pushableItems.isEmpty()) {
+            log.i { "Skipped ${items.size} Simkl history items: nothing but whole-series marks" }
+            return
+        }
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = SimklSyncRepository.beginSnapshotOperation(
+            stamp = stamp,
+            requested = profileId,
+            expectedSyncGeneration = null,
+            site = "simklWatchedPush",
+        ) ?: return
+        SimklTestHooks.pause(SimklTestHooks.AFTER_OUTER_CAPTURE)
+        val snapshot = op.inputSnapshot
+        val historyItems = pushableItems.map { item ->
+            TrackingHistoryItem(
+                media = snapshot.mediaReference(
+                    contentId = item.id,
+                    contentType = item.type,
+                    title = item.name,
+                    releaseInfo = item.releaseInfo,
+                    season = item.season,
+                    episode = item.episode,
+                    videoId = item.videoId,
+                    posterUrl = item.poster,
+                ),
+                watchedAtEpochMs = item.markedAtEpochMs,
+            )
+        }
+        val result = SimklMutationRepository.addToHistoryBound(
+            profileId = profileId,
+            items = historyItems,
+            entry = SimklEntry.Supplied(op),
+        )
+        check(result.isComplete) {
+            "Simkl could not match ${result.notFoundCount} of ${result.attemptedCount} watched items"
+        }
+    }
+
+    /** `delete` on [stamp]: today's filters and optimistic removals, then the outer capture as [pushBound]. */
+    private suspend fun deleteBound(profileId: Int, items: Collection<WatchedItem>, stamp: WorkStamp?) {
+        if (profileId != ProfileRepository.activeProfileId || items.isEmpty()) return
+        // As the base: series-level markers are never sent (see `delete`).
+        val removableItems = items.filter { item -> item.isHistoryRemovable() }
+        if (removableItems.isEmpty()) return
+        val episodeItems = removableItems.filter { item -> item.season != null && item.episode != null }
+        episodeItems.forEach { item -> item.videoId?.let(SimklAnimeWatchedFallback::markOptimisticallyRemoved) }
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = SimklSyncRepository.beginSnapshotOperation(
+            stamp = stamp,
+            requested = profileId,
+            expectedSyncGeneration = null,
+            site = "simklWatchedDelete",
+        ) ?: return
+        SimklTestHooks.pause(SimklTestHooks.AFTER_OUTER_CAPTURE)
+        val snapshot = op.inputSnapshot
+        val media = removableItems.map { item ->
+            snapshot.mediaReference(
+                contentId = item.id,
+                contentType = item.type,
+                title = item.name,
+                releaseInfo = item.releaseInfo,
+                season = item.season,
+                episode = item.episode,
+                videoId = item.videoId,
+            ).let { ref ->
+                val enriched = snapshot.enrichMediaReference(ref)
+                if (item.season != null && item.episode != null) {
+                    enriched.resolveAnimeEpisodeForSimkl()
+                } else {
+                    enriched
+                }
+            }
+        }
+        val result = SimklMutationRepository.removeFromHistoryBound(
+            profileId = profileId,
+            items = media,
+            entry = SimklEntry.Supplied(op),
+        )
+        check(result.isComplete) {
+            "Simkl could not match ${result.notFoundCount} of ${result.attemptedCount} watched items"
+        }
+    }
 }
 
 data class SimklProgressUiState(
@@ -176,6 +326,11 @@ object SimklProgressRepository {
     }
 
     suspend fun removeProgress(entries: Collection<WatchProgressEntry>) {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            removeProgressBound(entries, stamp)
+            return
+        }
         val sessionIds = entries.mapNotNullTo(linkedSetOf()) { entry ->
             entry.progressKey
                 ?.removePrefix(SIMKL_PLAYBACK_PROGRESS_KEY_PREFIX)
@@ -206,6 +361,50 @@ object SimklProgressRepository {
             }
         }
         SimklSyncRepository.commitPlaybackRemoval(removed)
+    }
+
+    /**
+     * W4 C3 (10.16.3, playback removal): one operation, stamped at the entry, for every DELETE
+     * (each carries its credential and its pre-send check), then the commit on that operation.
+     */
+    private suspend fun removeProgressBound(entries: Collection<WatchProgressEntry>, stamp: WorkStamp?) {
+        val sessionIds = entries.mapNotNullTo(linkedSetOf()) { entry ->
+            entry.progressKey
+                ?.removePrefix(SIMKL_PLAYBACK_PROGRESS_KEY_PREFIX)
+                ?.takeIf { entry.progressKey.startsWith(SIMKL_PLAYBACK_PROGRESS_KEY_PREFIX) }
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+        }
+        if (sessionIds.isEmpty()) return
+        val op = SimklSyncRepository.beginSnapshotOperation(
+            stamp = stamp,
+            requested = null,
+            expectedSyncGeneration = null,
+            site = "simklPlaybackRemoval",
+        ) ?: return
+
+        val removed = linkedSetOf<Long>()
+        for (sessionId in sessionIds) {
+            try {
+                SimklApi.client.execute(
+                    SimklApiRequest(
+                        method = SimklHttpMethod.DELETE,
+                        path = "/sync/playback/$sessionId",
+                    ),
+                    op.credential,
+                )
+                removed += sessionId
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                val apiError = error as? SimklApiException
+                log.w {
+                    "Failed to remove Simkl playback: status=${apiError?.status} " +
+                        "code=${apiError?.errorCode ?: "transport_failure"}"
+                }
+            }
+        }
+        SimklSyncRepository.commitPlaybackRemoval(removed, op)
     }
 
     private fun publish(syncState: SimklSyncUiState) {

@@ -1,5 +1,7 @@
 package com.nuvio.app.features.simkl
 
+import co.touchlab.kermit.Logger
+import com.nuvio.app.core.identity.IdentityGate
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.tracking.TrackingEpisode
 import com.nuvio.app.features.tracking.TrackingExternalIds
@@ -28,6 +30,9 @@ import kotlin.math.round
 internal class SimklMutationService(
     private val client: SimklApiClient,
     private val onMutationCommitted: suspend (SimklMutationReceipt) -> Unit = {},
+    /** W4 C3 (10.16.5): the commit of a receipt sent on an operation; by default the one above. */
+    private val onBoundMutationCommitted: suspend (SimklMutationReceipt, SimklSnapshotOperation) -> Unit =
+        { receipt, _ -> onMutationCommitted(receipt) },
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -38,6 +43,7 @@ internal class SimklMutationService(
     suspend fun moveToList(
         items: Collection<TrackingMediaReference>,
         destination: TrackingListStatus,
+        op: SimklSnapshotOperation? = null,
     ): TrackingMutationResult {
         val candidates = items.validated()
         if (candidates.isEmpty()) return TrackingMutationResult(attemptedCount = 0)
@@ -48,16 +54,17 @@ internal class SimklMutationService(
                 body = buildSimklListMutationBody(candidates, destination, json),
                 retryPolicy = SimklRetryPolicy.SYNC_WRITE,
             ),
+            op?.credential,
         )
         val receipt = response.toListMutationReceipt(candidates, json)
-        onMutationCommitted(receipt)
+        committed(receipt, op)
         return receipt.result
     }
 
-    suspend fun removeFromList(items: Collection<TrackingMediaReference>): TrackingMutationResult =
-        removeFromHistory(items)
+    suspend fun removeFromList(items: Collection<TrackingMediaReference>, op: SimklSnapshotOperation? = null): TrackingMutationResult =
+        removeFromHistory(items, op)
 
-    suspend fun addToHistory(items: Collection<TrackingHistoryItem>): TrackingMutationResult {
+    suspend fun addToHistory(items: Collection<TrackingHistoryItem>, op: SimklSnapshotOperation? = null): TrackingMutationResult {
         val candidates = items.toList().also { historyItems ->
             require(historyItems.all { item -> item.media.hasResolvableIdentity }) {
                 "Simkl mutation requires a media ID or title for every item"
@@ -72,13 +79,14 @@ internal class SimklMutationService(
                 body = body,
                 retryPolicy = SimklRetryPolicy.SYNC_WRITE,
             ),
+            op?.credential,
         )
         val receipt = response.toHistoryMutationReceipt(candidates, json)
-        onMutationCommitted(receipt)
+        committed(receipt, op)
         return receipt.result
     }
 
-    suspend fun removeFromHistory(items: Collection<TrackingMediaReference>): TrackingMutationResult {
+    suspend fun removeFromHistory(items: Collection<TrackingMediaReference>, op: SimklSnapshotOperation? = null): TrackingMutationResult {
         val candidates = items.validated()
         if (candidates.isEmpty()) return TrackingMutationResult(attemptedCount = 0)
         val response = client.execute(
@@ -88,15 +96,17 @@ internal class SimklMutationService(
                 body = buildSimklHistoryRemovalBody(candidates, json),
                 retryPolicy = SimklRetryPolicy.SYNC_WRITE,
             ),
+            op?.credential,
         )
         val receipt = response.toHistoryRemovalReceipt(candidates, json)
-        onMutationCommitted(receipt)
+        committed(receipt, op)
         return receipt.result
     }
 
     suspend fun scrobble(
         action: TrackingScrobbleAction,
         event: TrackingScrobbleEvent,
+        op: SimklSnapshotOperation? = null,
     ): SimklScrobbleResult {
         require(event.media.hasResolvableIdentity) { "Simkl scrobble requires a media ID or title" }
         require(event.media.kind == TrackingMediaKind.MOVIE || event.media.episode != null) {
@@ -110,8 +120,14 @@ internal class SimklMutationService(
                 retryPolicy = SimklRetryPolicy.NEVER,
                 scrobbleStopConflictIsSuccess = action == TrackingScrobbleAction.STOP,
             ),
+            op?.credential,
         )
         return response.toSimklScrobbleResult(action, event, json)
+    }
+
+    /** Today's commit callback, or the bound one for a receipt sent on [op]. */
+    private suspend fun committed(receipt: SimklMutationReceipt, op: SimklSnapshotOperation?) {
+        if (op == null) onMutationCommitted(receipt) else onBoundMutationCommitted(receipt, op)
     }
 
     private fun Collection<TrackingMediaReference>.validated(): List<TrackingMediaReference> =
@@ -124,12 +140,22 @@ internal class SimklMutationService(
 
 object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, TrackingScrobbler {
     override val providerId: TrackingProviderId = TrackingProviderId.SIMKL
+    private val log = Logger.withTag("SimklMutation")
 
     private val service by lazy {
         SimklMutationService(
             client = SimklApi.client,
             onMutationCommitted = { receipt ->
                 SimklSyncRepository.commitMutation(receipt)
+                if (receipt.requiresReconciliation) {
+                    SimklSyncRepository.refreshAsync(
+                        intent = TrackingRefreshIntent.INVALIDATED,
+                        origin = SimklRefreshOrigin.MUTATION,
+                    )
+                }
+            },
+            onBoundMutationCommitted = { receipt, op ->
+                SimklSyncRepository.commitMutation(receipt, op)
                 if (receipt.requiresReconciliation) {
                     SimklSyncRepository.refreshAsync(
                         intent = TrackingRefreshIntent.INVALIDATED,
@@ -153,6 +179,10 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
         items: Collection<TrackingMediaReference>,
         destination: TrackingListStatus,
     ): TrackingMutationResult {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return moveToListBound(profileId, items, destination, SimklEntry.Stamped(stamp))
+        }
         if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
         return service.moveToList(items, destination)
     }
@@ -161,6 +191,10 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
         profileId: Int,
         items: Collection<TrackingMediaReference>,
     ): TrackingMutationResult {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return removeFromListBound(profileId, items, SimklEntry.Stamped(stamp))
+        }
         if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
         return service.removeFromList(items)
     }
@@ -169,6 +203,10 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
         profileId: Int,
         items: Collection<TrackingHistoryItem>,
     ): TrackingMutationResult {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return addToHistoryBound(profileId, items, SimklEntry.Stamped(stamp))
+        }
         if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
         SimklSyncRepository.ensureLoaded()
         val snapshot = SimklSyncRepository.state.value.snapshot
@@ -183,6 +221,10 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
         profileId: Int,
         items: Collection<TrackingMediaReference>,
     ): TrackingMutationResult {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            return removeFromHistoryBound(profileId, items, SimklEntry.Stamped(stamp))
+        }
         if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
         return service.removeFromHistory(items)
     }
@@ -192,6 +234,11 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
         action: TrackingScrobbleAction,
         event: TrackingScrobbleEvent,
     ) {
+        if (IdentityGate.barrierMode) {
+            val stamp = IdentityGate.stamp()
+            scrobbleBound(profileId, action, event, SimklEntry.Stamped(stamp))
+            return
+        }
         if (!isActiveProfile(profileId)) return
         SimklSyncRepository.ensureLoaded()
         val enriched = SimklSyncRepository.state.value.snapshot.enrichMediaReference(event.media)
@@ -207,6 +254,101 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
     }
 
     private fun isActiveProfile(profileId: Int): Boolean = ProfileRepository.activeProfileId == profileId
+
+    // ---------------------------------------------------------------------
+    // W4 C3: barrier mode (docs/batch-scope-identity-spec.md, 10.16.3, entry table)
+    // ---------------------------------------------------------------------
+
+    /**
+     * The entry rule for a bound overload: a [SimklEntry.Stamped] entry begins its operation for
+     * [profileId] (refused at capture unless the stamp's slot is [profileId]); a
+     * [SimklEntry.Supplied] operation is admitted only if it is for [profileId] (rule 3). Null when
+     * refused, logged once by the capture or here.
+     */
+    private fun operationFor(profileId: Int, entry: SimklEntry, site: String): SimklSnapshotOperation? = when (entry) {
+        is SimklEntry.Stamped -> SimklSyncRepository.beginSnapshotOperation(
+            stamp = entry.stamp,
+            requested = profileId,
+            expectedSyncGeneration = null,
+            site = site,
+        )
+        is SimklEntry.Supplied -> entry.op.takeIf { op -> simklEntryAdmits(requested = profileId, acting = op.credential.profileId) }
+            .also { admitted ->
+                if (admitted == null) log.i { "[Simkl] $site refused profile=$profileId reason=suppliedOtherProfile" }
+            }
+    }
+
+    internal suspend fun moveToListBound(
+        profileId: Int,
+        items: Collection<TrackingMediaReference>,
+        destination: TrackingListStatus,
+        entry: SimklEntry,
+    ): TrackingMutationResult {
+        if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = operationFor(profileId, entry, "simklMoveToList") ?: return TrackingMutationResult(attemptedCount = 0)
+        return service.moveToList(items, destination, op)
+    }
+
+    internal suspend fun removeFromListBound(
+        profileId: Int,
+        items: Collection<TrackingMediaReference>,
+        entry: SimklEntry,
+    ): TrackingMutationResult {
+        if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = operationFor(profileId, entry, "simklRemoveFromList") ?: return TrackingMutationResult(attemptedCount = 0)
+        return service.removeFromList(items, op)
+    }
+
+    internal suspend fun addToHistoryBound(
+        profileId: Int,
+        items: Collection<TrackingHistoryItem>,
+        entry: SimklEntry,
+    ): TrackingMutationResult {
+        if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = operationFor(profileId, entry, "simklAddToHistory") ?: return TrackingMutationResult(attemptedCount = 0)
+        val snapshot = op.inputSnapshot
+        val resolved = items.map { item ->
+            val enriched = snapshot.enrichMediaReference(item.media)
+            item.copy(media = enriched.resolveAnimeEpisodeForSimkl())
+        }
+        return service.addToHistory(resolved, op)
+    }
+
+    internal suspend fun removeFromHistoryBound(
+        profileId: Int,
+        items: Collection<TrackingMediaReference>,
+        entry: SimklEntry,
+    ): TrackingMutationResult {
+        if (!isActiveProfile(profileId)) return TrackingMutationResult(attemptedCount = 0)
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = operationFor(profileId, entry, "simklRemoveFromHistory") ?: return TrackingMutationResult(attemptedCount = 0)
+        return service.removeFromHistory(items, op)
+    }
+
+    internal suspend fun scrobbleBound(
+        profileId: Int,
+        action: TrackingScrobbleAction,
+        event: TrackingScrobbleEvent,
+        entry: SimklEntry,
+    ) {
+        if (!isActiveProfile(profileId)) return
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = operationFor(profileId, entry, "simklScrobble") ?: return
+        val enriched = op.inputSnapshot.enrichMediaReference(event.media)
+        val result = service.scrobble(
+            action = action,
+            event = event.copy(
+                media = enriched.resolveAnimeEpisodeForSimkl(),
+            ),
+            op = op,
+        )
+        if (action != TrackingScrobbleAction.START) {
+            SimklSyncRepository.commitScrobble(result, op)
+        }
+    }
 }
 
 internal fun buildSimklListMutationBody(
