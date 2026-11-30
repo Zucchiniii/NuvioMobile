@@ -630,12 +630,15 @@ object SimklAuthRepository : TrackingAuthProvider {
             logOnce("$site|noStamp") { "[Simkl] $site refused reason=noStamp" }
             return null
         }
+        // Simkl simply not connected (row 2, NoCredential) is the normal state of a disconnected
+        // profile, not a refusal: it logs nothing (10.16.8 S1: no `[Simkl]` line at all).
+        var noCredential = false
         val captured = IdentityGate.commitBound(stamp, CommitKind.RemoteSend, site) { scope ->
             admitted(scope.stamp.token.scope.slot, SimklFlowCheck.NoFlow, site) {
-                captureLocked(scope.stamp, requested, site, readSnapshot)
+                captureLocked(scope.stamp, requested, site, readSnapshot) { noCredential = true }
             }.valueOrNull()
         }.committedOrNull()
-        if (captured == null) logOnce("$site|refused") { "[Simkl] $site capture refused profile=${stamp.token.scope.slot}" }
+        if (captured == null && !noCredential) logOnce("$site|refused") { "[Simkl] $site capture refused profile=${stamp.token.scope.slot}" }
         return captured
     }
 
@@ -653,6 +656,7 @@ object SimklAuthRepository : TrackingAuthProvider {
         requested: Int?,
         site: String,
         readSnapshot: (() -> SimklSnapshotRead<S>)?,
+        onNoCredential: () -> Unit,
     ): SimklCaptured<S>? {
         val slot = stamp.token.scope.slot
         var afterLoad = false
@@ -686,6 +690,12 @@ object SimklAuthRepository : TrackingAuthProvider {
 
                 is SimklCaptureOutcome.Capture ->
                     return SimklCaptured(SimklCredential(stamp, slot, credentialGeneration, outcome.accessToken), read?.value)
+
+                SimklCaptureOutcome.NoCredential -> {
+                    // Not connected: no log line (beginCapture is told, so it prints none either).
+                    onNoCredential()
+                    return null
+                }
 
                 else -> {
                     logOnceLocked("$site|$outcome") { "[Simkl] $site refused profile=$slot reason=$outcome" }
