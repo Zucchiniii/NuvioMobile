@@ -63,6 +63,9 @@ internal object SimklTestHooks {
     const val AFTER_OUTER_CAPTURE = "afterOuterCapture"
     const val BEFORE_DISCONNECT_CLEAR = "beforeDisconnectClear"
 
+    /** W4 C3 fix round 1 (F1): a disconnect between the step that read its credential generation and its clear step (no lock held). */
+    const val BEFORE_DISCONNECT_STEP = "beforeDisconnectStep"
+
     /** W4 C3 fix round 1 (F2): `invalidateProjections` in barrier mode, before its atomic update (no lock held). */
     const val BEFORE_PROJECTION_INVALIDATION = "beforeProjectionInvalidation"
 

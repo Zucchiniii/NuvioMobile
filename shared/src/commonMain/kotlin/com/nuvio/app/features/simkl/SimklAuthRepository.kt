@@ -1146,20 +1146,45 @@ object SimklAuthRepository : TrackingAuthProvider {
             logOnce("simklDisconnect|entry") { "[Simkl] disconnect refused profile=$profileId reason=entry" }
             return
         }
-        val done = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
+        // Fix round 1 (review A1): the disconnect is bound to the credential generation present when
+        // it was requested, read here in its own stamped publication step (commit → authLock; the
+        // slot is loaded first if it is not, as the clear step did). A replacement credential
+        // installed on the same profile before the clear step (same stamp, new generation) is
+        // never cleared by it.
+        val expected = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
             admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
                 if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
-                SimklTestHooks.pause(SimklTestHooks.BEFORE_DISCONNECT_CLEAR)
-                cancelDeviceFlowInternalLocked()
-                authState = SimklAuthState()
-                credentialGeneration += 1L
-                persist(profileId)
-                SimklSyncRepository.clearLocalStateFor(profileId)
-                publish(
-                    isLoading = false,
-                    statusMessage = "Disconnected from Simkl",
-                    errorMessage = null,
-                )
+                credentialGeneration
+            }.valueOrNull()
+        }.committedOrNull()
+        if (expected == null) {
+            logOnce("simklDisconnect|refused") { "[Simkl] disconnect refused profile=$profileId" }
+            return
+        }
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_DISCONNECT_STEP)
+        val done = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
+            admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
+                if (!(hasLoaded && currentProfileId == profileId) || credentialGeneration != expected) {
+                    // Compared under authLock before either store is cleared: the credential this
+                    // disconnect was asked to remove was replaced (or the profile reloaded).
+                    logOnceLocked("simklDisconnect|credential") {
+                        "[Simkl] simklDisconnect dropped profile=$profileId reason=credential"
+                    }
+                    false
+                } else {
+                    SimklTestHooks.pause(SimklTestHooks.BEFORE_DISCONNECT_CLEAR)
+                    cancelDeviceFlowInternalLocked()
+                    authState = SimklAuthState()
+                    credentialGeneration += 1L
+                    persist(profileId)
+                    SimklSyncRepository.clearLocalStateFor(profileId)
+                    publish(
+                        isLoading = false,
+                        statusMessage = "Disconnected from Simkl",
+                        errorMessage = null,
+                    )
+                    true
+                }
             }.valueOrNull()
         }.committedOrNull()
         if (done == null) logOnce("simklDisconnect|refused") { "[Simkl] disconnect refused profile=$profileId" }
