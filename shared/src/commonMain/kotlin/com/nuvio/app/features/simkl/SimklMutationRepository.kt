@@ -154,12 +154,18 @@ object SimklMutationRepository : TrackingListWriter, TrackingHistoryWriter, Trac
                     )
                 }
             },
+            // Barrier mode only (an operation exists only there). Fix round 1 (review C1): the
+            // reconciliation runs only when the bound commit applied, and is bound to the
+            // operation's profile and stamp, so it is refused if it has gone stale by the time it
+            // runs instead of running for whoever is live. It captures its own current credential.
             onBoundMutationCommitted = { receipt, op ->
-                SimklSyncRepository.commitMutation(receipt, op)
-                if (receipt.requiresReconciliation) {
-                    SimklSyncRepository.refreshAsync(
+                val applied = SimklSyncRepository.commitMutationApplied(receipt, op)
+                if (receipt.requiresReconciliation && applied) {
+                    SimklSyncRepository.refreshStampedAsync(
                         intent = TrackingRefreshIntent.INVALIDATED,
                         origin = SimklRefreshOrigin.MUTATION,
+                        requested = op.credential.profileId,
+                        stamp = op.credential.stamp,
                     )
                 }
             },

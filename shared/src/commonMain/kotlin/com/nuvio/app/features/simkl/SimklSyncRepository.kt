@@ -17,11 +17,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -769,6 +771,27 @@ object SimklSyncRepository : TrackingProfileStore {
      * is handed the same credential; the commit is verdict, today's [saveIfCurrent], publish. A
      * refused capture or loading publication ends the refresh with nothing sent.
      */
+    /**
+     * Fix round 1 (review C1): a mutation's reconciliation, launched as today's `refreshAsync` but
+     * bound to the mutation's profile and stamp, so a follow-up that has gone stale by the time it
+     * runs is refused at its entry instead of running for whoever is live. It captures its own
+     * current credential under that stamp (a reconnect of the same profile after the mutation's
+     * commit refreshes with the new credential).
+     */
+    internal fun refreshStampedAsync(
+        intent: TrackingRefreshIntent,
+        origin: SimklRefreshOrigin,
+        requested: Int,
+        stamp: WorkStamp,
+    ) {
+        scope.launch { refreshStamped(intent, origin, requested = requested, stamp = stamp) }
+    }
+
+    /** Tests only: waits for every refresh launched on this repository's scope. */
+    internal suspend fun joinLaunchedForTest() {
+        scope.coroutineContext[Job]?.children?.toList()?.joinAll()
+    }
+
     private suspend fun refreshSnapshotBound(generation: Long, stamp: WorkStamp?, requested: Int?) = snapshotMutex.withLock {
         val op = beginSnapshotOperation(stamp, requested, expectedSyncGeneration = generation, site = "simklRefresh")
             ?: return@withLock
@@ -858,27 +881,41 @@ object SimklSyncRepository : TrackingProfileStore {
         }
     }
 
-    /** Today's `commitMutation` on [op]'s generation and profile, with the three checks around the save. */
-    private suspend fun commitMutationBound(receipt: SimklMutationReceipt, op: SimklSnapshotOperation) {
+    /**
+     * W4 C3 fix round 1 (review C1): the bound mutation commit, reporting whether it APPLIED, for
+     * the reconciliation decision of `SimklMutationRepository`'s bound callback. Barrier mode only.
+     */
+    internal suspend fun commitMutationApplied(receipt: SimklMutationReceipt, op: SimklSnapshotOperation): Boolean =
+        commitMutationBound(receipt, op)
+
+    /**
+     * Today's `commitMutation` on [op]'s generation and profile, with the three checks around the
+     * save. True when the commit applied: its publication committed, or the receipt changed nothing
+     * and the operation still passes the sink verdict (identity, credential, generation), as a
+     * no-op on a live operation is today's commit. False on every refusal.
+     */
+    private suspend fun commitMutationBound(receipt: SimklMutationReceipt, op: SimklSnapshotOperation): Boolean {
         ensureLoaded()
         val generation = op.syncGeneration
         val profileId = op.credential.profileId
-        withContext(commitDispatcher) {
+        return withContext(commitDispatcher) {
             snapshotMutex.withLock {
                 if (!isCurrent(generation, profileId)) {
-                    return@withLock
+                    return@withLock false
                 }
                 val current = _state.value
                 val snapshot = current.snapshot.applyMutationReceipt(
                     receipt = receipt,
                     committedAtEpochMs = SimklPlatformClock.nowEpochMs(),
                 )
-                if (snapshot == current.snapshot) return@withLock
-                if (!sinkVerdict(op, "simklMutationCommit")) return@withLock
-                if (!saveIfCurrent(generation, profileId, snapshot)) return@withLock
-                if (publishSection(op, "simklMutationCommit") { it.copy(snapshot = snapshot) }) {
+                if (snapshot == current.snapshot) return@withLock sinkVerdict(op, "simklMutationCommit")
+                if (!sinkVerdict(op, "simklMutationCommit")) return@withLock false
+                if (!saveIfCurrent(generation, profileId, snapshot)) return@withLock false
+                val published = publishSection(op, "simklMutationCommit") { it.copy(snapshot = snapshot) }
+                if (published) {
                     SimklWatchDiagnostics.logSnapshot(stage = "mutation-commit", snapshot = snapshot)
                 }
+                published
             }
         }
     }
