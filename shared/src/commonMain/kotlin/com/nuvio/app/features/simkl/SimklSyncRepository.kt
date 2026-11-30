@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.core.identity.CommitKind
 import com.nuvio.app.core.identity.CommitResult
 import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.IdentityToken
 import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.tracking.TrackingProfileStore
@@ -755,6 +756,12 @@ object SimklSyncRepository : TrackingProfileStore {
         // profile (begun after that profile's load bumped the generation) never shares.
         val entryGeneration = refreshEntryGeneration(stamp, requested) ?: return false
         val liveStamp = checkNotNull(stamp)
+        // Fix round 2 (review A2): the gate coalesces by the snapshot generation AND the identity this
+        // refresh runs for. A same-slot auth window moves the stamp without bumping the generation, so
+        // an old-epoch refresh refused at its capture (after the gate had admitted it) must not record
+        // a completion that the new epoch's queued refresh, entering with the same generation, takes
+        // for its own.
+        val gateKey = synchronized(refreshKeysLock) { refreshKeys.keyFor(entryGeneration, liveStamp.token) }
         val requestId = refreshRequestSequence.incrementAndGet()
         val requestedGeneration = entryGeneration
         val requestedProfileId = ProfileRepository.activeProfileId
@@ -770,7 +777,7 @@ object SimklSyncRepository : TrackingProfileStore {
             errorMessage = before.errorMessage,
         )
         val outcome = refreshGate.runIfNeeded(
-            profileGeneration = requestedGeneration,
+            profileGeneration = gateKey,
             shouldRun = {
                 val current = _state.value
                 val authenticated = SimklAuthRepository.isAuthenticated.value
@@ -860,6 +867,10 @@ object SimklSyncRepository : TrackingProfileStore {
     ) {
         scope.launch { refreshStamped(intent, origin, requested = requested, stamp = stamp) }
     }
+
+    /** Barrier mode: the refresh gate's keys ([SimklRefreshKeys]), under [refreshKeysLock] (a leaf lock). */
+    private val refreshKeys = SimklRefreshKeys<IdentityToken>()
+    private val refreshKeysLock = SynchronizedObject()
 
     /** Tests only: waits for every refresh launched on this repository's scope. */
     internal suspend fun joinLaunchedForTest() {
