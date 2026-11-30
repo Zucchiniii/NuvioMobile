@@ -566,8 +566,12 @@ object SimklAuthRepository : TrackingAuthProvider {
                 when (val decision = simklPublication(effectProfile, view.slot, flow.against(current, view::commits))) {
                     SimklPublication.Apply -> SimklAdmitted.Applied(effect(view))
                     is SimklPublication.Drop -> {
-                        logOnceLocked("$site|${decision.reason}") {
-                            "[Simkl] $site dropped profile=$effectProfile reason=${decision.reason}"
+                        // Fix round 2 (review B2): a dropped LOAD is routine, so it is silent for a
+                        // profile with no Simkl credential and no flow; every other drop is logged.
+                        if (!isRoutineLoadSite(site) || mayHaveCredentialOrFlowLocked(effectProfile)) {
+                            logOnceLocked("$site|${decision.reason}") {
+                                "[Simkl] $site dropped profile=$effectProfile reason=${decision.reason}"
+                            }
                         }
                         SimklAdmitted.Dropped(decision.reason)
                     }
@@ -576,6 +580,28 @@ object SimklAuthRepository : TrackingAuthProvider {
         }
 
     private fun <T> CommitResult<T>.committedOrNull(): T? = (this as? CommitResult.Committed)?.value
+
+    /** The load sites whose drop (a closed gate during a load) is routine (fix round 2, review B2). */
+    private fun isRoutineLoadSite(site: String): Boolean =
+        site == "simklLoad" || site == "simklReload" || site == "simklSnapshot"
+
+    /**
+     * Best-effort, for quieting routine log lines only (fix round 2, review B2): false when
+     * [profileId] has no Simkl credential (the loaded state, or else its stored payload) and no
+     * device flow is in progress. Takes [authLock] alone; never call it under a sync lock.
+     */
+    internal fun mayHaveCredentialOrFlow(profileId: Int): Boolean =
+        synchronized(authLock) { mayHaveCredentialOrFlowLocked(profileId) }
+
+    /** [mayHaveCredentialOrFlow] under [authLock] (reads the profile's stored payload when it is not loaded). */
+    private fun mayHaveCredentialOrFlowLocked(profileId: Int): Boolean {
+        if (deviceFlowJob?.isActive == true || deviceFlowStamp != null) return true
+        if (hasLoaded && currentProfileId == profileId) return !authState.accessToken.isNullOrBlank()
+        val payload = SimklAuthStorage.loadPayload(profileId)?.trim().orEmpty()
+        if (payload.isEmpty()) return false
+        val stored = runCatching { json.decodeFromString<SimklAuthState>(payload) }.getOrNull() ?: return true
+        return !stored.accessToken.isNullOrBlank()
+    }
 
     /** The loaded profile as the capture and credential checks see it. Under [authLock]. */
     private fun loadedProfileLocked(): Int? = if (hasLoaded) currentProfileId else null

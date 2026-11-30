@@ -496,7 +496,10 @@ object SimklSyncRepository : TrackingProfileStore {
                 }
             }
         }
-        if (logDeferred) log.i { "[Simkl] snapshot load deferred" }
+        // Fix round 2 (review B2): routine, so silent for a profile with no Simkl credential and no flow.
+        if (logDeferred && SimklAuthRepository.mayHaveCredentialOrFlow(ProfileRepository.activeProfileId)) {
+            log.i { "[Simkl] snapshot load deferred" }
+        }
         val mine = claim ?: return
         val profileId = mine.profileId
         try {
