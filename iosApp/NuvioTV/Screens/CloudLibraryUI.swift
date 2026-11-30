@@ -26,6 +26,8 @@ final class CloudLibraryViewModel: ObservableObject {
     /// open, before a listing is published.
     @Published private(set) var configured: [DebridProvider] = []
     private let configuredProviders: () -> [DebridProvider]
+    /// Scope identity W5 (CK (a)): the resolve call and the hand-off check, injectable for tests.
+    private let handoff: CloudPlayHandoff
 
     #if DEBUG
     /// Pre-cut follow-ups GC: `-debug.libraryCloudFixture YES` gives the Library one synthetic
@@ -35,13 +37,17 @@ final class CloudLibraryViewModel: ObservableObject {
     let isFixture: Bool
 
     init(isFixture: Bool = CloudLibraryDebugFixture.isOn,
-         configuredProviders: @escaping () -> [DebridProvider] = { CloudLibraryRepository.shared.configuredProviders() }) {
+         configuredProviders: @escaping () -> [DebridProvider] = { CloudLibraryRepository.shared.configuredProviders() },
+         handoff: CloudPlayHandoff? = nil) {
         self.isFixture = isFixture
         self.configuredProviders = configuredProviders
+        self.handoff = handoff ?? .live
     }
     #else
-    init(configuredProviders: @escaping () -> [DebridProvider] = { CloudLibraryRepository.shared.configuredProviders() }) {
+    init(configuredProviders: @escaping () -> [DebridProvider] = { CloudLibraryRepository.shared.configuredProviders() },
+         handoff: CloudPlayHandoff? = nil) {
         self.configuredProviders = configuredProviders
+        self.handoff = handoff ?? .live
     }
     #endif
 
@@ -110,14 +116,16 @@ final class CloudLibraryViewModel: ObservableObject {
         guard resolvingFileKey == nil else { return }
         resolvingFileKey = file.stableKey
         errorMessage = nil
+        // Scope identity W5 (CK (a)): the identity at the press; the completion is checked on it.
+        let pressToken = handoff.currentToken()
 
-        CloudLibraryRepository.shared.resolvePlayback(item: item, file: file) { [weak self] result, error in
+        handoff.resolve(item, file) { [weak self] result, error in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.resolvingFileKey = nil
 
                 if let success = result as? CloudLibraryPlaybackResultSuccess {
-                    self.startPlayback(item: item, file: file, success: success)
+                    self.startPlayback(item: item, file: file, success: success, pressToken: pressToken)
                 } else if result is CloudLibraryPlaybackResultMissingCredentials {
                     self.errorMessage = String(localized: "Missing provider credentials \u{2014} reconnect in Settings \u{2192} Services \u{2192} Debrid.")
                 } else if result is CloudLibraryPlaybackResultNotPlayable {
@@ -132,7 +140,8 @@ final class CloudLibraryViewModel: ObservableObject {
         }
     }
 
-    private func startPlayback(item: CloudLibraryItem, file: CloudLibraryFile, success: CloudLibraryPlaybackResultSuccess) {
+    private func startPlayback(item: CloudLibraryItem, file: CloudLibraryFile, success: CloudLibraryPlaybackResultSuccess,
+                               pressToken: IdentityToken?) {
         guard let url = URL(string: success.url) else {
             errorMessage = String(localized: "The provider returned an unplayable link.")
             return
@@ -141,7 +150,7 @@ final class CloudLibraryViewModel: ObservableObject {
         let fallbackName = file.name.isEmpty ? item.name : file.name
         let title = (filename?.isEmpty == false ? filename : nil) ?? fallbackName
 
-        playback = PlaybackContext(
+        var context = PlaybackContext(
             url: url,
             title: title,
             contentType: CloudLibraryModelsKt.CloudLibraryContentType,
@@ -156,6 +165,30 @@ final class CloudLibraryViewModel: ObservableObject {
             streamTitle: title,
             streamSubtitle: item.name == title ? nil : item.name,
             externalSubtitles: []
+        )
+        context.pressToken = pressToken
+        // Scope identity W5 (CK (a)): a `Start` check on the press token, immediately before the
+        // assignment; a refusal plays nothing and says nothing (the spinner is already cleared).
+        handoff.gate.present(context, site: "cloud library") { admitted in playback = admitted }
+    }
+}
+
+/// Scope identity W5 (CK (a)): the Cloud Library's resolve call and its hand-off check. `.live` is
+/// `CloudLibraryRepository.resolvePlayback`, `IdentityGate.currentToken()` and `HandoffGate.live`.
+@MainActor
+struct CloudPlayHandoff {
+    var currentToken: () -> IdentityToken?
+    var resolve: (CloudLibraryItem, CloudLibraryFile,
+                  @escaping @Sendable (CloudLibraryPlaybackResult?, (any Error)?) -> Void) -> Void
+    var gate: HandoffGate
+
+    static var live: CloudPlayHandoff {
+        CloudPlayHandoff(
+            currentToken: { IdentityGate.shared.currentToken() },
+            resolve: { item, file, completion in
+                CloudLibraryRepository.shared.resolvePlayback(item: item, file: file, completionHandler: completion)
+            },
+            gate: .live
         )
     }
 }
