@@ -414,8 +414,25 @@ object SimklSyncRepository : TrackingProfileStore {
      * Call this when a setting that affects projection output changes (e.g. anime ID preference).
      */
     fun invalidateProjections() {
+        if (IdentityGate.barrierMode) {
+            invalidateProjectionsBarrier()
+            return
+        }
         val current = _state.value
         _state.value = current.copy(projectionVersion = current.projectionVersion + 1L)
+    }
+
+    /**
+     * W4 C3 fix round 1 (review B1): the version bump as one update of the CURRENT state, under
+     * [stateLock] like every other barrier-mode state write. Today's read-then-write could read A's
+     * state, lose a switch's reset and B's load in between, and write A's snapshot back under B's
+     * claim. Takes [stateLock] alone (innermost); never called under another Simkl lock.
+     */
+    private fun invalidateProjectionsBarrier() {
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_PROJECTION_INVALIDATION)
+        synchronized(stateLock) {
+            _state.update { current -> current.copy(projectionVersion = current.projectionVersion + 1L) }
+        }
     }
 
     override fun removeStoredProfile(profileId: Int) {

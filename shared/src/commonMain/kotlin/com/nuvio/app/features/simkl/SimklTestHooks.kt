@@ -62,4 +62,7 @@ internal object SimklTestHooks {
     const val AFTER_REFRESH_CHECK = "afterRefreshCheck"
     const val AFTER_OUTER_CAPTURE = "afterOuterCapture"
     const val BEFORE_DISCONNECT_CLEAR = "beforeDisconnectClear"
+
+    /** W4 C3 fix round 1 (F2): `invalidateProjections` in barrier mode, before its atomic update (no lock held). */
+    const val BEFORE_PROJECTION_INVALIDATION = "beforeProjectionInvalidation"
 }
