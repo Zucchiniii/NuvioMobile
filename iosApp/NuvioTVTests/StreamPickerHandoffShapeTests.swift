@@ -6,13 +6,31 @@ import XCTest
 /// `ExternalFallbackHandoffTests`; this test holds `StreamPickerView` to calling exactly those seams,
 /// so a button that assigns the player itself, or reopens without the gate, fails here.
 final class StreamPickerHandoffShapeTests: XCTestCase {
-    private func code() throws -> String {
-        let url = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("NuvioTV/Screens/StreamPickerView.swift")
-        let text = try String(contentsOf: url, encoding: .utf8)
+    private static var appDir: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("NuvioTV")
+    }
+
+    /// A file's code with its `//` comments dropped (default: the picker).
+    private func code(_ path: String = "Screens/StreamPickerView.swift") throws -> String {
+        let text = try String(contentsOf: Self.appDir.appendingPathComponent(path), encoding: .utf8)
         return text.components(separatedBy: "\n").map(Self.droppingComment).joined(separator: "\n")
+    }
+
+    /// The body of the first `{ … }` block at or after `anchor`.
+    private func block(_ code: String, after anchor: String) throws -> Range<String.Index> {
+        let start = try XCTUnwrap(code.range(of: anchor), "\(anchor) not found")
+        // From the anchor's last character (an anchor may end on the block's own `{`).
+        let brace = try XCTUnwrap(code[code.index(before: start.upperBound)...].firstIndex(of: "{"))
+        let body = try XCTUnwrap(Self.balanced(code, from: brace, open: "{", close: "}"))
+        let bodyStart = code.index(after: brace)
+        return bodyStart..<code.index(bodyStart, offsetBy: body.count)
+    }
+
+    private func matches(_ pattern: String, in code: String) throws -> [Range<String.Index>] {
+        let regex = try NSRegularExpression(pattern: pattern)
+        return regex.matches(in: code, range: NSRange(code.startIndex..., in: code))
+            .compactMap { Range($0.range, in: code) }
     }
 
     /// The line without its `//` comment (a `//` inside a string literal stays).
@@ -90,23 +108,22 @@ final class StreamPickerHandoffShapeTests: XCTestCase {
         return try XCTUnwrap(Self.balanced(code, from: brace, open: "{", close: "}"))
     }
 
-    /// (i) Every non-nil assignment to the picker's player state (`selected`) is one of the three
-    /// known ones: the hand-off's `assign` (behind `openPlayer`'s check), Up Next's in-player
-    /// hand-off (decision CF (b), not routed) and the cover binding's setter (SwiftUI writes nil).
+    /// (i) Every non-nil assignment to the picker's player state (`selected`, with or without
+    /// `self.`) lies in one of three places, by location: the hand-off builder's `assign` (behind
+    /// `openPlayer`'s check; exactly one there), Up Next's in-player hand-off (decision CF (b), not
+    /// routed) and the cover binding's setter (SwiftUI writes nil).
     func testThePlayerStateIsAssignedOnlyBehindTheCheck() throws {
         let code = try code()
-        let regex = try NSRegularExpression(pattern: #"(?<![\w.])selected\s*=(?!=)\s*+(?!nil\b)"#)
-        let allowed = ["assign: { ctx in selected = ctx },", "selected = next", "selected = newValue"]
-        var found: [String] = []
-        for line in code.components(separatedBy: "\n") {
-            let range = NSRange(line.startIndex..., in: line)
-            guard regex.firstMatch(in: line, range: range) != nil else { continue }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("if let selected") || trimmed.hasPrefix("let selected") { continue }
-            found.append(trimmed)
+        let hits = try matches(#"(?<![\w.$])(?<!let )(?<!var )(?:self\s*\.\s*)?selected\s*=(?!=)\s*+(?!nil\b)"#, in: code)
+        let builder = try block(code, after: "private var handoff: PickerHandoff")
+        let upNext = try block(code, after: "onPlayNext: {")
+        let cover = try block(code, after: "private var playerCoverBinding: Binding<PlaybackContext?>")
+        let allowed = [builder, upNext, cover]
+        for hit in hits where !allowed.contains(where: { $0.contains(hit.lowerBound) }) {
+            let line = code[code.lineRange(for: hit)].trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTFail("a non-nil player assignment outside openPlayer's admitted path: \(line)")
         }
-        XCTAssertEqual(found.sorted(), allowed.sorted(),
-                       "a new non-nil `selected =` bypasses openPlayer's identity check")
+        XCTAssertEqual(hits.filter { builder.contains($0.lowerBound) }.count, 1, "the builder assigns once")
         XCTAssertFalse(code.contains("handoff.assign"), "the view never assigns through the seam's `assign` itself")
         XCTAssertFalse(code.contains("EngineRetry.schedule"), "the retry is scheduled only by PickerHandoff")
         XCTAssertFalse(code.contains(".present("), "built-in opens go through PickerHandoff.open")
@@ -119,35 +136,81 @@ final class StreamPickerHandoffShapeTests: XCTestCase {
         assertOnlyCalls("handoff.pressTestStream", body: body, "the test-stream button")
     }
 
-    /// (ii) The failure alert's engine-retry button's whole action is `handoff.pressEngineRetry(…)`.
+    /// (ii) The failure alert's engine-retry button's whole action is `handoff.pressEngineRetry(retry, …)`
+    /// with the alert's own ticket (review r2 #2: a ticket is made only from the failed context).
     func testTheAlertRetryButtonOnlyPresses() throws {
         let code = try code()
-        let body = try actionBody(code, buttonAnchor: "Button(engine == .mpv ?")
+        XCTAssertTrue(code.contains("if let retry = alert.retry {"))
+        let body = try actionBody(code, buttonAnchor: "Button(retry.engine == .mpv ?")
         assertOnlyCalls("handoff.pressEngineRetry", body: body, "the alert's engine-retry button")
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(trimmed.dropFirst("handoff.pressEngineRetry(".count)
+                        .trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("retry,"),
+                      "the alert's ticket is handed back as it is")
         XCTAssertFalse(body.contains("selected"), "the retry button never touches the player state")
         XCTAssertFalse(body.contains("asyncAfter"), "the delay is PickerHandoff's")
     }
 
-    /// Review r1 #1: the fallback branch opens through `openExternalFallback` (whose admission shows
-    /// the toast and resets the Still Watching run) and announces nothing itself.
+    /// Review r2 #1, the rule at `HandOffEffects`: the Still Watching reset and the fallback toast
+    /// happen only in `HandedOff.apply`, which only the admitted built-in open and the admitted
+    /// external launch call. The picker never touches either.
+    func testHandOffEffectsLiveOnlyInTheTwoAdmittedEffects() throws {
+        let view = try code()
+        XCTAssertFalse(view.contains("consecutiveAutoPlays"), "the picker never counts a playback itself")
+        XCTAssertFalse(view.contains("playing in NuvioTV"), "the picker never shows the fallback toast itself")
+        XCTAssertFalse(view.contains("HandedOff."), "the picker never applies hand-off effects itself")
+
+        let seam = try code("Screens/HandoffIdentity.swift")
+        let apply = try block(seam, after: "fileprivate static func apply(")
+        let resets = try matches(#"consecutiveAutoPlays\s*="#, in: seam)
+        XCTAssertEqual(resets.count, 1)
+        XCTAssertTrue(resets.allSatisfy { apply.contains($0.lowerBound) }, "the one reset is in HandedOff.apply")
+        let toast = try block(seam, after: "static var externalFallbackMessage: String")
+        let literals = try matches("playing in NuvioTV", in: seam)
+        XCTAssertEqual(literals.count, 1)
+        XCTAssertTrue(literals.allSatisfy { toast.contains($0.lowerBound) })
+        XCTAssertFalse(seam[apply].contains("HandedOff.apply("))
+        let calls = try matches(#"HandedOff\.apply\("#, in: seam)
+        // The anchor ends past the `= {}` default, so the block is the body.
+        let open = try block(seam, after: "onAdmit: () -> Void = {}) -> Bool")
+        let run = try block(seam, after: "static func run(url: URL, provenance: HandoffProvenance")
+        XCTAssertEqual(calls.count, 2, "exactly two admitted effects apply hand-off effects")
+        XCTAssertEqual(calls.filter { open.contains($0.lowerBound) }.count, 1, "the built-in open's admission")
+        XCTAssertEqual(calls.filter { run.contains($0.lowerBound) }.count, 1, "the external launch's admission")
+        let runBody = String(seam[run])
+        let proceedAt = try XCTUnwrap(runBody.range(of: "case .proceed:"))
+        let refuseAt = try XCTUnwrap(runBody.range(of: "case let .refuse"))
+        let applyAt = try XCTUnwrap(runBody.range(of: "HandedOff.apply("))
+        XCTAssertTrue(proceedAt.upperBound <= applyAt.lowerBound && applyAt.upperBound <= refuseAt.lowerBound,
+                      "the launch applies its effects only once admitted")
+
+        // Every other app file keeps away from the toast (the player's own resets are input, not hand-offs).
+        let files = FileManager.default.enumerator(at: Self.appDir, includingPropertiesForKeys: nil)?
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" } ?? []
+        for file in files where file.lastPathComponent != "HandoffIdentity.swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertFalse(text.contains("playing in NuvioTV"), "\(file.lastPathComponent) shows the fallback toast")
+            XCTAssertFalse(text.contains("HandedOff.apply"), "\(file.lastPathComponent) applies hand-off effects")
+        }
+    }
+
+    /// Review r1 #1: the fallback branch opens through `openExternalFallback` and announces nothing itself.
     func testTheExternalFallbackAnnouncesOnlyThroughTheSeam() throws {
         let code = try code()
-        let start = try XCTUnwrap(code.range(of: "if fallbackToInternal, let url = URL(string: urlString) {"))
-        let brace = try XCTUnwrap(code[start.lowerBound...].firstIndex(of: "{"))
-        let branch = try XCTUnwrap(Self.balanced(code, from: brace, open: "{", close: "}"))
+        let branch = String(code[try block(code, after: "if fallbackToInternal, let url = URL(string: urlString) {")])
         XCTAssertEqual(branch.components(separatedBy: "handoff.openExternalFallback(").count - 1, 2,
                        "both fallback branches (auto and manual) open through the seam")
-        XCTAssertFalse(branch.contains("consecutiveAutoPlays"), "the reset is the admission's")
-        XCTAssertFalse(branch.contains("showToast(String"), "the toast is the admission's")
+        XCTAssertFalse(branch.contains("showToast("), "the toast is the admission's")
         XCTAssertFalse(branch.contains("openPlayer("), "no unannounced second route")
-        XCTAssertFalse(code.contains("playing in NuvioTV."), "the fallback toast is shown only by the seam")
     }
 
     /// The external launch goes through `ExternalLaunch` (its own tests drive `run`); the view never
-    /// opens a URL itself.
+    /// opens a URL itself, and its prepare check is the seam's.
     func testTheExternalLaunchGoesThroughItsCheck() throws {
         let code = try code()
         XCTAssertFalse(code.contains("UIApplication.shared.open"))
         XCTAssertEqual(code.components(separatedBy: "ExternalLaunch.runLive(").count - 1, 1)
+        XCTAssertTrue(code.contains("handoff.prepareExternal("))
+        XCTAssertFalse(code.contains(".externalPrepare"))
     }
 }

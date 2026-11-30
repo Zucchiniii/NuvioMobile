@@ -2,12 +2,12 @@ import XCTest
 import SharedCore
 @testable import NuvioTV
 
-/// Scope identity W5 (spec 11.4; design r2 P2-9, r3 finding 4; code review r1 #2): the test stream's
-/// press token travels through the real press (`PickerHandoff.pressTestStream`, the button's whole
-/// action), the real failure copy (`PlaybackFailoverPolicy.engineRetry` / `.returnAlert`, what
-/// `routeFailure` builds the alert from) and the real alert button (`PickerHandoff.pressEngineRetry`,
-/// its whole action), to the gate. Only the seams are fakes. `StreamPickerHandoffShapeTests` holds
-/// the view's two buttons to those two calls.
+/// Scope identity W5 (spec 11.4; design r2 P2-9, r3 finding 4; code review r1 #2, r2 #2): a press's
+/// token travels end to end through the real press (`PickerHandoff.pressTestStream` /
+/// `pressDirect`, the buttons' whole actions), the real failure-to-alert step (`EngineRetryTicket`,
+/// the only way `routeFailure` and anything else can make the alert's retry) and the real alert
+/// button (`PickerHandoff.pressEngineRetry`, its whole action, which takes only that ticket), to the
+/// gate. Only the seams are fakes. `StreamPickerHandoffShapeTests` holds the view's buttons to those calls.
 @MainActor
 final class TestStreamRetryWiringTests: XCTestCase {
     private let t = HandoffFixtures.token(epoch: 3)
@@ -18,6 +18,7 @@ final class TestStreamRetryWiringTests: XCTestCase {
     private var currentToken: IdentityToken?
     /// What the alert button's hooks did, in order.
     private var events: [String] = []
+    private var kept: [PlaybackContext] = []
 
     private func handoff(_ fake: FakeHandoffGate) -> PickerHandoff {
         PickerHandoff(
@@ -35,88 +36,112 @@ final class TestStreamRetryWiringTests: XCTestCase {
         return f
     }
 
-    /// Press the button, then fail the presented context the way `routeFailure` does.
-    private func pressAndFail(_ handoff: PickerHandoff) -> PlaybackContext {
+    /// Press the test-stream button, then fail the presented context into the manual alert's ticket,
+    /// as `routeFailure` does.
+    private func pressAndFail(_ handoff: PickerHandoff) -> EngineRetryTicket? {
         handoff.pressTestStream(HandoffFixtures.testStreamContext())
         XCTAssertEqual(assigned.count, 1, "the press opens the player")
         guard let pressed = assigned.first,
-              let (retry, engine) = PlaybackFailoverPolicy.engineRetry(for: pressed, failure: failure) else {
-            XCTFail("no retry"); return HandoffFixtures.testStreamContext()
+              let ticket = EngineRetryTicket.forManualAlert(of: pressed, failure: failure) else {
+            XCTFail("no retry"); return nil
         }
-        XCTAssertEqual(engine, .mpv)
+        XCTAssertEqual(ticket.engine, .mpv)
         assigned = []
-        return retry
+        return ticket
     }
 
-    /// The alert button, as the view wires it: dismiss, take the ticket, record the action, then the
-    /// delayed retry; `kept` counts the admitted retry's `onAdmit`.
-    private func pressAlertRetry(_ handoff: PickerHandoff, _ retry: PlaybackContext,
-                                 ticketAccepts: @escaping @MainActor () -> Bool = { true },
-                                 kept: @escaping @MainActor () -> Void = {}) {
+    /// The alert button, as the view wires it.
+    private func pressAlertRetry(_ handoff: PickerHandoff, _ ticket: EngineRetryTicket,
+                                 listAccepts: @escaping @MainActor () -> Bool = { true }) {
         handoff.pressEngineRetry(
-            retry,
+            ticket,
             dismissAlert: { self.events.append("dismiss") },
-            takeTicket: { self.events.append("ticket"); return ticketAccepts },
+            takeListTicket: { _ in self.events.append("ticket"); return listAccepts },
             viewerActed: { self.events.append("acted:\($0)") },
-            onAdmit: { self.events.append("admit"); kept() })
+            onAdmit: { self.events.append("admit"); self.kept.append($0) })
     }
 
-    func testThePressCarriesItsTokenThroughTheEngineRetry() {
+    func testThePressCarriesItsTokenThroughTheEngineRetry() throws {
         currentToken = t
         let fake = FakeHandoffGate(openToken: t)
         let handoff = handoff(fake)
-        let retry = pressAndFail(handoff)
-        var admitted = 0
-        pressAlertRetry(handoff, retry, kept: { admitted += 1 })
+        let ticket = try XCTUnwrap(pressAndFail(handoff))
+        pressAlertRetry(handoff, ticket)
         XCTAssertTrue(assigned.isEmpty, "nothing before the delay")
         scheduled.first?.fire()
-        XCTAssertEqual(assigned.count, 1)
+        XCTAssertEqual(assigned.count, 1, "exactly one player")
         XCTAssertTrue(HandoffFixtures.same(assigned.first?.pressToken, t), "the retry carries the press token")
         XCTAssertEqual(assigned.first?.forcedEngine, .mpv)
-        XCTAssertEqual(admitted, 1)
+        XCTAssertEqual(assigned.first?.resumeAtSec, 42)
         XCTAssertEqual(events, ["dismiss", "ticket", "acted:engine retry", "admit"])
+        XCTAssertEqual(kept.count, 1)
         XCTAssertEqual(fake.asked.count, 2, "the press and the retry each asked the gate")
         XCTAssertTrue(fake.asked.allSatisfy { $0.token.isEqual(self.t) })
     }
 
-    func testTheRetryWaits0_35Seconds() {
+    func testTheRetryWaits0_35Seconds() throws {
         currentToken = t
         let handoff = handoff(FakeHandoffGate(openToken: t))
-        pressAlertRetry(handoff, pressAndFail(handoff))
+        pressAlertRetry(handoff, try XCTUnwrap(pressAndFail(handoff)))
         XCTAssertEqual(scheduled.map(\.delay), [0.35])
     }
 
-    func testARetryFiringAfterTheGateClosedIsRefused() {
+    func testARetryFiringAfterTheGateClosedIsRefused() throws {
         currentToken = t
         let fake = FakeHandoffGate(openToken: t)
         let handoff = handoff(fake)
-        let retry = pressAndFail(handoff)
-        var admitted = 0
-        pressAlertRetry(handoff, retry, kept: { admitted += 1 })
+        pressAlertRetry(handoff, try XCTUnwrap(pressAndFail(handoff)))
         fake.move(to: .writesClosed) // a window closed the gate during the 0.35 s
         scheduled.first?.fire()
         XCTAssertTrue(assigned.isEmpty)
-        XCTAssertEqual(admitted, 0, "a refused retry keeps nothing")
+        XCTAssertTrue(kept.isEmpty, "a refused retry keeps nothing")
         XCTAssertEqual(events, ["dismiss", "ticket", "acted:engine retry"], "no onAdmit on a refusal")
         XCTAssertEqual(refused.count, 1)
     }
 
-    func testAReturnAlertRetryCarriesTheToken() {
+    func testAReturnAlertRetryCarriesTheToken() throws {
         currentToken = t
         let fake = FakeHandoffGate(openToken: t)
         let handoff = handoff(fake)
         handoff.pressTestStream(HandoffFixtures.testStreamContext())
-        guard let pressed = assigned.first else { return XCTFail("not opened") }
+        let pressed = try XCTUnwrap(assigned.first)
         var returnFailure = failure
         returnFailure.returnRecovery = .position(30)
-        guard let plan = PlaybackFailoverPolicy.returnAlert(for: pressed, failure: returnFailure, pickerVideoId: "tt1") else {
-            return XCTFail("no plan")
-        }
+        let plan = try XCTUnwrap(EngineRetryTicket.forReturnFailure(of: pressed, failure: returnFailure, pickerVideoId: "tt1"))
+        XCTAssertEqual(plan.ticket.engine, .mpv)
         assigned = []
-        pressAlertRetry(handoff, plan.retry)
+        pressAlertRetry(handoff, plan.ticket)
         scheduled.first?.fire()
         XCTAssertEqual(assigned.count, 1)
         XCTAssertTrue(HandoffFixtures.same(assigned.first?.pressToken, t))
+    }
+
+    /// A listed row's engine retry goes through the same ticket and keeps its list stamp: the reopen
+    /// is checked on that stamp, the list ticket is taken from it, and a moved gate refuses it.
+    func testAListedRetryKeepsItsStamp() throws {
+        currentToken = t
+        let fake = FakeHandoffGate(openToken: t)
+        let handoff = handoff(fake)
+        let stamp = HandoffFixtures.stamp(t)
+        XCTAssertTrue(handoff.pressDirect(HandoffFixtures.listedContext(stamp: stamp)))
+        let pressed = try XCTUnwrap(assigned.first)
+        let ticket = try XCTUnwrap(EngineRetryTicket.forManualAlert(of: pressed, failure: failure))
+        XCTAssertEqual(ticket.context.requestStamp?.requestId, stamp.requestId)
+        assigned = []
+        var listTicketFrom: PlaybackContext?
+        handoff.pressEngineRetry(ticket, dismissAlert: {}, takeListTicket: { ctx in listTicketFrom = ctx; return { true } },
+                                 viewerActed: { _ in }, onAdmit: { _ in })
+        XCTAssertEqual(listTicketFrom?.requestStamp?.requestId, stamp.requestId, "the list ticket is the row's list")
+        scheduled.first?.fire()
+        XCTAssertEqual(assigned.first?.requestStamp?.requestId, stamp.requestId)
+        XCTAssertNil(assigned.first?.pressToken, "a stamped row is checked on its stamp")
+
+        assigned = []; scheduled = []
+        handoff.pressEngineRetry(ticket, dismissAlert: {}, takeListTicket: { _ in { true } },
+                                 viewerActed: { _ in }, onAdmit: { _ in })
+        fake.move(to: .barrierInProgress)
+        scheduled.first?.fire()
+        XCTAssertTrue(assigned.isEmpty)
     }
 
     func testAPressWhileTheGateIsHeldIsRefused() {
@@ -128,13 +153,13 @@ final class TestStreamRetryWiringTests: XCTestCase {
         XCTAssertEqual(refused.count, 1)
     }
 
-    func testARefusedTicketNeverAsksTheGate() {
+    func testARefusedListTicketNeverAsksTheGate() throws {
         currentToken = t
         let fake = FakeHandoffGate(openToken: t)
         let handoff = handoff(fake)
-        let retry = pressAndFail(handoff)
+        let ticket = try XCTUnwrap(pressAndFail(handoff))
         let askedBefore = fake.asked.count
-        pressAlertRetry(handoff, retry, ticketAccepts: { false })
+        pressAlertRetry(handoff, ticket, listAccepts: { false })
         scheduled.first?.fire()
         XCTAssertTrue(assigned.isEmpty)
         XCTAssertEqual(fake.asked.count, askedBefore)
