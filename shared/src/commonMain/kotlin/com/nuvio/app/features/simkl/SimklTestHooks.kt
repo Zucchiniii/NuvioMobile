@@ -80,4 +80,7 @@ internal object SimklTestHooks {
 
     /** W4 C3 fix round 1 (F4): a refresh inside the refresh gate and `snapshotMutex`, before its capture (no non-suspending lock held). */
     const val BEFORE_REFRESH_CAPTURE = "beforeRefreshCapture"
+
+    /** W4 C3 fix round 3 (review r3 finding 1): a refresh inside the refresh gate and `snapshotMutex`, right after its capture, captured or refused (no non-suspending lock held). */
+    const val AFTER_REFRESH_CAPTURE = "afterRefreshCapture"
 }

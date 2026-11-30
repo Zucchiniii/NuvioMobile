@@ -1,8 +1,11 @@
 package com.nuvio.app.features.simkl
 
+import com.nuvio.app.features.tracking.TrackingRefreshGateDecision
 import com.nuvio.app.features.tracking.TrackingRefreshIntent
+import com.nuvio.app.features.tracking.trackingRefreshGateDecision
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -254,5 +257,82 @@ class SimklRefreshPolicyTest {
         assertEquals(SimklRefreshGateOutcome.EXECUTED, first.await())
         assertEquals(SimklRefreshGateOutcome.EXECUTED, second.await())
         assertEquals(listOf(1L, 2L), executedGenerations)
+    }
+
+    // W4 C3 fix round 3: the reporting entry (`runIfNeededReportingRun`) and its pure rule.
+
+    @Test
+    fun theReportingGatesRuleExhaustively() {
+        for (completed in listOf(false, true)) {
+            for (last in listOf<Long?>(null, 7L, 8L)) {
+                val expected = if (completed && last == 7L) TrackingRefreshGateDecision.COALESCE else TrackingRefreshGateDecision.RUN
+                assertEquals(expected, trackingRefreshGateDecision(completed, last, myKey = 7L), "completed=$completed last=$last")
+            }
+        }
+    }
+
+    private suspend fun overlapWithReporting(firstRan: Boolean): Pair<SimklRefreshGateOutcome, Int> = coroutineScope {
+        val gate = SimklRefreshGate()
+        val firstEntered = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        var executions = 0
+        val first = async {
+            gate.runIfNeededReportingRun(profileGeneration = 7L, shouldRun = { true }) {
+                firstEntered.complete(Unit)
+                releaseFirst.await()
+                firstRan
+            }
+        }
+        firstEntered.await()
+        val second = async {
+            secondStarted.complete(Unit)
+            gate.runIfNeededReportingRun(profileGeneration = 7L, shouldRun = { true }) {
+                executions += 1
+                true
+            }
+        }
+        secondStarted.await()
+        releaseFirst.complete(Unit)
+        assertEquals(SimklRefreshGateOutcome.EXECUTED, first.await())
+        second.await() to executions
+    }
+
+    @Test
+    fun aReportingRunThatDidNotRunIsNotCoalescible() = runBlocking {
+        val (outcome, executions) = overlapWithReporting(firstRan = false)
+        assertEquals(SimklRefreshGateOutcome.EXECUTED, outcome)
+        assertEquals(1, executions)
+    }
+
+    @Test
+    fun aReportingRunThatRanIsCoalescible() = runBlocking {
+        val (outcome, executions) = overlapWithReporting(firstRan = true)
+        assertEquals(SimklRefreshGateOutcome.COALESCED, outcome)
+        assertEquals(0, executions)
+    }
+
+    @Test
+    fun theExistingEntryStillRecordsEveryRun() = runBlocking {
+        // runIfNeeded is unchanged: a run whose block does nothing useful still coalesces a waiter.
+        val gate = SimklRefreshGate()
+        val firstEntered = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val first = async {
+            gate.runIfNeeded(profileGeneration = 7L, shouldRun = { true }) {
+                firstEntered.complete(Unit)
+                releaseFirst.await()
+            }
+        }
+        firstEntered.await()
+        val second = async {
+            secondStarted.complete(Unit)
+            gate.runIfNeeded(profileGeneration = 7L, shouldRun = { true }) {}
+        }
+        secondStarted.await()
+        releaseFirst.complete(Unit)
+        assertEquals(SimklRefreshGateOutcome.EXECUTED, first.await())
+        assertEquals(SimklRefreshGateOutcome.COALESCED, second.await())
     }
 }

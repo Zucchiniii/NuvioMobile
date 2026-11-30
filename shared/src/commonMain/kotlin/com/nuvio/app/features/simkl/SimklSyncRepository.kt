@@ -779,7 +779,7 @@ object SimklSyncRepository : TrackingProfileStore {
             snapshot = before.snapshot,
             errorMessage = before.errorMessage,
         )
-        val outcome = refreshGate.runIfNeeded(
+        val outcome = refreshGate.runIfNeededReportingRun(
             profileGeneration = gateKey,
             shouldRun = {
                 val current = _state.value
@@ -809,6 +809,8 @@ object SimklSyncRepository : TrackingProfileStore {
                 eligible
             },
         ) {
+            // Fix round 3 (review r3 finding 1): the reporting entry: a completion is coalescible only
+            // when the bound refresh really ran (capture and loading publication applied).
             refreshSnapshotBound(requestedGeneration, stamp, requested)
         }
         SimklWatchDiagnostics.logRefreshCompletion(
@@ -880,10 +882,13 @@ object SimklSyncRepository : TrackingProfileStore {
         scope.coroutineContext[Job]?.children?.toList()?.joinAll()
     }
 
-    private suspend fun refreshSnapshotBound(generation: Long, stamp: WorkStamp?, requested: Int?) = snapshotMutex.withLock {
+    private suspend fun refreshSnapshotBound(generation: Long, stamp: WorkStamp?, requested: Int?): Boolean = snapshotMutex.withLock {
         SimklTestHooks.pause(SimklTestHooks.BEFORE_REFRESH_CAPTURE)
-        val op = beginSnapshotOperation(stamp, requested, expectedSyncGeneration = generation, site = "simklRefresh")
-            ?: return@withLock
+        val captured = beginSnapshotOperation(stamp, requested, expectedSyncGeneration = generation, site = "simklRefresh")
+        SimklTestHooks.pause(SimklTestHooks.AFTER_REFRESH_CAPTURE)
+        // Fix round 3 (review r3 finding 1): false = this refresh did not really run (refused capture or
+        // loading publication), so the gate records no coalescible completion for it.
+        val op = captured ?: return@withLock false
         val profileId = op.credential.profileId
         var observed: SimklSyncUiState? = null
         val loading = publishSection(op, "simklRefreshLoading") { state ->
@@ -891,7 +896,7 @@ object SimklSyncRepository : TrackingProfileStore {
             state.copy(isLoading = true, errorMessage = null)
         }
         val previous = observed
-        if (!loading || previous == null) return@withLock
+        if (!loading || previous == null) return@withLock false
 
         val result = try {
             engine.synchronize(op.inputSnapshot, SimklApiSyncRemote(credential = op.credential))
@@ -906,22 +911,23 @@ object SimklSyncRepository : TrackingProfileStore {
                     errorMessage = error.message ?: "Unable to sync Simkl",
                 )
             }
-            return@withLock
+            return@withLock true
         }
 
         if (!isCurrent(generation, profileId)) {
-            return@withLock
+            return@withLock true
         }
         SimklTestHooks.pause(SimklTestHooks.AFTER_REFRESH_CHECK)
         SimklAuthRepository.synchronizeUserSettings(result.activities?.settings?.all, SimklAuthOperation(op.credential))
         if (!isCurrent(generation, profileId)) {
-            return@withLock
+            return@withLock true
         }
-        if (!sinkVerdict(op, "simklRefreshCommit")) return@withLock
-        if (!saveIfCurrent(generation, profileId, result)) return@withLock
+        if (!sinkVerdict(op, "simklRefreshCommit")) return@withLock true
+        if (!saveIfCurrent(generation, profileId, result)) return@withLock true
         if (publishSection(op, "simklRefreshCommit") { SimklSyncUiState(snapshot = result, hasLoaded = true) }) {
             SimklWatchDiagnostics.logSnapshot(stage = "network-commit", snapshot = result)
         }
+        true
     }
 
     /** Today's `commitPlaybackRemoval` on [op]'s generation and profile, with the three checks around the save. */

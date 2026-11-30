@@ -29,8 +29,12 @@ import kotlin.test.assertTrue
  * window closes and reopens (stamp E+1, the SAME snapshot generation G); a new refresh is queued
  * behind the held one; the old one is released and refused at its capture (its stamp is stale).
  * The new refresh must actually run: its request reaches the fake engine with A's token.
- * Break: the gate keyed by the snapshot generation alone: the refused old refresh records a
- * completion for G, and the new refresh, entering with G, coalesces (no request at all).
+ * (b) Fix round 3: the same window, but the old refresh really ran (held after its request, at
+ * `afterRefreshCheck`): its completion is recorded, and the new epoch's refresh, a different
+ * identity at the same G, still runs (a second request).
+ * Breaks: the gate keyed by the snapshot generation alone: (b) the new refresh coalesces against the
+ * old one's run (one request only). Since fix round 3 a refused run records nothing, so (a) no
+ * longer depends on the key; it stays as the review's schedule.
  */
 class SimklEpochRefreshCoalesceTest {
     private val fx = SimklBarrierFixture()
@@ -85,6 +89,45 @@ class SimklEpochRefreshCoalesceTest {
         val calls = fx.engine.calls.map { "${it.method} ${it.path} ${it.authorization}" }
         assertEquals(1, calls.count { it == "GET /sync/activities Bearer $TOKEN_X" }, "the new epoch's refresh ran, once (the refused old one sent nothing): $calls")
         assertTrue(fx.engine.calls.all { it.authorization == "Bearer $TOKEN_X" }, "only A's credential: $calls")
+    }
+
+    @Test
+    fun aNewEpochsQueuedRefreshRunsBehindAnOldEpochOneThatRan() {
+        fx.load(A, TOKEN_X)
+        fx.storeSnapshot(A, seeded(showId = 802))
+        fx.loadSync()
+        fx.engine.respond = { ok(activitiesJson(all = W1)) }
+        val oldStamp = fx.stamp()
+        val hold = SimklBarrierFixture.Hold(SimklTestHooks.AFTER_REFRESH_CHECK)
+        SimklTestHooks.pauseForTest = { point ->
+            if (point == hold.point && Thread.currentThread().name.startsWith(OLD_THREAD) && hold.reached.count > 0L) {
+                hold.reached.countDown()
+                check(hold.released.await(HOLD_TIMEOUT_S, TimeUnit.SECONDS)) { "hold ${hold.point} timed out" }
+            }
+        }
+        val old = thread(name = OLD_THREAD, isDaemon = true) {
+            runBlocking {
+                SimklSyncRepository.refreshStamped(TrackingRefreshIntent.INVALIDATED, SimklRefreshOrigin.WATCHED_ITEMS, requested = A, stamp = oldStamp)
+            }
+        }
+        try {
+            hold.awaitReached() // the old refresh ran: captured, loading published, request sent
+            fx.setGate { it.copy(window = TransitionKind.AccountPublished) }
+            fx.openSlot(A) // a same-slot window: a new epoch, the same snapshot generation
+            runBlocking {
+                withTimeout(HOLD_TIMEOUT_S * 1_000) {
+                    val fresh = launch(start = CoroutineStart.UNDISPATCHED) { SimklSyncRepository.refresh(TrackingRefreshIntent.INVALIDATED) }
+                    hold.release()
+                    fresh.join()
+                }
+            }
+        } finally {
+            hold.release()
+        }
+        old.join(10_000)
+        assertFalse(old.isAlive)
+        val calls = fx.engine.calls.map { "${it.method} ${it.path} ${it.authorization}" }
+        assertEquals(2, calls.count { it == "GET /sync/activities Bearer $TOKEN_X" }, "both refreshes ran: $calls")
     }
 
     private companion object {
