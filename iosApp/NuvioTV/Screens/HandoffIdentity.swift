@@ -159,19 +159,77 @@ enum TestStreamPress {
     }
 }
 
+/// The rule (W5 review r2 #1): a playback is "handed off" in exactly two places, the admitted
+/// built-in open (`PickerHandoff.open`, inside its admission) and the admitted external launch
+/// (`ExternalLaunch.run`, once its check passed and the open was issued). Every effect that announces
+/// or counts a playback is one of these flags and runs only from `HandedOff.apply`, which only those
+/// two call; no call site resets the Still Watching run or shows the fallback toast itself. A prepare,
+/// a refusal or a check that never ran applies nothing.
+nonisolated struct HandOffEffects: OptionSet, Sendable {
+    let rawValue: Int
+    /// The viewer started this playback (or chose a source for it): the Still Watching run restarts.
+    static let resetsStillWatching = HandOffEffects(rawValue: 1 << 0)
+    /// The external player could not be opened, so this plays in NuvioTV: the toast says so.
+    static let announcesFallback = HandOffEffects(rawValue: 1 << 1)
+}
+
+@MainActor
+enum HandedOff {
+    /// The fallback toast's copy.
+    static var externalFallbackMessage: String {
+        String(localized: "Couldn\u{2019}t open the external player \u{2014} playing in NuvioTV.")
+    }
+
+    /// The effects of one admitted hand-off. Called only from the two admitted effects above.
+    fileprivate static func apply(_ effects: HandOffEffects, announce: (String) -> Void) {
+        if effects.contains(.resetsStillWatching) { NextEpisodeEngine.consecutiveAutoPlays = 0 }
+        if effects.contains(.announcesFallback) { announce(externalFallbackMessage) }
+    }
+}
+
+/// The failure alert's "Try with mpv" / "Try Native Player" (W5 review r2 #2). Made only here, from
+/// the failed context (no public initializer), so a retry is always that context, its list stamp and
+/// press token included, on the other engine. The alert holds it; the button hands it back whole.
+@MainActor
+struct EngineRetryTicket {
+    let context: PlaybackContext
+    let engine: PlaybackEngine
+
+    fileprivate init(context: PlaybackContext, engine: PlaybackEngine) {
+        self.context = context
+        self.engine = engine
+    }
+
+    /// A return failure (spec-mpv-return §3.7): the retry on mpv at the held start, and whether the
+    /// alert also offers "Try Next Source". nil when the failure is not a return failure.
+    static func forReturnFailure(of failed: PlaybackContext, failure: PlaybackFailure,
+                                 pickerVideoId: String) -> (ticket: EngineRetryTicket, offersNextSource: Bool)? {
+        guard let plan = PlaybackFailoverPolicy.returnAlert(for: failed, failure: failure, pickerVideoId: pickerVideoId) else {
+            return nil
+        }
+        return (EngineRetryTicket(context: plan.retry, engine: .mpv), plan.offersNextSource)
+    }
+
+    /// The manual alert's other-engine retry; nil when the other engine cannot take the stream.
+    static func forManualAlert(of failed: PlaybackContext, failure: PlaybackFailure) -> EngineRetryTicket? {
+        guard let (retry, engine) = PlaybackFailoverPolicy.engineRetry(for: failed, failure: failure) else { return nil }
+        return EngineRetryTicket(context: retry, engine: engine)
+    }
+}
+
 /// The failure alert's engine retry: its delay and its fire.
 @MainActor
 enum EngineRetry {
     /// Lets the alert finish dismissing before the player cover presents.
     static let delay: TimeInterval = 0.35
 
-    static func schedule(_ retry: PlaybackContext,
+    static func schedule(_ retry: EngineRetryTicket,
                          after: (TimeInterval, @escaping @MainActor () -> Void) -> Void,
                          ticketAccepts: @escaping @MainActor () -> Bool,
                          open: @escaping @MainActor (PlaybackContext) -> Bool) {
         after(delay) {
             guard ticketAccepts() else { return }
-            _ = open(retry)
+            _ = open(retry.context)
         }
     }
 }
@@ -189,15 +247,23 @@ struct PickerHandoff {
     var assign: (PlaybackContext) -> Void
     /// Live: the refusal cleanup (an auto pick's held cover is lifted).
     var refused: (PlaybackContext) -> Void
+    /// Live: the picker's toast (`HandOffEffects.announcesFallback`).
+    var announce: (String) -> Void = { _ in }
 
     nonisolated static func liveAfter(_ delay: TimeInterval, _ fire: @escaping @MainActor () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { fire() } }
     }
 
-    /// The single built-in open: a `Start` check, then `onAdmit` and the assignment in this turn.
+    /// The single built-in open: a `Start` check, then (admitted) the hand-off's `effects`, `onAdmit`
+    /// and the assignment in this turn; refused, none of them. One of the two places the rule at
+    /// `HandOffEffects` allows.
     @discardableResult
-    func open(_ ctx: PlaybackContext, site: String, onAdmit: () -> Void = {}) -> Bool {
-        if gate.present(ctx, site: site, onAdmit: onAdmit, assign: assign) { return true }
+    func open(_ ctx: PlaybackContext, site: String, effects: HandOffEffects = [], onAdmit: () -> Void = {}) -> Bool {
+        let admitted = gate.present(ctx, site: site, onAdmit: {
+            HandedOff.apply(effects, announce: announce)
+            onAdmit()
+        }, assign: assign)
+        if admitted { return true }
         refused(ctx)
         return false
     }
@@ -208,60 +274,55 @@ struct PickerHandoff {
     }
 
     /// A listed direct pick, pressed and handed off in this turn: a context without a stamp carries
-    /// the press-time token (`pressFallback`); a stamped one is checked on its stamp.
+    /// the press-time token (`pressFallback`); a stamped one is checked on its stamp. A manual pick
+    /// restarts the Still Watching run.
     @discardableResult
     func pressDirect(_ base: PlaybackContext, onAdmit: () -> Void = {}) -> Bool {
         var ctx = base
         if ctx.requestStamp == nil { ctx.pressToken = currentToken() }
-        return open(ctx, site: "direct pick", onAdmit: onAdmit)
+        return open(ctx, site: "direct pick", effects: .resetsStillWatching, onAdmit: onAdmit)
     }
 
-    /// The failure alert's "Try with mpv" / "Try Native Player": after the delay, the ticket, then
-    /// the gate on the retry's own provenance (a test-stream retry keeps its press token).
-    func scheduleEngineRetry(_ retry: PlaybackContext, ticketAccepts: @escaping @MainActor () -> Bool,
-                             onAdmit: @escaping @MainActor () -> Void) {
-        EngineRetry.schedule(retry, after: after, ticketAccepts: ticketAccepts,
-                             open: { self.open($0, site: "engine retry", onAdmit: onAdmit) })
-    }
-
-    /// The engine-retry alert button's whole action (W5 review r1 #2): the alert goes, the list
-    /// ticket is taken at the press, the viewer's action is recorded, then the delayed, gated retry.
-    /// `onAdmit` runs only if the retry is admitted.
-    func pressEngineRetry(_ retry: PlaybackContext,
+    /// The engine-retry alert button's whole action (W5 review r1 #2, r2 #2): the alert goes, the
+    /// list ticket is taken at the press, the viewer's action is recorded, then after the delay the
+    /// list ticket and the gate on the retry's own provenance (its list stamp, or the test stream's
+    /// press token). `onAdmit` gets the retried context and runs only if the retry is admitted.
+    func pressEngineRetry(_ retry: EngineRetryTicket,
                           dismissAlert: () -> Void,
-                          takeTicket: () -> @MainActor () -> Bool,
+                          takeListTicket: (PlaybackContext) -> @MainActor () -> Bool,
                           viewerActed: (String) -> Void,
-                          onAdmit: @escaping @MainActor () -> Void) {
+                          onAdmit: @escaping @MainActor (PlaybackContext) -> Void) {
         dismissAlert()
-        let ticketAccepts = takeTicket()
+        let listAccepts = takeListTicket(retry.context)
         viewerActed("engine retry")
-        scheduleEngineRetry(retry, ticketAccepts: ticketAccepts, onAdmit: onAdmit)
+        EngineRetry.schedule(retry, after: after, ticketAccepts: listAccepts,
+                             open: { ctx in self.open(ctx, site: "engine retry", onAdmit: { onAdmit(ctx) }) })
     }
 
-    /// The external player's intent could not be built: the same source plays in NuvioTV. The toast
-    /// and the Still Watching reset are effects of the admission (W5 review r1 #1), so a refused
-    /// fallback leaves neither behind.
+    /// The external hand-off's prepare check (spec 11.3). It hands nothing off, so it applies no
+    /// effect: the launch (`ExternalLaunch`) or the built-in fallback does, once admitted.
+    func prepareExternal(_ provenance: HandoffProvenance) -> Bool {
+        gate.decide(.externalPrepare, provenance, site: "external hand-off") == .proceed
+    }
+
+    /// The external player's intent could not be built: the same source plays in NuvioTV, with the
+    /// toast and the Still Watching reset as effects of its admission (a refusal leaves neither).
     @discardableResult
-    func openExternalFallback(_ ctx: PlaybackContext, announce: (String) -> Void) -> Bool {
-        open(ctx, site: "external fallback") {
-            announce(Self.externalFallbackMessage)
-            NextEpisodeEngine.consecutiveAutoPlays = 0
-        }
-    }
-
-    static var externalFallbackMessage: String {
-        String(localized: "Couldn\u{2019}t open the external player \u{2014} playing in NuvioTV.")
+    func openExternalFallback(_ ctx: PlaybackContext) -> Bool {
+        open(ctx, site: "external fallback", effects: [.resetsStillWatching, .announcesFallback])
     }
 }
 
 /// The external player's launch after the picker closed: a second `Start` check at the end of the
 /// wait, immediately before `open`. A refusal opens nothing and cancels only the session this launch
-/// prepared (`cancelLaunch(sessionId:)` drops it only if it is still that one).
+/// prepared (`cancelLaunch(sessionId:)` drops it only if it is still that one). The second of the two
+/// places the rule at `HandOffEffects` allows: `effects` apply once the open is issued.
 @MainActor
 enum ExternalLaunch {
     static let waitMs = 100
 
     static func run(url: URL, provenance: HandoffProvenance, sessionId: String?, gate: HandoffGate,
+                    effects: HandOffEffects = [],
                     sleep: () async -> Void,
                     open: (URL, @escaping @MainActor (Bool) -> Void) -> Void,
                     cancelLaunch: @escaping @MainActor (String) -> Void) async {
@@ -276,14 +337,16 @@ enum ExternalLaunch {
                     cancelLaunch(sessionId)
                 }
             }
+            // The picker is gone by now: there is nothing to announce on.
+            HandedOff.apply(effects, announce: { _ in })
         case let .refuse(cancelPreparedSession):
             if cancelPreparedSession, let sessionId { cancelLaunch(sessionId) }
         }
     }
 
     /// The live seams: a 100 ms sleep, `UIApplication.shared.open`, `ExternalPlaybackReturn.cancelLaunch`.
-    static func runLive(url: URL, provenance: HandoffProvenance, sessionId: String?) async {
-        await run(url: url, provenance: provenance, sessionId: sessionId, gate: .live,
+    static func runLive(url: URL, provenance: HandoffProvenance, sessionId: String?, effects: HandOffEffects) async {
+        await run(url: url, provenance: provenance, sessionId: sessionId, gate: .live, effects: effects,
                   sleep: { try? await Task.sleep(for: .milliseconds(waitMs)) },
                   open: { url, done in UIApplication.shared.open(url, options: [:]) { opened in done(opened) } },
                   cancelLaunch: { ExternalPlaybackReturn.shared.cancelLaunch(sessionId: $0) })

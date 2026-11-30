@@ -351,16 +351,20 @@ struct StreamPickerView: View {
             currentToken: { IdentityGate.shared.currentToken() },
             after: PickerHandoff.liveAfter,
             assign: { ctx in selected = ctx },
-            refused: { ctx in handOffRefused(ctx) }
+            refused: { ctx in handOffRefused(ctx) },
+            announce: { showToast($0) }
         )
     }
 
     /// The one built-in presentation request: a `Start` check on the context's token
-    /// (`HandoffTokenRule`), then `onAdmit` and the `selected` assignment in the same turn. A refusal assigns
-    /// nothing and says nothing. Not routed: Up Next's `onPlayNext` (decision CF (b)).
+    /// (`HandoffTokenRule`), then the hand-off's `effects` (the rule at `HandOffEffects`: the Still
+    /// Watching reset and the fallback toast happen only there), `onAdmit` and the `selected`
+    /// assignment in the same turn. A refusal assigns nothing and says nothing. Not routed: Up Next's
+    /// `onPlayNext` (decision CF (b)).
     @discardableResult
-    private func openPlayer(_ ctx: PlaybackContext, site: String, onAdmit: () -> Void = {}) -> Bool {
-        handoff.open(ctx, site: site, onAdmit: onAdmit)
+    private func openPlayer(_ ctx: PlaybackContext, site: String, effects: HandOffEffects = [],
+                            onAdmit: () -> Void = {}) -> Bool {
+        handoff.open(ctx, site: site, effects: effects, onAdmit: onAdmit)
     }
 
     /// A refused built-in open: an auto pick's held cover is lifted onto the list (as a dropped
@@ -570,26 +574,27 @@ struct StreamPickerView: View {
                 ),
                 presenting: manualFailureAlert
             ) { alert in
-                if let retry = alert.retry, let engine = alert.retryEngine {
-                    Button(engine == .mpv ? LocalizedStringKey("Try with mpv") : LocalizedStringKey("Try Native Player")) {
-                        // Scope identity W5: the button's whole action (review r1 #2). After the delay,
-                        // the ticket, then the `Start` check on the retry's own token (a test-stream
-                        // retry keeps its press token); nothing is kept or played if either refuses.
+                if let retry = alert.retry {
+                    Button(retry.engine == .mpv ? LocalizedStringKey("Try with mpv") : LocalizedStringKey("Try Native Player")) {
+                        // Scope identity W5: the button's whole action (review r1 #2, r2 #2): the ticket
+                        // the failure produced, handed back whole. After the delay, the list ticket,
+                        // then the `Start` check on the retry's own token (its list stamp, or the test
+                        // stream's press token); nothing is kept or played if either refuses.
                         handoff.pressEngineRetry(
                             retry,
                             dismissAlert: { manualFailureAlert = nil },
-                            takeTicket: {
+                            takeListTicket: { ctx in
                                 // Review r4 #1 / r6 #1: the same source again, from the list it was
                                 // admitted from: its ticket is checked when the delay fires (the test
                                 // stream, no row, has nothing to check).
-                                let ticket = model.resolveTicket(retry.listedStream == nil ? .none : .held(retry.requestStamp))
+                                let ticket = model.resolveTicket(ctx.listedStream == nil ? .none : .held(ctx.requestStamp))
                                 return { model.acceptResolved(ticket, onScreen: pickerOnScreen, "engine retry") }
                             },
                             viewerActed: { viewerActed($0) },
-                            onAdmit: {
+                            onAdmit: { ctx in
                                 // The link is being retried on the other engine: it is not dead yet (a
                                 // retry that works but closes before 300 s must not leave it flagged for 8 h).
-                                RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
+                                RejectedStreamLinks.keep(ctx.streamKey, title: ctx.videoId)
                                 rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
                                 pickFlight.playNow()
                             })
@@ -1388,10 +1393,9 @@ struct StreamPickerView: View {
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty, let url = URL(string: direct) {
             // Scope identity W5: the `Start` check in this turn (an unstamped pick on its press token).
+            // A manual stream pick is user interaction: `pressDirect` restarts the Still Watching run.
             handoff.pressDirect(context(url: url, stream: stream, listedStream: stream, streamKey: streamKey,
                                         launchSource: .manual, attempt: attempt, requestStamp: stamp)) {
-                // A manual stream pick is user interaction — reset the Still Watching run.
-                NextEpisodeEngine.consecutiveAutoPlays = 0
                 pickFlight.playNow()
             }
             return
@@ -1432,7 +1436,7 @@ struct StreamPickerView: View {
                 }
                 openPlayer(context(url: url, stream: resolved, listedStream: stream, streamKey: streamKey,
                                    launchSource: .manual, attempt: attempt, requestStamp: stamp),
-                           site: "YouTube resolve") { NextEpisodeEngine.consecutiveAutoPlays = 0 }
+                           site: "YouTube resolve", effects: .resetsStillWatching)
             }
             return
         }
@@ -1476,7 +1480,7 @@ struct StreamPickerView: View {
                 if let resolvedUrl, !resolvedUrl.isEmpty, let url = URL(string: resolvedUrl) {
                     openPlayer(context(url: url, stream: success.stream, listedStream: stream, streamKey: streamKey,
                                        launchSource: .manual, attempt: attempt, requestStamp: stamp),
-                               site: "debrid resolve") { NextEpisodeEngine.consecutiveAutoPlays = 0 }
+                               site: "debrid resolve", effects: .resetsStillWatching)
                     return
                 }
             }
@@ -1737,7 +1741,7 @@ struct StreamPickerView: View {
             let provenance = HandoffTokenRule.provenance(listed: true, stamp: requestStamp, pressToken: nil)
             guard pickFlight.finish(flight), selected == nil,
                   model.acceptResolved(ticket, onScreen: pickerOnScreen, "external hand-off"),
-                  handoff.gate.decide(.externalPrepare, provenance, site: "external hand-off") == .proceed else {
+                  handoff.prepareExternal(provenance) else {
                 print("[StreamPicker] external hand-off dropped: the picker moved on while subtitles loaded")
                 if autoAttempt != nil, pickerOnScreen, selected == nil {
                     // An auto pick's cover was held for the hand-off: the list shows.
@@ -1746,8 +1750,6 @@ struct StreamPickerView: View {
                 }
                 return
             }
-            // W5 review r1 #1: an auto start's Still Watching reset, once its prepare check admitted it.
-            if autoAttempt != nil { NextEpisodeEngine.consecutiveAutoPlays = 0 }
             openExternallyNow(urlString: urlString, stream: stream, listed: listed, playerId: playerId,
                               addonSubtitles: addonSubtitles, fallbackToInternal: fallbackToInternal,
                               autoAttempt: autoAttempt, requestStamp: requestStamp, provenance: provenance)
@@ -1824,11 +1826,14 @@ struct StreamPickerView: View {
             // player returns to the page that opened it.
             closePicker()
             let sessionId = launchSessionId
+            // An auto start restarts the Still Watching run once its launch is admitted (the rule at
+            // `HandOffEffects`); a manual external pick never did.
+            let effects: HandOffEffects = autoAttempt != nil ? .resetsStillWatching : []
             // Not capturing the view: the picker is dismissing by the time this runs. Scope identity
             // W5 (G1): a second `Start` check at the end of the 100 ms wait, immediately before
             // `open`; a refusal opens nothing and cancels only this launch's session.
             Task { @MainActor in
-                await ExternalLaunch.runLive(url: url, provenance: provenance, sessionId: sessionId)
+                await ExternalLaunch.runLive(url: url, provenance: provenance, sessionId: sessionId, effects: effects)
             }
             return
         }
@@ -1843,13 +1848,11 @@ struct StreamPickerView: View {
                 autoPlayLog("[AutoPlay] external player \(playerId) did not open — attempt #\(autoAttempt) plays in NuvioTV")
                 handoff.openExternalFallback(
                     context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
-                            launchSource: .autoPlay, attempt: autoAttempt - 1, requestStamp: requestStamp),
-                    announce: { showToast($0) })
+                            launchSource: .autoPlay, attempt: autoAttempt - 1, requestStamp: requestStamp))
             } else {
                 handoff.openExternalFallback(
                     context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
-                            launchSource: .manual, requestStamp: requestStamp),
-                    announce: { showToast($0) })
+                            launchSource: .manual, requestStamp: requestStamp))
             }
         } else {
             // An auto pick's cover was held for the hand-off: the list shows with the toast.
@@ -1910,7 +1913,7 @@ struct StreamPickerView: View {
             // it and show the list for a beat before the player's cover is up).
             // The held cover and the disarm stay before the check: a refusal lifts the cover onto the
             // list (`handOffRefused`) and the walk is over either way. The Still Watching reset is an
-            // effect of the admission (W5 review r1 #1): `onAdmit` below, the external prepare check.
+            // effect of the admitted open or launch (the rule at `HandOffEffects`).
             coverHold = true
             autoPlayArmed = false
             if case let .external(playerId) = FirstPlayAutoPlayController.Policy.startDestination(
@@ -1944,7 +1947,7 @@ struct StreamPickerView: View {
                 // W4 (Q4a): the failed source had started: the next one goes on from there.
                 next.resumeAtSec = resumeAtSec
             }
-            openPlayer(next, site: "first-play") { NextEpisodeEngine.consecutiveAutoPlays = 0 }
+            openPlayer(next, site: "first-play", effects: .resetsStillWatching)
         case let .gaveUp(reason, duringFailover):
             if duringFailover, !ledger.admitsGiveUp(.autoFailover) {
                 // W4 review r1: the walk ran out after the viewer chose something: their choice
@@ -2158,15 +2161,15 @@ struct StreamPickerView: View {
     private func routeFailure(_ failure: PlaybackFailure, context ctx: PlaybackContext) {
         // spec-mpv-return §3.7 (M4): a fresh mpv start after a return failed. Before `route`, on every
         // launch source: the manual alert with "Try with mpv" at the held start, never a silent swap.
-        if let plan = PlaybackFailoverPolicy.returnAlert(for: ctx, failure: failure, pickerVideoId: videoId) {
-            print("[MPVReturn] return failure -> alert source=\(ctx.launchSource) retry=\(plan.retry.returnStart?.logToken ?? "-") next=\(plan.offersNextSource ? 1 : 0)")
+        // Scope identity W5 review r2 #2: the retry is a ticket made from the failed context.
+        if let plan = EngineRetryTicket.forReturnFailure(of: ctx, failure: failure, pickerVideoId: videoId) {
+            print("[MPVReturn] return failure -> alert source=\(ctx.launchSource) retry=\(plan.ticket.context.returnStart?.logToken ?? "-") next=\(plan.offersNextSource ? 1 : 0)")
             closeFailure(ctx, rejectionSettled: false)
             pendingManualFailureAlert = ManualFailureAlert(
                 reason: failure.reason,
                 next: plan.offersNextSource ? nextManualStream(after: ctx) : nil,
                 attempt: ctx.attempt + 1,
-                retry: plan.retry,
-                retryEngine: .mpv
+                retry: plan.ticket
             )
             selected = nil
             return
@@ -2214,18 +2217,11 @@ struct StreamPickerView: View {
             openEpisodePicker(for: ctx)
         case .manualAlert:
             closeFailure(ctx, rejectionSettled: false)
-            var retryContext: PlaybackContext?
-            var retryEngine: PlaybackEngine?
-            if let (retry, engine) = PlaybackFailoverPolicy.engineRetry(for: ctx, failure: failure) {
-                retryContext = retry
-                retryEngine = engine
-            }
             pendingManualFailureAlert = ManualFailureAlert(
                 reason: failure.reason,
                 next: nextManualStream(after: ctx),
                 attempt: ctx.attempt + 1,
-                retry: retryContext,
-                retryEngine: retryEngine
+                retry: EngineRetryTicket.forManualAlert(of: ctx, failure: failure)
             )
             selected = nil
         }
@@ -2766,8 +2762,8 @@ struct StreamPickerView: View {
         let attempt: Int
         /// The same stream on the other engine ("Try with mpv" / "Try Native Player"); nil when
         /// the other engine cannot take it.
-        let retry: PlaybackContext?
-        let retryEngine: PlaybackEngine?
+        /// Made only by `EngineRetryTicket` from the failed context (W5 review r2 #2).
+        let retry: EngineRetryTicket?
     }
 }
 
