@@ -67,6 +67,7 @@ final class CloudPlayHandoffTests: XCTestCase {
         XCTAssertEqual(model.playback?.url.absoluteString, "https://cdn.example/movie.mkv")
         XCTAssertTrue(HandoffFixtures.same(model.playback?.pressToken, t))
         XCTAssertEqual(fake.asked.count, 1)
+        XCTAssertEqual(fake.askedKinds, [.start], "the Cloud completion asks with Start (review r3 #2)")
     }
 
     func testAPressWhileTheGateIsHeldResolvesButPlaysNothing() async {

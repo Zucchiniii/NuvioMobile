@@ -36,18 +36,31 @@ final class TestStreamRetryWiringTests: XCTestCase {
         return f
     }
 
-    /// Press the test-stream button, then fail the presented context into the manual alert's ticket,
-    /// as `routeFailure` does.
+    /// Press the test-stream button, then fail the presented context into the manual alert, by the
+    /// one call `routeFailure` makes (`PickerFailureAlert.manual`), and take the alert's ticket.
     private func pressAndFail(_ handoff: PickerHandoff) -> EngineRetryTicket? {
         handoff.pressTestStream(HandoffFixtures.testStreamContext())
         XCTAssertEqual(assigned.count, 1, "the press opens the player")
         guard let pressed = assigned.first,
-              let ticket = EngineRetryTicket.forManualAlert(of: pressed, failure: failure) else {
+              let ticket = PickerFailureAlert.manual(of: pressed, failure: failure, next: nil).retry else {
             XCTFail("no retry"); return nil
         }
         XCTAssertEqual(ticket.engine, .mpv)
+        assertSameOrigin(ticket.context, pressed)
         assigned = []
         return ticket
+    }
+
+    /// The retry is the failed context itself on the other engine: the same press token and the same
+    /// list stamp (review r3 #1).
+    private func assertSameOrigin(_ retry: PlaybackContext, _ failed: PlaybackContext,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(HandoffFixtures.same(retry.pressToken, failed.pressToken), "press token", file: file, line: line)
+        XCTAssertEqual(retry.requestStamp?.requestId, failed.requestStamp?.requestId, "list stamp", file: file, line: line)
+        XCTAssertEqual(retry.requestStamp == nil, failed.requestStamp == nil, file: file, line: line)
+        XCTAssertEqual(retry.streamKey, failed.streamKey, file: file, line: line)
+        XCTAssertEqual(retry.url, failed.url, file: file, line: line)
+        XCTAssertEqual(retry.listedStream == nil, failed.listedStream == nil, file: file, line: line)
     }
 
     /// The alert button, as the view wires it.
@@ -107,10 +120,14 @@ final class TestStreamRetryWiringTests: XCTestCase {
         let pressed = try XCTUnwrap(assigned.first)
         var returnFailure = failure
         returnFailure.returnRecovery = .position(30)
-        let plan = try XCTUnwrap(EngineRetryTicket.forReturnFailure(of: pressed, failure: returnFailure, pickerVideoId: "tt1"))
-        XCTAssertEqual(plan.ticket.engine, .mpv)
+        let alert = try XCTUnwrap(PickerFailureAlert.returnFailure(of: pressed, failure: returnFailure,
+                                                                   pickerVideoId: "tt1", next: { nil }))
+        let ticket = try XCTUnwrap(alert.retry)
+        XCTAssertEqual(ticket.engine, .mpv)
+        assertSameOrigin(ticket.context, pressed)
+        XCTAssertEqual(alert.attempt, pressed.attempt + 1)
         assigned = []
-        pressAlertRetry(handoff, plan.ticket)
+        pressAlertRetry(handoff, ticket)
         scheduled.first?.fire()
         XCTAssertEqual(assigned.count, 1)
         XCTAssertTrue(HandoffFixtures.same(assigned.first?.pressToken, t))
@@ -125,7 +142,8 @@ final class TestStreamRetryWiringTests: XCTestCase {
         let stamp = HandoffFixtures.stamp(t)
         XCTAssertTrue(handoff.pressDirect(HandoffFixtures.listedContext(stamp: stamp)))
         let pressed = try XCTUnwrap(assigned.first)
-        let ticket = try XCTUnwrap(EngineRetryTicket.forManualAlert(of: pressed, failure: failure))
+        let ticket = try XCTUnwrap(PickerFailureAlert.manual(of: pressed, failure: failure, next: nil).retry)
+        assertSameOrigin(ticket.context, pressed)
         XCTAssertEqual(ticket.context.requestStamp?.requestId, stamp.requestId)
         assigned = []
         var listTicketFrom: PlaybackContext?

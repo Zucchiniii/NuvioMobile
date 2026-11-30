@@ -108,11 +108,17 @@ struct HandoffGate {
     /// Decision H, rule R7: a hand-off is new work, so it is checked as `Start` (refused while `Draining`).
     nonisolated static var liveCheckKind: CommitKind { .start }
 
+    /// The one constructor of a covered gate (W5 review r3 #2): `identityCheck` is always asked with
+    /// `liveCheckKind`. Production passes SharedCore's own `IdentityGate.check` unwrapped; tests pass a
+    /// recorder or a controlled phase, so the kind they see is the kind the app asks with.
+    static func covering(_ identityCheck: @escaping (IdentityToken?, CommitKind, String) -> any Verdict,
+                         rejectPoint: HandoffPoint?) -> HandoffGate {
+        HandoffGate(check: { token, site in GateVerdict.map(identityCheck(token, liveCheckKind, site)) },
+                    rejectPoint: rejectPoint)
+    }
+
     static var live: HandoffGate {
-        HandoffGate(
-            check: { token, site in GateVerdict.map(IdentityGate.shared.check(token: token, kind: liveCheckKind, site: site)) },
-            rejectPoint: debugRejectPoint
-        )
+        covering(IdentityGate.shared.check(token:kind:site:), rejectPoint: debugRejectPoint)
     }
 
     nonisolated static var debugRejectPoint: HandoffPoint? {
@@ -202,7 +208,7 @@ struct EngineRetryTicket {
 
     /// A return failure (spec-mpv-return §3.7): the retry on mpv at the held start, and whether the
     /// alert also offers "Try Next Source". nil when the failure is not a return failure.
-    static func forReturnFailure(of failed: PlaybackContext, failure: PlaybackFailure,
+    fileprivate static func forReturnFailure(of failed: PlaybackContext, failure: PlaybackFailure,
                                  pickerVideoId: String) -> (ticket: EngineRetryTicket, offersNextSource: Bool)? {
         guard let plan = PlaybackFailoverPolicy.returnAlert(for: failed, failure: failure, pickerVideoId: pickerVideoId) else {
             return nil
@@ -211,9 +217,51 @@ struct EngineRetryTicket {
     }
 
     /// The manual alert's other-engine retry; nil when the other engine cannot take the stream.
-    static func forManualAlert(of failed: PlaybackContext, failure: PlaybackFailure) -> EngineRetryTicket? {
+    fileprivate static func forManualAlert(of failed: PlaybackContext, failure: PlaybackFailure) -> EngineRetryTicket? {
         guard let (retry, engine) = PlaybackFailoverPolicy.engineRetry(for: failed, failure: failure) else { return nil }
         return EngineRetryTicket(context: retry, engine: engine)
+    }
+}
+
+/// The picker's "Couldn't play this source" alert (W5 review r3 #1). Made only by its two factories,
+/// each from the ONE failed context `routeFailure` was given: the retry ticket is made from it inside,
+/// so the view has no second place to choose a context.
+@MainActor
+struct PickerFailureAlert: Identifiable {
+    typealias NextSource = (stream: StreamItem, stamp: StreamRequestStamp<IdentityToken?>?)
+
+    let id = UUID()
+    let reason: String
+    /// "Try Next Source": the stream, and the list it is held from (nil: the live list).
+    let next: NextSource?
+    /// `PlaybackContext.attempt` for the next try.
+    let attempt: Int
+    /// The same stream on the other engine ("Try with mpv" / "Try Native Player"); nil when the
+    /// other engine cannot take it.
+    let retry: EngineRetryTicket?
+
+    private init(failed: PlaybackContext, failure: PlaybackFailure, next: NextSource?, retry: EngineRetryTicket?) {
+        reason = failure.reason
+        self.next = next
+        attempt = failed.attempt + 1
+        self.retry = retry
+    }
+
+    /// A return failure (spec-mpv-return §3.7): "Try with mpv" at the held start; `next` is asked only
+    /// when the alert offers "Try Next Source". nil when the failure is not a return failure.
+    static func returnFailure(of failed: PlaybackContext, failure: PlaybackFailure, pickerVideoId: String,
+                              next: () -> NextSource?) -> PickerFailureAlert? {
+        guard let plan = EngineRetryTicket.forReturnFailure(of: failed, failure: failure, pickerVideoId: pickerVideoId) else {
+            return nil
+        }
+        return PickerFailureAlert(failed: failed, failure: failure,
+                                  next: plan.offersNextSource ? next() : nil, retry: plan.ticket)
+    }
+
+    /// The manual alert: the other-engine retry when the other engine can take the stream.
+    static func manual(of failed: PlaybackContext, failure: PlaybackFailure, next: NextSource?) -> PickerFailureAlert {
+        PickerFailureAlert(failed: failed, failure: failure, next: next,
+                           retry: EngineRetryTicket.forManualAlert(of: failed, failure: failure))
     }
 }
 

@@ -134,8 +134,8 @@ struct StreamPickerView: View {
     /// live in `PlayerChoiceLedger`; the handlers below only call into it.
     @State private var ledger = PlayerChoiceLedger()
     /// Manual-pick failure alert, raised once the player has closed.
-    @State private var manualFailureAlert: ManualFailureAlert?
-    @State private var pendingManualFailureAlert: ManualFailureAlert?
+    @State private var manualFailureAlert: PickerFailureAlert?
+    @State private var pendingManualFailureAlert: PickerFailureAlert?
     /// The list as it was when the viewer picked a row: "Try Next Source" walks this order.
     @State private var manualFailoverList: [StreamItem] = []
     /// Review r4 #1: the request and list `manualFailoverList` came from (set with it, in
@@ -2161,16 +2161,13 @@ struct StreamPickerView: View {
     private func routeFailure(_ failure: PlaybackFailure, context ctx: PlaybackContext) {
         // spec-mpv-return §3.7 (M4): a fresh mpv start after a return failed. Before `route`, on every
         // launch source: the manual alert with "Try with mpv" at the held start, never a silent swap.
-        // Scope identity W5 review r2 #2: the retry is a ticket made from the failed context.
-        if let plan = EngineRetryTicket.forReturnFailure(of: ctx, failure: failure, pickerVideoId: videoId) {
-            print("[MPVReturn] return failure -> alert source=\(ctx.launchSource) retry=\(plan.ticket.context.returnStart?.logToken ?? "-") next=\(plan.offersNextSource ? 1 : 0)")
+        // Scope identity W5 review r2 #2, r3 #1: the alert (and its retry ticket) is made in one call
+        // from the failed context this was given.
+        if let alert = PickerFailureAlert.returnFailure(of: ctx, failure: failure, pickerVideoId: videoId,
+                                                        next: { nextManualStream(after: ctx) }) {
+            print("[MPVReturn] return failure -> alert source=\(ctx.launchSource) retry=\(alert.retry?.context.returnStart?.logToken ?? "-") next=\(alert.next == nil ? 0 : 1)")
             closeFailure(ctx, rejectionSettled: false)
-            pendingManualFailureAlert = ManualFailureAlert(
-                reason: failure.reason,
-                next: plan.offersNextSource ? nextManualStream(after: ctx) : nil,
-                attempt: ctx.attempt + 1,
-                retry: plan.ticket
-            )
+            pendingManualFailureAlert = alert
             selected = nil
             return
         }
@@ -2217,12 +2214,8 @@ struct StreamPickerView: View {
             openEpisodePicker(for: ctx)
         case .manualAlert:
             closeFailure(ctx, rejectionSettled: false)
-            pendingManualFailureAlert = ManualFailureAlert(
-                reason: failure.reason,
-                next: nextManualStream(after: ctx),
-                attempt: ctx.attempt + 1,
-                retry: EngineRetryTicket.forManualAlert(of: ctx, failure: failure)
-            )
+            pendingManualFailureAlert = PickerFailureAlert.manual(of: ctx, failure: failure,
+                                                                  next: nextManualStream(after: ctx))
             selected = nil
         }
     }
@@ -2752,19 +2745,7 @@ struct StreamPickerView: View {
         let opening: EpisodePickerOpening
     }
 
-    /// "Couldn't play this source": the engine's reason and the stream "Try Next Source" plays.
-    private struct ManualFailureAlert: Identifiable {
-        let id = UUID()
-        let reason: String
-        /// "Try Next Source": the stream, and the list it is held from (nil: the live list).
-        let next: (stream: StreamItem, stamp: StreamRequestStamp<IdentityToken?>?)?
-        /// `PlaybackContext.attempt` for the next try.
-        let attempt: Int
-        /// The same stream on the other engine ("Try with mpv" / "Try Native Player"); nil when
-        /// the other engine cannot take it.
-        /// Made only by `EngineRetryTicket` from the failed context (W5 review r2 #2).
-        let retry: EngineRetryTicket?
-    }
+    // "Couldn't play this source": `PickerFailureAlert` (HandoffIdentity.swift), made from the failed context.
 }
 
 /// BUG-185 (Steven rc9): the fallback if a disabled-animations Transaction on the cover binding

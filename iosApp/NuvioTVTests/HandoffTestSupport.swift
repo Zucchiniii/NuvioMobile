@@ -12,6 +12,8 @@ final class FakeHandoffGate {
     /// What any other question (or every question, when set) answers.
     var forced: GateVerdict?
     private(set) var asked: [(token: IdentityToken, site: String)] = []
+    /// The commit kind of every question, as `HandoffGate.covering` asked it (W5 review r3 #2).
+    private(set) var askedKinds: [CommitKind] = []
 
     init(openToken: IdentityToken?) { self.openToken = openToken }
 
@@ -28,8 +30,24 @@ final class FakeHandoffGate {
         return .commit
     }
 
+    /// Built by the app's own constructor, so the kind recorded is the one the app asks with.
     func gate(rejectPoint: HandoffPoint? = nil) -> HandoffGate {
-        HandoffGate(check: { token, site in self.answer(token, site) }, rejectPoint: rejectPoint)
+        HandoffGate.covering({ token, kind, site in
+            self.askedKinds.append(kind)
+            guard let token else { return VerdictReject(reason: .staleepoch) }
+            return Self.verdict(self.answer(token, site))
+        }, rejectPoint: rejectPoint)
+    }
+
+    static func verdict(_ v: GateVerdict) -> any Verdict {
+        switch v {
+        case .commit: return VerdictCommit.shared
+        case .staleEpoch: return VerdictReject(reason: .staleepoch)
+        case .accountChanged: return VerdictReject(reason: .accountchanged)
+        case .barrierInProgress: return VerdictReject(reason: .barrierinprogress)
+        case .writesClosed: return VerdictReject(reason: .writesclosed)
+        case .impossible: return VerdictReject(reason: .impossible)
+        }
     }
 }
 

@@ -163,6 +163,39 @@ final class HandoffGateTests: XCTestCase {
         XCTAssertEqual(fake.asked.count, 1)
         XCTAssertEqual(fake.asked.first?.site, "prep")
         XCTAssertTrue(fake.asked.first?.token.isEqual(t) == true)
+        XCTAssertEqual(fake.askedKinds, [.start])
+    }
+
+    /// W5 review r3 #2: the built-in open, the external prepare and the external launch each ask
+    /// through `HandoffGate.covering` (the constructor `live` uses) with the `Start` kind. The Cloud
+    /// completion's kind is checked in `CloudPlayHandoffTests`.
+    func testEveryCoveredPickerSiteAsksWithStart() async {
+        let fake = FakeHandoffGate(openToken: t)
+        let handoff = PickerHandoff(gate: fake.gate(), currentToken: { self.t }, after: { _, _ in },
+                                    assign: { _ in }, refused: { _ in })
+        XCTAssertTrue(handoff.open(HandoffFixtures.listedContext(stamp: HandoffFixtures.stamp(t)), site: "open"))
+        XCTAssertTrue(handoff.prepareExternal(.stamped(t)))
+        await ExternalLaunch.run(url: URL(string: "infuse://x")!, provenance: .stamped(t), sessionId: nil,
+                                 gate: fake.gate(), sleep: {}, open: { _, done in done(true) }, cancelLaunch: { _ in })
+        XCTAssertEqual(fake.asked.map(\.site), ["open", "external hand-off", "external launch"])
+        XCTAssertEqual(fake.askedKinds, [.start, .start, .start])
+    }
+
+    /// W5 review r3 #2 (gap G2): against SharedCore's own decision in the `Draining` phase, a gate
+    /// built by `covering` refuses a covered hand-off; the same check asked as `Publish` would commit.
+    func testACoveredHandOffIsRefusedWhileDraining() {
+        let scope = IdentityScope(account: AccountKeyNone.shared, slot: 1)
+        let draining = IdentityPhaseDraining(from: IdentityEpoch(value: 3))
+        let decide: (IdentityToken?, CommitKind, String) -> any Verdict = { token, kind, _ in
+            guard let token else { return VerdictReject(reason: .staleepoch) }
+            return CommitDecision.shared.decide(token: token, phase: draining, currentScope: scope,
+                                         currentEpoch: IdentityEpoch(value: 3), currentAuthSerial: 0, kind: kind)
+        }
+        let gate = HandoffGate.covering(decide, rejectPoint: nil)
+        for point in HandoffPoint.allCases {
+            XCTAssertNotEqual(gate.decide(point, .stamped(t), site: "s"), .proceed, "\(point) while draining")
+        }
+        XCTAssertEqual(GateVerdict.map(decide(t, .publish, "s")), .commit, "a Publish check would have admitted it")
     }
 
     func testANilTokenIsRefusedWithoutAsking() {

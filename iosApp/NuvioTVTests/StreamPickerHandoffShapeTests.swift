@@ -213,4 +213,51 @@ final class StreamPickerHandoffShapeTests: XCTestCase {
         XCTAssertTrue(code.contains("handoff.prepareExternal("))
         XCTAssertFalse(code.contains(".externalPrepare"))
     }
+
+    /// W5 review r3 #1: `routeFailure` makes each alert in one seam call from the failed context it
+    /// was given (`ctx`, never rebuilt), and the alert reaches the pending slot unchanged.
+    func testTheFailureAlertIsMadeFromTheFailedContext() throws {
+        let code = try code()
+        XCTAssertTrue(code.contains("private func routeFailure(_ failure: PlaybackFailure, context ctx: PlaybackContext) {"))
+        let route = String(code[try block(code, after: "private func routeFailure(_ failure: PlaybackFailure, context ctx: PlaybackContext) {")])
+        XCTAssertEqual(try matches(#"\b(let|var)\s+ctx\b|(?<![\w.])ctx\s*=(?!=)"#, in: route).count, 0, "ctx is never rebound")
+        let calls = try matches(#"PickerFailureAlert\.(returnFailure|manual)\("#, in: route)
+        XCTAssertEqual(calls.count, 2, "one call per alert kind")
+        for call in calls {
+            let paren = route.index(before: call.upperBound)
+            let args = try XCTUnwrap(Self.balanced(route, from: paren, open: "(", close: ")"))
+            XCTAssertTrue(args.hasPrefix("of: ctx,"), "the alert is made from the failed context itself: \(args.prefix(60))")
+        }
+        XCTAssertTrue(route.contains("pendingManualFailureAlert = alert\n"), "the return alert is queued unchanged")
+        XCTAssertTrue(route.contains("pendingManualFailureAlert = PickerFailureAlert.manual(of: ctx,"),
+                      "the manual alert is queued unchanged")
+        let routeRange = try block(code, after: "private func routeFailure(_ failure: PlaybackFailure, context ctx: PlaybackContext) {")
+        for hit in try matches(#"PickerFailureAlert\.|EngineRetryTicket\."#, in: code) where !routeRange.contains(hit.lowerBound) {
+            XCTFail("an alert or a retry ticket made outside routeFailure")
+        }
+        for hit in try matches(#"pendingManualFailureAlert\s*=(?!=)\s*+(?!nil\b)"#, in: code) where !routeRange.contains(hit.lowerBound) {
+            XCTFail("an alert queued outside routeFailure: \(code[code.lineRange(for: hit)])")
+        }
+    }
+
+    /// W5 review r3 #2: the live gate is SharedCore's own check, unwrapped, through `covering` (the
+    /// constructor the tests share), and no app code builds a gate any other way.
+    func testTheLiveGateIsTheSharedConstructorOverTheRealCheck() throws {
+        let seam = try code("Screens/HandoffIdentity.swift")
+        let live = String(seam[try block(seam, after: "static var live: HandoffGate {")])
+        XCTAssertEqual(live.trimmingCharacters(in: .whitespacesAndNewlines),
+                       "covering(IdentityGate.shared.check(token:kind:site:), rejectPoint: debugRejectPoint)")
+        let covering = try block(seam, after: "static func covering(")
+        let built = try matches(#"HandoffGate\(check:"#, in: seam)
+        XCTAssertEqual(built.count, 1)
+        XCTAssertTrue(built.allSatisfy { covering.contains($0.lowerBound) }, "a gate is built only by covering")
+        XCTAssertTrue(seam[covering].contains("identityCheck(token, liveCheckKind, site)"))
+        XCTAssertEqual(try matches(#"IdentityGate\.shared\.check"#, in: seam).count, 1)
+        let files = FileManager.default.enumerator(at: Self.appDir, includingPropertiesForKeys: nil)?
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" && $0.lastPathComponent != "HandoffIdentity.swift" } ?? []
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertFalse(text.contains("HandoffGate("), "\(file.lastPathComponent) builds its own hand-off gate")
+        }
+    }
 }
