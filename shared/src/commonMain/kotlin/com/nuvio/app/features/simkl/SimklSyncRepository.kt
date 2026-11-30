@@ -595,14 +595,21 @@ object SimklSyncRepository : TrackingProfileStore {
 
     /**
      * W4 C3 (10.16.3, check/effect row 24): [profileId]'s published snapshot while the gate is live
-     * on it, else an empty one (what `pull` already returns for another profile).
+     * on it AND the pull's original [stamp] still commits (fix round 1, review B5: the slot alone
+     * let a pull started under account A return account B's same-slot projection after an account
+     * transition, or one from a later epoch), else an empty one (what `pull` already returns for
+     * another profile). Both checks and the read are in one live-view hold.
      */
-    internal fun snapshotIfLive(profileId: Int): SimklSyncSnapshot = IdentityGate.withLiveView { view ->
-        synchronized(stateLock) {
-            if (view.slot == profileId && loadedProfileId == profileId && _state.value.hasLoaded) {
-                _state.value.snapshot
-            } else {
-                SimklSyncSnapshot()
+    internal fun snapshotIfLive(stamp: WorkStamp?, profileId: Int): SimklSyncSnapshot {
+        if (stamp == null) return SimklSyncSnapshot()
+        return IdentityGate.withLiveView { view ->
+            val live = view.slot == profileId && view.commits(stamp)
+            synchronized(stateLock) {
+                if (live && loadedProfileId == profileId && _state.value.hasLoaded) {
+                    _state.value.snapshot
+                } else {
+                    SimklSyncSnapshot()
+                }
             }
         }
     }

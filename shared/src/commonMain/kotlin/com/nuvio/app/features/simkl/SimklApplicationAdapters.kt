@@ -176,7 +176,7 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
             stamp = stamp,
         )
         SimklTestHooks.pause(SimklTestHooks.BEFORE_PULL_READ)
-        val snapshot = SimklSyncRepository.snapshotIfLive(profileId)
+        val snapshot = SimklSyncRepository.snapshotIfLive(stamp, profileId)
         val projection = snapshot.toSimklWatchedProjection()
         SimklWatchDiagnostics.logProjection(
             stage = "items-pull",
@@ -196,7 +196,7 @@ object SimklWatchedSyncAdapter : TrackingWatchedProvider {
             stamp = stamp,
         )
         SimklTestHooks.pause(SimklTestHooks.BEFORE_PULL_READ)
-        val snapshot = SimklSyncRepository.snapshotIfLive(profileId)
+        val snapshot = SimklSyncRepository.snapshotIfLive(stamp, profileId)
         return snapshot.animeAlternateWatchedKeys() + snapshot.movieAlternateWatchedKeys()
     }
 
