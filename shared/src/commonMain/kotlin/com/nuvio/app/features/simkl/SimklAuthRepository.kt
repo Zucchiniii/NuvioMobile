@@ -653,7 +653,10 @@ object SimklAuthRepository : TrackingAuthProvider {
         readSnapshot: (() -> SimklSnapshotRead<S>)?,
     ): SimklCaptured<S>? {
         if (stamp == null) {
-            logOnce("$site|noStamp") { "[Simkl] $site refused reason=noStamp" }
+            // Fix round 3 (review r3 finding 2): silent for a profile with no credential and no flow.
+            if (mayHaveCredentialOrFlow(requested ?: ProfileRepository.activeProfileId)) {
+                logOnce("$site|noStamp") { "[Simkl] $site refused reason=noStamp" }
+            }
             return null
         }
         // Simkl simply not connected (row 2, NoCredential) is the normal state of a disconnected
@@ -664,7 +667,11 @@ object SimklAuthRepository : TrackingAuthProvider {
                 captureLocked(scope.stamp, requested, site, readSnapshot) { noCredential = true }
             }.valueOrNull()
         }.committedOrNull()
-        if (captured == null && !noCredential) logOnce("$site|refused") { "[Simkl] $site capture refused profile=${stamp.token.scope.slot}" }
+        // Fix round 3 (review r3 finding 2): a refusal before the token row (a stale stamp in a window)
+        // is silent for a profile with no credential and no flow; checked with no lock held.
+        if (captured == null && !noCredential && mayHaveCredentialOrFlow(stamp.token.scope.slot)) {
+            logOnce("$site|refused") { "[Simkl] $site capture refused profile=${stamp.token.scope.slot}" }
+        }
         return captured
     }
 

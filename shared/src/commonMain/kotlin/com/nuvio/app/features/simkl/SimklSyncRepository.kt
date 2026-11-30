@@ -575,7 +575,9 @@ object SimklSyncRepository : TrackingProfileStore {
             SimklTestHooks.pause(SimklTestHooks.AFTER_LOADER_PUBLICATION)
             if (published) {
                 SimklWatchDiagnostics.logSnapshot(stage = "cache-load", snapshot = snapshot)
-            } else if (logRefused) {
+            } else if (logRefused && SimklAuthRepository.mayHaveCredentialOrFlow(profileId)) {
+                // Fix round 3 (review r3 finding 2): routine for a profile with no credential and no
+                // flow, so silent there; checked here, with no commit, save or state lock held.
                 log.i { "[Simkl] snapshot load refused profile=$profileId" }
             }
         } finally {
