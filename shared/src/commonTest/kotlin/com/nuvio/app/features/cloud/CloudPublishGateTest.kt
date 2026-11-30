@@ -3,6 +3,7 @@ package com.nuvio.app.features.cloud
 import com.nuvio.app.core.identity.AccountKey
 import com.nuvio.app.core.identity.BarrierState
 import com.nuvio.app.core.identity.IdentityEpoch
+import com.nuvio.app.core.identity.IdentityImmediate
 import com.nuvio.app.core.identity.IdentityRuntime
 import com.nuvio.app.core.identity.IdentityScope
 import com.nuvio.app.core.identity.eventually
@@ -14,6 +15,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.runTest
@@ -94,7 +96,7 @@ private class FakeBackend : CloudLibraryRepository.Backend {
 
 class CloudPublishGateTest {
     private val settings = FakeSettings()
-    private val backend = FakeBackend()
+    private var backend = FakeBackend()
     private val lines = MutableStateFlow<List<String>>(emptyList())
 
     @BeforeTest fun setUp() {
@@ -119,6 +121,24 @@ class CloudPublishGateTest {
     }
 
     private fun state() = CloudLibraryRepository.uiState.value
+
+    /**
+     * For a test that counts the fetches of a first load. The auto-load observer lives for the whole
+     * process (resetForTest() does not stop it, nor wait for the refresh jobs it cancels), and the
+     * identity reset reuses the initial epoch. So, with the gate open, the observer and a direct
+     * ensureLoaded() can both pass the "not loaded, not refreshing" check before either claims the
+     * marker (two fetches, accepted as-is in the app), and a job or observer pass of an earlier test
+     * can still reach this test's fake. This closes the gate (every earlier token is refused, and
+     * stale once it reopens), waits for the earlier jobs to end, then installs a fresh fake. The
+     * caller asks while the gate is closed (wanted, refused at the start) and reopens it: the load
+     * is served by the observer alone, one sequential collector, so it starts exactly once.
+     */
+    private suspend fun closeTheGateAndQuiesce() {
+        IdentityImmediate.serialChanging()
+        eventually { CloudLibraryRepository.scope.coroutineContext[Job]?.children?.none() ?: true }
+        backend = FakeBackend()
+        CloudLibraryRepository.backend = backend
+    }
     private fun lineCount(text: String) = lines.value.count { text in it }
 
     @Test
@@ -428,8 +448,10 @@ class CloudPublishGateTest {
 
     @Test
     fun r4_abandonedInitialRefreshLoadsWhenTheGateReopens() = real {
+        closeTheGateAndQuiesce()
         backend.perCall += CompletableDeferred() // the initial refresh never answers
         CloudLibraryRepository.ensureLoaded()
+        IdentityImmediate.chainEnded() // one initial start, by the observer
         eventually { backend.started.value == 1 }
         com.nuvio.app.core.identity.IdentityImmediate.serialChanging() // same account, new session: the gate closes
         IdentityRuntime.authSerial = { 2 }
@@ -465,8 +487,10 @@ class CloudPublishGateTest {
 
     @Test
     fun r4_theGateClosingBetweenAnOpenEmissionAndTheCaptureIsPickedUpLater() = real {
+        closeTheGateAndQuiesce()
         backend.perCall += CompletableDeferred()
         CloudLibraryRepository.ensureLoaded()
+        IdentityImmediate.chainEnded() // one initial start, by the observer
         eventually { backend.started.value == 1 }
         var closedOnce = false
         CloudLibraryRepository.beforeAutoCaptureForTest = {
@@ -507,8 +531,10 @@ class CloudPublishGateTest {
 
     @Test
     fun r4_clearRacingTheObserverLoadsNothing() = real {
+        closeTheGateAndQuiesce()
         backend.perCall += CompletableDeferred()
         CloudLibraryRepository.ensureLoaded()
+        IdentityImmediate.chainEnded() // one initial start, by the observer
         eventually { backend.started.value == 1 }
         CloudLibraryRepository.beforeAutoCaptureForTest = { CloudLibraryRepository.clear() }
         CloudLibraryRepository.cancelJobsForTest()
@@ -519,8 +545,10 @@ class CloudPublishGateTest {
 
     @Test
     fun r4_aFailingFetchPublishesBasesFailureStateAndNoStorm() = real {
+        closeTheGateAndQuiesce()
         backend.throwAll = true
-        CloudLibraryRepository.ensureLoaded()
+        CloudLibraryRepository.ensureLoaded() // wanted; refused at the start while the gate is closed
+        IdentityImmediate.chainEnded() // the observer alone serves it: one start
         eventually { state().isLoaded }
         delay(300)
         assertEquals(1, backend.started.value, "a failure is published, not retried")
