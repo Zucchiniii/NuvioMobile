@@ -177,8 +177,9 @@ enum EngineRetry {
 }
 
 /// The stream picker's hand-off actions, built once per body from the view's state. The view's
-/// test-stream button and engine-retry button call `pressTestStream` and `scheduleEngineRetry`,
-/// and every built-in presentation request goes through `open` (the picker's `openPlayer`).
+/// test-stream button and engine-retry button call only `pressTestStream` and `pressEngineRetry`,
+/// and every built-in presentation request goes through `open` (the picker's `openPlayer`);
+/// `StreamPickerHandoffShapeTests` holds the view to that.
 @MainActor
 struct PickerHandoff {
     var gate: HandoffGate
@@ -221,6 +222,35 @@ struct PickerHandoff {
                              onAdmit: @escaping @MainActor () -> Void) {
         EngineRetry.schedule(retry, after: after, ticketAccepts: ticketAccepts,
                              open: { self.open($0, site: "engine retry", onAdmit: onAdmit) })
+    }
+
+    /// The engine-retry alert button's whole action (W5 review r1 #2): the alert goes, the list
+    /// ticket is taken at the press, the viewer's action is recorded, then the delayed, gated retry.
+    /// `onAdmit` runs only if the retry is admitted.
+    func pressEngineRetry(_ retry: PlaybackContext,
+                          dismissAlert: () -> Void,
+                          takeTicket: () -> @MainActor () -> Bool,
+                          viewerActed: (String) -> Void,
+                          onAdmit: @escaping @MainActor () -> Void) {
+        dismissAlert()
+        let ticketAccepts = takeTicket()
+        viewerActed("engine retry")
+        scheduleEngineRetry(retry, ticketAccepts: ticketAccepts, onAdmit: onAdmit)
+    }
+
+    /// The external player's intent could not be built: the same source plays in NuvioTV. The toast
+    /// and the Still Watching reset are effects of the admission (W5 review r1 #1), so a refused
+    /// fallback leaves neither behind.
+    @discardableResult
+    func openExternalFallback(_ ctx: PlaybackContext, announce: (String) -> Void) -> Bool {
+        open(ctx, site: "external fallback") {
+            announce(Self.externalFallbackMessage)
+            NextEpisodeEngine.consecutiveAutoPlays = 0
+        }
+    }
+
+    static var externalFallbackMessage: String {
+        String(localized: "Couldn\u{2019}t open the external player \u{2014} playing in NuvioTV.")
     }
 }
 
