@@ -187,6 +187,10 @@ struct PlaybackContext: Identifiable {
     /// stream, Library, smoke tests). An action that plays this source again later (an engine retry
     /// from the failure alert) is checked against it. Not part of `id`.
     var requestStamp: StreamRequestStamp<IdentityToken?>? = nil
+    /// Scope identity W5 (spec 11.3): the identity token at the press, for a hand-off with no stamp
+    /// (the test stream, a Cloud file, an unstamped direct pick). A stored property, so the copies a
+    /// retry makes (`engineRetry`, `returnAlert`) carry it. Not part of `id`.
+    var pressToken: IdentityToken? = nil
 
     /// What the progress writers store as `lastSourceUrl`: the playing URL, or nil for a
     /// session-only link (`sessionOnlySourceUrl`).
@@ -479,6 +483,20 @@ enum PlaybackFailoverPolicy {
                 && a.retry.forcedEngine == b.retry.forcedEngine && a.retry.launchSource == b.retry.launchSource
                 && a.offersNextSource == b.offersNextSource
         }
+    }
+
+    /// The manual alert's "Try with mpv" / "Try Native Player": the same context (a copy, so its
+    /// stamp and press token travel with it) on the other engine, from where it failed, as the next
+    /// manual attempt. nil when the other engine cannot take the stream.
+    static func engineRetry(for ctx: PlaybackContext, failure: PlaybackFailure) -> (PlaybackContext, PlaybackEngine)? {
+        guard failure.otherEngineEligible else { return nil }
+        let engine: PlaybackEngine = failure.engine == .mpv ? .native : .mpv
+        var retry = ctx
+        retry.forcedEngine = engine
+        retry.resumeAtSec = failure.positionSec
+        retry.attempt = ctx.attempt + 1
+        retry.launchSource = .manual
+        return (retry, engine)
     }
 
     /// nil when the failure is not a return failure (the normal routing applies). The retry is
