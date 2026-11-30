@@ -1,6 +1,7 @@
 package com.nuvio.app.features.simkl
 
 import co.touchlab.kermit.Logger
+import com.nuvio.app.core.identity.IdentityGate
 import com.nuvio.app.features.addons.RawHttpResponse
 import com.nuvio.app.features.addons.httpRequestRaw
 import kotlinx.coroutines.CancellationException
@@ -62,6 +63,25 @@ internal fun interface SimklHttpEngine {
     ): RawHttpResponse
 }
 
+/**
+ * W4 C3 (10.16.3, Send): a failed pre-send check. Distinct from [SimklApiException] (which is final)
+ * so the attempt's transport catch can never retry or sleep on it; [SimklApiClient] maps it back to
+ * a [SimklApiException] carrying [code] before that catch.
+ */
+internal class SimklPreSendAbort(val code: String, val reason: SimklStaleReason) : Exception("Simkl request aborted: $code")
+
+/**
+ * Base mode (`IdentityGate.barrierMode` false), and every unauthenticated request in both modes,
+ * run today's body: the token is [accessToken], read once per request inside the request mutex,
+ * and a 401 calls [onUnauthorized].
+ *
+ * W4 C3 (10.16.3, Send), barrier mode, authenticated requests: the header carries the token of the
+ * [SimklCredential] the request was given (one per operation; [captureCredential] begins one at the
+ * request when the caller passed none, and without one the request is not sent,
+ * `credential_missing`); each attempt runs the rate wait, then [preSendCheck], then the engine call,
+ * with no suspension between the check and the call; a 401 calls [onCredentialUnauthorized] with
+ * that credential.
+ */
 internal class SimklApiClient(
     private val engine: SimklHttpEngine,
     private val accessToken: () -> String?,
@@ -69,13 +89,18 @@ internal class SimklApiClient(
     private val nowEpochMs: () -> Long = SimklPlatformClock::nowEpochMs,
     private val sleep: suspend (Long) -> Unit = { delayMs -> delay(delayMs) },
     private val retryJitterMs: () -> Long = { Random.nextLong(RETRY_JITTER_BOUND_MS + 1L) },
+    private val captureCredential: () -> SimklCredential? = { null },
+    private val preSendCheck: (SimklCredential) -> SimklPreSend = { SimklPreSend.Send },
+    private val onCredentialUnauthorized: (SimklCredential) -> Unit = {},
 ) {
     private val requestMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
     private var nextGetAtEpochMs = 0L
     private var nextPostAtEpochMs = 0L
 
-    suspend fun execute(request: SimklApiRequest): SimklApiResponse = requestMutex.withLock {
+    suspend fun execute(request: SimklApiRequest, credential: SimklCredential? = null): SimklApiResponse {
+        if (IdentityGate.barrierMode && request.requiresAuthentication) return executeBound(request, credential)
+        return requestMutex.withLock {
         val token = if (request.requiresAuthentication) {
             accessToken()?.takeIf(String::isNotBlank)
                 ?: throw SimklApiException(
@@ -147,6 +172,118 @@ internal class SimklApiClient(
                 }
                 SimklResponseAction.REAUTHENTICATE -> {
                     if (request.requiresAuthentication) onUnauthorized()
+                    throw response.toApiException(json)
+                }
+                SimklResponseAction.FAIL -> throw response.toApiException(json)
+                SimklResponseAction.RETRY -> {
+                    if (attempt == maxAttempts - 1) throw response.toApiException(json)
+                    sleep(
+                        retryDelayMs(
+                            attempt = attempt,
+                            retryAfterHeader = response.headers.headerValue("retry-after"),
+                            jitterMs = retryJitterMs(),
+                        ),
+                    )
+                }
+            }
+        }
+
+        error("Simkl request loop completed without a response")
+        }
+    }
+
+    /**
+     * W4 C3 barrier body for an authenticated request (10.16.3, Send). Today's retry, rate-limit and
+     * response handling, with three differences: the header is [supplied]'s token (or the one
+     * [captureCredential] begins here, once per request, as today's token read); the pre-send check
+     * runs after each rate wait and immediately before the engine call, and its abort is mapped to
+     * [SimklApiException] before the transport catch (never retried, never slept on); a 401 hands
+     * the request's credential to [onCredentialUnauthorized].
+     */
+    private suspend fun executeBound(request: SimklApiRequest, supplied: SimklCredential?): SimklApiResponse = requestMutex.withLock {
+        val credential = supplied ?: captureCredential()
+            ?: throw SimklApiException(
+                status = null,
+                errorCode = SIMKL_CREDENTIAL_MISSING,
+                message = "Simkl authentication is required",
+            )
+
+        val maxAttempts = when (request.retryPolicy) {
+            SimklRetryPolicy.TRANSIENT_FAILURES,
+            SimklRetryPolicy.SYNC_WRITE,
+            -> MAX_ATTEMPTS
+            SimklRetryPolicy.NEVER -> 1
+        }
+        var syncWriteLockRetried = false
+        for (attempt in 0 until maxAttempts) {
+            val response = try {
+                awaitRateLimit(request.method)
+                // No suspension between the check and the engine call (best-effort, P11b).
+                when (val check = preSendCheck(credential)) {
+                    SimklPreSend.Send -> Unit
+                    is SimklPreSend.Abort -> throw SimklPreSendAbort(check.code, check.reason)
+                }
+                SimklTestHooks.pause(SimklTestHooks.AFTER_PRE_SEND)
+                try {
+                    engine.execute(
+                        method = request.method.name,
+                        url = buildSimklApiUrl(request.path, request.query),
+                        headers = simklRequestHeaders(
+                            accessToken = credential.accessToken,
+                            contentTypeJson = request.method == SimklHttpMethod.POST,
+                        ),
+                        body = request.body,
+                    )
+                } finally {
+                    recordRateLimitCompletion(request.method)
+                }
+            } catch (abort: SimklPreSendAbort) {
+                throw SimklApiException(
+                    status = null,
+                    errorCode = abort.code,
+                    message = "Simkl request aborted",
+                    cause = abort,
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                if (attempt == maxAttempts - 1) {
+                    throw SimklApiException(
+                        status = null,
+                        errorCode = "transport_failure",
+                        message = "Simkl request failed",
+                        cause = error,
+                    )
+                }
+                sleep(retryDelayMs(attempt, retryAfterHeader = null, retryJitterMs()))
+                continue
+            }
+
+            logSyncReadResponse(
+                request = request,
+                response = response,
+                attempt = attempt + 1,
+            )
+
+            if (
+                request.retryPolicy == SimklRetryPolicy.SYNC_WRITE &&
+                response.status == 400 &&
+                !syncWriteLockRetried &&
+                response.errorCode(json) == "rate_limit" &&
+                attempt < maxAttempts - 1
+            ) {
+                syncWriteLockRetried = true
+                sleep(SYNC_WRITE_LOCK_RETRY_DELAY_MS)
+                continue
+            }
+
+            when (classifySimklResponse(response.status, request.scrobbleStopConflictIsSuccess)) {
+                SimklResponseAction.SUCCESS -> return@withLock response.toApiResponse()
+                SimklResponseAction.SOFT_SUCCESS -> {
+                    return@withLock response.toApiResponse(isSoftSuccess = true)
+                }
+                SimklResponseAction.REAUTHENTICATE -> {
+                    onCredentialUnauthorized(credential)
                     throw response.toApiException(json)
                 }
                 SimklResponseAction.FAIL -> throw response.toApiException(json)
@@ -257,6 +394,9 @@ internal object SimklApi {
             },
             accessToken = SimklAuthRepository::authorizedAccessToken,
             onUnauthorized = SimklAuthRepository::onUnauthorizedResponse,
+            captureCredential = SimklAuthRepository::captureForRequest,
+            preSendCheck = SimklAuthRepository::preSendCheck,
+            onCredentialUnauthorized = SimklAuthRepository::onCredentialUnauthorized,
         )
     }
 }

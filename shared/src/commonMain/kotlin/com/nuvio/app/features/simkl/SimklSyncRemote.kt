@@ -32,6 +32,8 @@ internal interface SimklSyncRemote {
 
 internal class SimklApiSyncRemote(
     private val client: SimklApiClient = SimklApi.client,
+    /** W4 C3 (10.16.3): the operation's credential, sent on every request of this remote; null = today's token read. */
+    private val credential: SimklCredential? = null,
 ) : SimklSyncRemote {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -44,6 +46,7 @@ internal class SimklApiSyncRemote(
                 method = SimklHttpMethod.GET,
                 path = "/sync/activities",
             ),
+            credential,
         ).body.decode()
 
     override suspend fun fetchAllItems(request: SimklAllItemsRequest): SimklAllItemsResponse {
@@ -75,6 +78,7 @@ internal class SimklApiSyncRemote(
                 path = path,
                 query = query,
             ),
+            credential,
         ).body.decodeAllItems()
     }
 
@@ -84,6 +88,7 @@ internal class SimklApiSyncRemote(
                 method = SimklHttpMethod.GET,
                 path = "/sync/playback",
             ),
+            credential,
         ).body.decode()
 
     private inline fun <reified T> String.decode(): T = json.decodeFromString(this)

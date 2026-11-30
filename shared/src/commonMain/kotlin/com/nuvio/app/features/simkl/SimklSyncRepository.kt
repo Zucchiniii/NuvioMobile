@@ -364,6 +364,23 @@ object SimklSyncRepository : TrackingProfileStore {
     }
 
     /**
+     * W4 C3 (10.16.3, generation table): [clearLocalState] with an explicit destination, for the
+     * barrier-mode 401, expiry and disconnect clears: the same bump, claim reset and state reset,
+     * with "" written to [profileId]'s file, never the live slot's. Called under the auth lock
+     * (lock order auth → save → state).
+     */
+    internal fun clearLocalStateFor(profileId: Int) {
+        synchronized(saveLock) {
+            synchronized(stateLock) {
+                profileGeneration.incrementAndGet()
+                loadedProfileId = null
+                _state.value = SimklSyncUiState()
+            }
+            SimklSyncStorage.savePayload(profileId, "")
+        }
+    }
+
+    /**
      * Bumps the projection version to force downstream collectors (CW, library, watched badges)
      * to recompute their projections without re-fetching from the network.
      * Call this when a setting that affects projection output changes (e.g. anime ID preference).

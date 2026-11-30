@@ -2,6 +2,10 @@ package com.nuvio.app.features.simkl
 
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
+import com.nuvio.app.core.identity.CommitKind
+import com.nuvio.app.core.identity.CommitResult
+import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.addons.httpRequestRaw
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.tracking.TrackingAuthProvider
@@ -11,6 +15,8 @@ import com.nuvio.app.features.tracking.TrackingProviderId
 import com.nuvio.app.features.tracking.TrackingProviderRegistry
 import com.nuvio.app.features.tracking.TrackingRefreshIntent
 import io.ktor.http.encodeURLParameter
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,14 +46,22 @@ import kotlinx.serialization.json.Json
  * `cancelDeviceFlowInternal` shape, same per-profile credential isolation, same
  * `runCatching { … }.onFailure { if (it is CancellationException) throw it; … }` idiom.
  *
- * Threading note (inherited from Trakt and from upstream Simkl): the mutable auth fields are not
- * guarded by a lock. `authorizedAccessToken` / `onUnauthorizedResponse` are non-suspend because
- * `SimklApiClient` takes them as plain function references, and they are only ever reached from the
- * sync spine's single serialized request path.
+ * Threading note (inherited from Trakt and from upstream Simkl): in base mode the mutable auth
+ * fields are not guarded by a lock. `authorizedAccessToken` / `onUnauthorizedResponse` are
+ * non-suspend because `SimklApiClient` takes them as plain function references, and they are only
+ * ever reached from the sync spine's single serialized request path.
+ *
+ * W4 C3 (docs/batch-scope-identity-spec.md, 10.16.3), tvOS barrier mode (`IdentityGate.barrierMode`):
+ * the auth state, the UI state and the credential generation are read and written only under
+ * [authLock], and written only inside one publication step ([admitted]: the commit lock, then
+ * [authLock], deciding with `simklPublication`). Lock order: commit → [authLock] →
+ * `SimklSyncRepository.saveLock` → `stateLock` → storage. Requests carry a captured
+ * [SimklCredential]; a 401, an expiry and a disconnect touch only that credential's profile and
+ * generation. Every changed entry branches at its top; the base bodies are today's.
  */
 object SimklAuthRepository : TrackingAuthProvider {
     private const val PIN_PATH = "/oauth/pin"
-    private const val TOKEN_EXPIRY_SKEW_MS = 60_000L
+    private const val TOKEN_EXPIRY_SKEW_MS = SIMKL_TOKEN_EXPIRY_SKEW_MS
 
     private val log = Logger.withTag("SimklAuth")
     private val json = Json {
@@ -104,6 +118,10 @@ object SimklAuthRepository : TrackingAuthProvider {
     }
 
     override fun ensureLoaded(profileId: Int) {
+        if (IdentityGate.barrierMode) {
+            ensureLoadedBarrier(profileId)
+            return
+        }
         if (hasLoaded && currentProfileId == profileId) return
         loadFromDisk(profileId)
     }
@@ -113,10 +131,18 @@ object SimklAuthRepository : TrackingAuthProvider {
     }
 
     fun onProfileChanged(profileId: Int) {
+        if (IdentityGate.barrierMode) {
+            onProfileChangedBarrier(profileId)
+            return
+        }
         loadFromDisk(profileId)
     }
 
     override fun clearLocalState() {
+        if (IdentityGate.barrierMode) {
+            clearLocalStateBarrier()
+            return
+        }
         cancelDeviceFlowInternal()
         hasLoaded = false
         currentProfileId = 1
@@ -130,6 +156,7 @@ object SimklAuthRepository : TrackingAuthProvider {
     }
 
     fun snapshot(profileId: Int = ProfileRepository.activeProfileId): SimklAuthUiState {
+        if (IdentityGate.barrierMode) return snapshotBarrier(profileId)
         ensureLoaded(profileId)
         return _uiState.value
     }
@@ -376,6 +403,10 @@ object SimklAuthRepository : TrackingAuthProvider {
      * so disconnecting is purely local — unlike Trakt's, this needs no coroutine.
      */
     fun onDisconnectRequested(profileId: Int = ProfileRepository.activeProfileId) {
+        if (IdentityGate.barrierMode) {
+            onDisconnectRequestedBarrier(profileId)
+            return
+        }
         ensureLoaded(profileId)
         cancelDeviceFlowInternal()
         authState = SimklAuthState()
@@ -389,6 +420,7 @@ object SimklAuthRepository : TrackingAuthProvider {
     }
 
     suspend fun refreshUserSettings(profileId: Int = ProfileRepository.activeProfileId): String? {
+        if (IdentityGate.barrierMode) return refreshUserSettingsBarrier(profileId)
         ensureLoaded(profileId)
         authorizedAccessToken() ?: return null
         return if (fetchAndStoreUserSettings(profileId)) authState.username else null
@@ -398,7 +430,11 @@ object SimklAuthRepository : TrackingAuthProvider {
      * Called by the sync spine with the `activities` settings watermark, so `/users/settings` is
      * only re-read when Simkl says the account actually changed.
      */
-    internal suspend fun synchronizeUserSettings(activityWatermark: String?) {
+    internal suspend fun synchronizeUserSettings(activityWatermark: String?, op: SimklAuthOperation? = null) {
+        if (IdentityGate.barrierMode) {
+            synchronizeUserSettingsBarrier(activityWatermark, op)
+            return
+        }
         authorizedAccessToken() ?: return
         val profileId = currentProfileId
         when (simklSettingsRefreshAction(authState, activityWatermark)) {
@@ -419,6 +455,11 @@ object SimklAuthRepository : TrackingAuthProvider {
         profileId: Int = currentProfileId,
         activityWatermark: String? = null,
     ): Boolean {
+        if (IdentityGate.barrierMode) {
+            // W4 C3 (10.16.3): a null operation at an inner function begins one here.
+            val op = beginAuthOperation(IdentityGate.stamp(), requested = null, site = "simklSettingsFetch") ?: return false
+            return fetchAndStoreUserSettings(op, activityWatermark) != null
+        }
         val requestedGeneration = profileGeneration
         val response = try {
             SimklApi.client.execute(
@@ -449,6 +490,383 @@ object SimklAuthRepository : TrackingAuthProvider {
         persist(profileId)
         publish()
         return true
+    }
+
+    // ---------------------------------------------------------------------
+    // W4 C3: barrier mode (docs/batch-scope-identity-spec.md, 10.16.3)
+    // ---------------------------------------------------------------------
+
+    private const val EXPIRED_MESSAGE = "Your Simkl authorization expired. Connect Simkl again."
+    private const val REJECTED_MESSAGE = "Simkl rejected the saved authorization. Connect Simkl again."
+
+    /**
+     * Barrier mode: guards [hasLoaded], [currentProfileId], [authState], the device-flow fields,
+     * [credentialGeneration] and every [publish]. Taken only inside the commit lock or alone (the
+     * account wipe); nothing under it takes the commit lock or suspends.
+     */
+    private val authLock = SynchronizedObject()
+
+    /**
+     * Barrier mode: moves by one under [authLock] at every credential change (10.16.3 generation
+     * table): profile load, 401 clear, expiry clear, disconnect, account wipe (and, with the device
+     * flow, install). A captured [SimklCredential] is current only while it is unchanged.
+     */
+    private var credentialGeneration: Long = 0L
+
+    /** "<site>|<reason>|<credential generation>" already logged. Under [authLock]. */
+    private val loggedOnce = mutableSetOf<String>()
+
+    private fun logOnceLocked(key: String, message: () -> String) {
+        if (loggedOnce.add("$key|$credentialGeneration")) log.i { message() }
+    }
+
+    private fun logOnce(key: String, message: () -> String) {
+        synchronized(authLock) { logOnceLocked(key, message) }
+    }
+
+    /**
+     * The publication step (10.16.3): [effect] runs under the commit lock and [authLock] iff
+     * `simklPublication` applies for [effectProfile] against the gate's live slot (and, for a flow
+     * effect, the flow's generations and original stamp). [effect] must not suspend, take the commit
+     * lock or call [admitted]; it calls only `*Locked` helpers, [persist] and [publish]. Never call
+     * this while holding [authLock] or a sync lock.
+     */
+    private fun <T> admitted(effectProfile: Int, flow: SimklFlowCheck, site: String, effect: () -> T): SimklAdmitted<T> =
+        IdentityGate.withLiveView { view ->
+            synchronized(authLock) {
+                val current = SimklFlowGen(flow = deviceFlowGeneration, profile = profileGeneration)
+                when (val decision = simklPublication(effectProfile, view.slot, flow.against(current, view::commits))) {
+                    SimklPublication.Apply -> SimklAdmitted.Applied(effect())
+                    is SimklPublication.Drop -> {
+                        logOnceLocked("$site|${decision.reason}") {
+                            "[Simkl] $site dropped profile=$effectProfile reason=${decision.reason}"
+                        }
+                        SimklAdmitted.Dropped(decision.reason)
+                    }
+                }
+            }
+        }
+
+    private fun <T> CommitResult<T>.committedOrNull(): T? = (this as? CommitResult.Committed)?.value
+
+    /** The loaded profile as the capture and credential checks see it. Under [authLock]. */
+    private fun loadedProfileLocked(): Int? = if (hasLoaded) currentProfileId else null
+
+    /** Whether [credential] is still the loaded one (profile, generation, token). Under [authLock]. */
+    private fun credentialCurrentLocked(credential: SimklCredential): Boolean =
+        simklCredentialCurrent(credential, loadedProfileLocked(), credentialGeneration, authState.accessToken)
+
+    /**
+     * Runs [block] under [authLock] with whether [credential] is current (10.16.3,
+     * `withCurrentCredential`). A read: no write. Called inside a bound section (commit → [authLock]);
+     * [block] may take `SimklSyncRepository.stateLock` and nothing else.
+     */
+    internal fun <T> withCurrentCredential(credential: SimklCredential, block: (Boolean) -> T): T =
+        synchronized(authLock) { block(credentialCurrentLocked(credential)) }
+
+    /** today's `loadFromDisk`, plus the credential-generation bump. Inside a publication step. */
+    private fun loadLocked(profileId: Int) {
+        loadFromDisk(profileId)
+        credentialGeneration += 1L
+    }
+
+    /** today's `invalidateCredentials` with an explicit destination and the bump. Inside a publication step. */
+    private fun invalidateLocked(profileId: Int, message: String) {
+        cancelDeviceFlowInternal()
+        authState = SimklAuthState()
+        credentialGeneration += 1L
+        persist(profileId)
+        SimklSyncRepository.clearLocalStateFor(profileId)
+        publish(isLoading = false, statusMessage = null, errorMessage = message)
+    }
+
+    // --- Capture -----------------------------------------------------------
+
+    /**
+     * The capture section (10.16.3, Capture): `commitBound(stamp, RemoteSend)`, then the publication
+     * step for the stamp's slot, then [captureLocked]. [readSnapshot] (snapshot operations only) runs
+     * inside that step under [authLock] and must take only `SimklSyncRepository.stateLock`: it
+     * returns the snapshot rows' inputs and, read in the same `stateLock` hold, the operation's input
+     * ([SimklSnapshotRead.value]). Null on any outcome but `Capture` (logged once per site and reason).
+     */
+    internal fun <S> beginCapture(
+        stamp: WorkStamp?,
+        requested: Int?,
+        site: String,
+        readSnapshot: (() -> SimklSnapshotRead<S>)?,
+    ): SimklCaptured<S>? {
+        if (stamp == null) {
+            logOnce("$site|noStamp") { "[Simkl] $site refused reason=noStamp" }
+            return null
+        }
+        val captured = IdentityGate.commitBound(stamp, CommitKind.RemoteSend, site) { scope ->
+            admitted(scope.stamp.token.scope.slot, SimklFlowCheck.NoFlow, site) {
+                captureLocked(scope.stamp, requested, site, readSnapshot)
+            }.valueOrNull()
+        }.committedOrNull()
+        if (captured == null) logOnce("$site|refused") { "[Simkl] $site capture refused profile=${stamp.token.scope.slot}" }
+        return captured
+    }
+
+    /** [beginCapture] for the settings fetch and store and the watermark (no snapshot rows). */
+    internal fun beginAuthOperation(stamp: WorkStamp?, requested: Int?, site: String): SimklAuthOperation? =
+        beginCapture<Unit>(stamp, requested, site, readSnapshot = null)?.let { SimklAuthOperation(it.credential) }
+
+    /**
+     * `simklCapture` applied inside the publication step: row 0 refuses another requested profile;
+     * row 1 loads the stamp's slot here and decides once more; an expired token is cleared in this
+     * same step (F10). Under the commit lock and [authLock].
+     */
+    private fun <S> captureLocked(
+        stamp: WorkStamp,
+        requested: Int?,
+        site: String,
+        readSnapshot: (() -> SimklSnapshotRead<S>)?,
+    ): SimklCaptured<S>? {
+        val slot = stamp.token.scope.slot
+        var afterLoad = false
+        while (true) {
+            val read = readSnapshot?.invoke()
+            val outcome = simklCapture(
+                SimklCaptureInput(
+                    requested = requested,
+                    stampSlot = slot,
+                    loadedProfile = loadedProfileLocked(),
+                    token = authState.accessToken,
+                    expiresAtMs = authState.tokenExpiresAtEpochMs,
+                    nowMs = SimklPlatformClock.nowEpochMs(),
+                    snapshot = read?.side,
+                    afterLoad = afterLoad,
+                    expirySkewMs = TOKEN_EXPIRY_SKEW_MS,
+                ),
+            )
+            when (outcome) {
+                SimklCaptureOutcome.LoadThenDecide -> {
+                    loadLocked(slot)
+                    afterLoad = true
+                }
+
+                SimklCaptureOutcome.ExpiredClear -> {
+                    SimklTestHooks.pause(SimklTestHooks.AFTER_EXPIRY_DECISION)
+                    invalidateLocked(slot, EXPIRED_MESSAGE)
+                    logOnceLocked("$site|expired") { "[Simkl] $site expired credential cleared profile=$slot" }
+                    return null
+                }
+
+                is SimklCaptureOutcome.Capture ->
+                    return SimklCaptured(SimklCredential(stamp, slot, credentialGeneration, outcome.accessToken), read?.value)
+
+                else -> {
+                    logOnceLocked("$site|$outcome") { "[Simkl] $site refused profile=$slot reason=$outcome" }
+                    return null
+                }
+            }
+        }
+    }
+
+    /**
+     * The client's capture for an authenticated request sent without an operation (10.16.3: a null
+     * operation at an inner function begins one there, `requested = null`).
+     */
+    internal fun captureForRequest(): SimklCredential? =
+        beginAuthOperation(IdentityGate.stamp(), requested = null, site = "simklRequest")?.credential
+
+    // --- Send and 401 --------------------------------------------------------
+
+    /**
+     * The pre-send check (10.16.3, Send): the stamp commits for a remote send and [credential] is
+     * still the loaded one. A read under [authLock]; no write.
+     */
+    internal fun preSendCheck(credential: SimklCredential): SimklPreSend {
+        var current = false
+        val committed = IdentityGate.commitBound(credential.stamp, CommitKind.RemoteSend, "simklPreSend") {
+            current = withCurrentCredential(credential) { it }
+        } is CommitResult.Committed
+        val decision = simklPreSend(simklProceed(identityCommits = committed, credentialCurrent = current))
+        if (decision is SimklPreSend.Abort) {
+            logOnce("simklPreSend|${decision.reason}") {
+                "[Simkl] request aborted profile=${credential.profileId} reason=${decision.reason}"
+            }
+        }
+        return decision
+    }
+
+    /**
+     * The 401 rule (10.16.3): invalidate only [credential]'s generation on its own profile, in one
+     * publication step; a stale credential or identity (decision BQ (a): a profile no longer active)
+     * is dropped and logged.
+     */
+    internal fun onCredentialUnauthorized(credential: SimklCredential) {
+        var action: SimklUnauthorizedAction = SimklUnauthorizedAction.Drop(SimklStaleReason.Identity)
+        IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "simklUnauthorized") {
+            admitted(credential.profileId, SimklFlowCheck.NoFlow, "simklUnauthorized") {
+                action = simklUnauthorized(simklProceed(identityCommits = true, credentialCurrent = credentialCurrentLocked(credential)))
+                if (action == SimklUnauthorizedAction.Invalidate) invalidateLocked(credential.profileId, REJECTED_MESSAGE)
+            }
+        }
+        val dropped = action
+        if (dropped is SimklUnauthorizedAction.Drop) {
+            logOnce("simklUnauthorized|${dropped.reason}") {
+                "[Simkl] unauthorized dropped profile=${credential.profileId} reason=${dropped.reason}"
+            }
+        }
+    }
+
+    // --- Loads (load table) ----------------------------------------------------
+
+    private fun ensureLoadedBarrier(profileId: Int) {
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_LOAD_STEP)
+        admitted(profileId, SimklFlowCheck.NoFlow, "simklLoad") {
+            SimklTestHooks.pause(SimklTestHooks.INSIDE_LOAD_STEP)
+            if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
+        }
+    }
+
+    private fun onProfileChangedBarrier(profileId: Int) {
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_LOAD_STEP)
+        admitted(profileId, SimklFlowCheck.NoFlow, "simklReload") {
+            SimklTestHooks.pause(SimklTestHooks.INSIDE_LOAD_STEP)
+            loadLocked(profileId)
+        }
+    }
+
+    /** The value is read inside the step that admitted it; a refusal returns the neutral default. */
+    private fun snapshotBarrier(profileId: Int): SimklAuthUiState =
+        admitted(profileId, SimklFlowCheck.NoFlow, "simklSnapshot") {
+            if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
+            SimklTestHooks.pause(SimklTestHooks.BEFORE_SNAPSHOT_RETURN)
+            _uiState.value
+        }.valueOrNull() ?: SimklAuthUiState()
+
+    /** The account wipe: unconditional, under [authLock] (10.16.3, the one write outside [admitted]). */
+    private fun clearLocalStateBarrier() {
+        synchronized(authLock) {
+            cancelDeviceFlowInternal()
+            hasLoaded = false
+            currentProfileId = 1
+            profileGeneration += 1L
+            credentialGeneration += 1L
+            authState = SimklAuthState()
+            publish(isLoading = false, statusMessage = null, errorMessage = null)
+        }
+    }
+
+    // --- Disconnect ---------------------------------------------------------
+
+    private fun onDisconnectRequestedBarrier(profileId: Int) {
+        val stamp = IdentityGate.stamp()
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        if (stamp == null || !simklEntryAdmits(requested = profileId, acting = stamp.token.scope.slot)) {
+            logOnce("simklDisconnect|entry") { "[Simkl] disconnect refused profile=$profileId reason=entry" }
+            return
+        }
+        val done = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklDisconnect") {
+            admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
+                if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
+                SimklTestHooks.pause(SimklTestHooks.BEFORE_DISCONNECT_CLEAR)
+                cancelDeviceFlowInternal()
+                authState = SimklAuthState()
+                credentialGeneration += 1L
+                persist(profileId)
+                SimklSyncRepository.clearLocalStateFor(profileId)
+                publish(
+                    isLoading = false,
+                    statusMessage = "Disconnected from Simkl",
+                    errorMessage = null,
+                )
+            }.valueOrNull()
+        }.committedOrNull()
+        if (done == null) logOnce("simklDisconnect|refused") { "[Simkl] disconnect refused profile=$profileId" }
+    }
+
+    // --- Settings (auth sinks) ------------------------------------------------
+
+    private suspend fun refreshUserSettingsBarrier(profileId: Int): String? {
+        val stamp = IdentityGate.stamp()
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        val op = beginAuthOperation(stamp, requested = profileId, site = "simklRefreshUserSettings") ?: return null
+        return fetchAndStoreUserSettings(op)?.username
+    }
+
+    /** The settings decision and watermark sink; a FETCH runs [fetchAndStoreUserSettings] after the step. */
+    private suspend fun synchronizeUserSettingsBarrier(activityWatermark: String?, op: SimklAuthOperation?) {
+        val authOp = op ?: beginAuthOperation(IdentityGate.stamp(), requested = null, site = "simklSettingsSync") ?: return
+        val credential = authOp.credential
+        val fetch = IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "simklSettingsWatermark") {
+            admitted(credential.profileId, SimklFlowCheck.NoFlow, "simklSettingsWatermark") {
+                val verdict = simklAuthSinkVerdict(simklProceed(identityCommits = true, credentialCurrent = credentialCurrentLocked(credential)))
+                if (verdict != SimklAuthSinkVerdict.Commit) {
+                    logOnceLocked("simklSettingsWatermark|$verdict") {
+                        "[Simkl] simklSettingsWatermark refused profile=${credential.profileId} reason=$verdict"
+                    }
+                    false
+                } else {
+                    when (simklSettingsRefreshAction(authState, activityWatermark)) {
+                        SimklSettingsRefreshAction.NONE -> false
+
+                        SimklSettingsRefreshAction.RECORD_WATERMARK -> {
+                            authState = authState.copy(settingsActivityWatermark = activityWatermark)
+                            persist(credential.profileId)
+                            false
+                        }
+
+                        SimklSettingsRefreshAction.FETCH -> true
+                    }
+                }
+            }.valueOrNull()
+        }.committedOrNull() ?: false
+        if (fetch) fetchAndStoreUserSettings(authOp, activityWatermark)
+    }
+
+    /**
+     * The settings fetch and store for [op] (10.16.3, auth sinks): the request carries [op]'s
+     * credential; the store is one publication step that commits only while that credential is
+     * current, and returns the username it wrote. Null when the request failed or the store was refused.
+     */
+    internal suspend fun fetchAndStoreUserSettings(op: SimklAuthOperation, activityWatermark: String? = null): SimklSettingsStored? {
+        val credential = op.credential
+        val response = try {
+            SimklApi.client.execute(
+                SimklApiRequest(
+                    method = SimklHttpMethod.POST,
+                    path = "/users/settings",
+                ),
+                credential,
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            log.w { "Failed to fetch Simkl user settings: ${error.message}" }
+            return null
+        }
+
+        val settings = runCatching { json.decodeFromString<SimklUserSettingsResponse>(response.body) }
+            .onFailure { error -> log.w { "Invalid Simkl user settings response: ${error.message}" } }
+            .getOrNull() ?: return null
+
+        val stored = IdentityGate.commitBound(credential.stamp, CommitKind.LocalWrite, "simklSettingsStore") {
+            admitted(credential.profileId, SimklFlowCheck.NoFlow, "simklSettingsStore") {
+                val verdict = simklAuthSinkVerdict(simklProceed(identityCommits = true, credentialCurrent = credentialCurrentLocked(credential)))
+                if (verdict != SimklAuthSinkVerdict.Commit) {
+                    logOnceLocked("simklSettingsStore|$verdict") {
+                        "[Simkl] simklSettingsStore refused profile=${credential.profileId} reason=$verdict"
+                    }
+                    null
+                } else {
+                    authState = authState.copy(
+                        username = settings.user?.name,
+                        accountId = settings.account?.id,
+                        hasFetchedUserSettings = true,
+                        settingsActivityWatermark = activityWatermark ?: authState.settingsActivityWatermark,
+                    )
+                    persist(credential.profileId)
+                    publish()
+                    SimklTestHooks.pause(SimklTestHooks.BEFORE_SETTINGS_RETURN)
+                    SimklSettingsStored(settings.user?.name)
+                }
+            }.valueOrNull()
+        }.committedOrNull()
+        return stored
     }
 
     // ---------------------------------------------------------------------
@@ -543,3 +961,9 @@ private data class SimklUserDto(
 private data class SimklAccountDto(
     val id: Long? = null,
 )
+
+/** W4 C3: what a snapshot operation's capture reads under `stateLock` inside the capture step. */
+internal class SimklSnapshotRead<out S>(val side: SimklSnapshotSide, val value: S)
+
+/** W4 C3: a captured credential and what the capture step read with it. */
+internal class SimklCaptured<out S>(val credential: SimklCredential, val read: S?)
