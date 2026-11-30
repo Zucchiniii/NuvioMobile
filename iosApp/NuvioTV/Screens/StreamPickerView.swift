@@ -343,6 +343,34 @@ struct StreamPickerView: View {
         _autoPlay = StateObject(wrappedValue: FirstPlayAutoPlayController(titleKey: videoId, dependencies: dependencies))
     }
 
+    /// Scope identity W5 (spec 11.3): the picker's hand-off actions over this view's state. The
+    /// test-stream button, the engine retry and `openPlayer` all go through it.
+    private var handoff: PickerHandoff {
+        PickerHandoff(
+            gate: .live,
+            currentToken: { IdentityGate.shared.currentToken() },
+            after: PickerHandoff.liveAfter,
+            assign: { ctx in selected = ctx },
+            refused: { ctx in handOffRefused(ctx) }
+        )
+    }
+
+    /// The one built-in presentation request: a `Start` check on the context's token
+    /// (`HandoffTokenRule`), then `onAdmit` and the `selected` assignment in the same turn. A refusal assigns
+    /// nothing and says nothing. Not routed: Up Next's `onPlayNext` (decision CF (b)).
+    @discardableResult
+    private func openPlayer(_ ctx: PlaybackContext, site: String, onAdmit: () -> Void = {}) -> Bool {
+        handoff.open(ctx, site: site, onAdmit: onAdmit)
+    }
+
+    /// A refused built-in open: an auto pick's held cover is lifted onto the list (as a dropped
+    /// external hand-off does). A failover's failed player stays as it is.
+    private func handOffRefused(_ ctx: PlaybackContext) {
+        guard ctx.launchSource == .autoPlay, pickerOnScreen, selected == nil else { return }
+        coverHold = false
+        focusListAfterAutoPlay()
+    }
+
     /// `listedStream` is the stream as the list shows it (pre-resolve) and `streamKey` its
     /// `playbackStreamKey`; both empty for the test stream. "Start Over" carries over until a
     /// playback has honoured it (`startOverHonoured`). `requestStamp` (review r4 #1): the list the
@@ -550,15 +578,19 @@ struct StreamPickerView: View {
                         // has nothing to check), and nothing is kept or acted on if it drops.
                         let ticket = model.resolveTicket(retry.listedStream == nil ? .none : .held(retry.requestStamp))
                         viewerActed("engine retry")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            guard model.acceptResolved(ticket, onScreen: pickerOnScreen, "engine retry") else { return }
-                            // The link is being retried on the other engine: it is not dead yet (a
-                            // retry that works but closes before 300 s must not leave it flagged for 8 h).
-                            RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
-                            rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
-                            pickFlight.playNow()
-                            selected = retry
-                        }
+                        // Scope identity W5: after the delay, the ticket, then the `Start` check on the
+                        // retry's own token (a test-stream retry keeps its press token); nothing is
+                        // kept or played if either refuses.
+                        handoff.scheduleEngineRetry(
+                            retry,
+                            ticketAccepts: { model.acceptResolved(ticket, onScreen: pickerOnScreen, "engine retry") },
+                            onAdmit: {
+                                // The link is being retried on the other engine: it is not dead yet (a
+                                // retry that works but closes before 300 s must not leave it flagged for 8 h).
+                                RejectedStreamLinks.keep(retry.streamKey, title: retry.videoId)
+                                rejectedKeys = RejectedStreamLinks.rejected(for: videoId)
+                                pickFlight.playNow()
+                            })
                     }
                 }
                 if let next = alert.next {
@@ -1051,7 +1083,8 @@ struct StreamPickerView: View {
                                 .font(Theme.Font.sectionTitle)
                                 .foregroundStyle(Theme.Palette.textPrimary)
                             Button {
-                                selected = context(url: testStreamURL, stream: nil)
+                                // Scope identity W5 (G4): the press-time token, checked like any other.
+                                handoff.pressTestStream(context(url: testStreamURL, stream: nil))
                             } label: {
                                 Label("Play test stream (Apple HLS sample)", systemImage: "play.circle")
                                     .padding(.vertical, Theme.Spacing.xs)
@@ -1352,11 +1385,13 @@ struct StreamPickerView: View {
         let streamKey = stream.playbackStreamKey
         let direct: String? = stream.playableDirectUrl
         if let direct, !direct.isEmpty, let url = URL(string: direct) {
-            // A manual stream pick is user interaction — reset the Still Watching run.
-            NextEpisodeEngine.consecutiveAutoPlays = 0
-            pickFlight.playNow()
-            selected = context(url: url, stream: stream, listedStream: stream, streamKey: streamKey,
-                               launchSource: .manual, attempt: attempt, requestStamp: stamp)
+            // Scope identity W5: the `Start` check in this turn (an unstamped pick on its press token).
+            handoff.pressDirect(context(url: url, stream: stream, listedStream: stream, streamKey: streamKey,
+                                        launchSource: .manual, attempt: attempt, requestStamp: stamp)) {
+                // A manual stream pick is user interaction — reset the Still Watching run.
+                NextEpisodeEngine.consecutiveAutoPlays = 0
+                pickFlight.playNow()
+            }
             return
         }
 
@@ -1393,9 +1428,9 @@ struct StreamPickerView: View {
                     showToast(Self.youTubeResolveFailedMessage)
                     return
                 }
-                NextEpisodeEngine.consecutiveAutoPlays = 0
-                selected = context(url: url, stream: resolved, listedStream: stream, streamKey: streamKey,
-                                   launchSource: .manual, attempt: attempt, requestStamp: stamp)
+                openPlayer(context(url: url, stream: resolved, listedStream: stream, streamKey: streamKey,
+                                   launchSource: .manual, attempt: attempt, requestStamp: stamp),
+                           site: "YouTube resolve") { NextEpisodeEngine.consecutiveAutoPlays = 0 }
             }
             return
         }
@@ -1437,9 +1472,9 @@ struct StreamPickerView: View {
             if let success = result as? DirectDebridPlayableResult.Success {
                 let resolvedUrl: String? = success.stream.playableDirectUrl
                 if let resolvedUrl, !resolvedUrl.isEmpty, let url = URL(string: resolvedUrl) {
-                    NextEpisodeEngine.consecutiveAutoPlays = 0
-                    selected = context(url: url, stream: success.stream, listedStream: stream, streamKey: streamKey,
-                                       launchSource: .manual, attempt: attempt, requestStamp: stamp)
+                    openPlayer(context(url: url, stream: success.stream, listedStream: stream, streamKey: streamKey,
+                                       launchSource: .manual, attempt: attempt, requestStamp: stamp),
+                               site: "debrid resolve") { NextEpisodeEngine.consecutiveAutoPlays = 0 }
                     return
                 }
             }
@@ -1695,8 +1730,12 @@ struct StreamPickerView: View {
             // The viewer left the picker, or something else started playing, while it waited
             // (review r6 #1: or the list the stream came from no longer stands; focused check 2
             // #3b: or a later pick superseded this one).
+            // Scope identity W5: and the `Start` check on the list's stamp, before any progress read
+            // or return session (a missing stamp is refused).
+            let provenance = HandoffTokenRule.provenance(listed: true, stamp: requestStamp, pressToken: nil)
             guard pickFlight.finish(flight), selected == nil,
-                  model.acceptResolved(ticket, onScreen: pickerOnScreen, "external hand-off") else {
+                  model.acceptResolved(ticket, onScreen: pickerOnScreen, "external hand-off"),
+                  handoff.gate.decide(.externalPrepare, provenance, site: "external hand-off") == .proceed else {
                 print("[StreamPicker] external hand-off dropped: the picker moved on while subtitles loaded")
                 if autoAttempt != nil, pickerOnScreen, selected == nil {
                     // An auto pick's cover was held for the hand-off: the list shows.
@@ -1707,14 +1746,14 @@ struct StreamPickerView: View {
             }
             openExternallyNow(urlString: urlString, stream: stream, listed: listed, playerId: playerId,
                               addonSubtitles: addonSubtitles, fallbackToInternal: fallbackToInternal,
-                              autoAttempt: autoAttempt, requestStamp: requestStamp)
+                              autoAttempt: autoAttempt, requestStamp: requestStamp, provenance: provenance)
         }
     }
 
     /// `openExternally` once the add-on subtitles are in hand.
     private func openExternallyNow(urlString: String, stream: StreamItem, listed: StreamItem, playerId: String,
                                    addonSubtitles: [AddonSubtitle], fallbackToInternal: Bool, autoAttempt: Int?,
-                                   requestStamp: StreamRequestStamp<IdentityToken?>?) {
+                                   requestStamp: StreamRequestStamp<IdentityToken?>?, provenance: HandoffProvenance) {
         let progress = WatchProgressRepository.shared.progressForVideo(
             videoId: videoId,
             parentMetaId: parentMetaId,
@@ -1781,18 +1820,11 @@ struct StreamPickerView: View {
             // player returns to the page that opened it.
             closePicker()
             let sessionId = launchSessionId
-            // Not capturing the view: the picker is dismissing by the time this runs.
+            // Not capturing the view: the picker is dismissing by the time this runs. Scope identity
+            // W5 (G1): a second `Start` check at the end of the 100 ms wait, immediately before
+            // `open`; a refusal opens nothing and cancels only this launch's session.
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(100))
-                UIApplication.shared.open(url, options: [:]) { opened in
-                    // Upstream 99ced26a (as `ExternalPlayerPlatform.apple.kt`'s `open`): a launch
-                    // that carried a return callback but never opened drops its pending session
-                    // (`cancelLaunch(sessionId:)` only drops it if it is still this one).
-                    if !opened, let sessionId {
-                        print("[StreamPicker] external player did not open; dropping its return session")
-                        ExternalPlaybackReturn.shared.cancelLaunch(sessionId: sessionId)
-                    }
-                }
+                await ExternalLaunch.runLive(url: url, provenance: provenance, sessionId: sessionId)
             }
             return
         }
@@ -1805,11 +1837,13 @@ struct StreamPickerView: View {
             NextEpisodeEngine.consecutiveAutoPlays = 0
             if let autoAttempt {
                 autoPlayLog("[AutoPlay] external player \(playerId) did not open — attempt #\(autoAttempt) plays in NuvioTV")
-                selected = context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
-                                   launchSource: .autoPlay, attempt: autoAttempt - 1, requestStamp: requestStamp)
+                openPlayer(context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
+                                   launchSource: .autoPlay, attempt: autoAttempt - 1, requestStamp: requestStamp),
+                           site: "external fallback")
             } else {
-                selected = context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
-                                   launchSource: .manual, requestStamp: requestStamp)
+                openPlayer(context(url: url, stream: stream, listedStream: listed, streamKey: listed.playbackStreamKey,
+                                   launchSource: .manual, requestStamp: requestStamp),
+                           site: "external fallback")
             }
         } else {
             // An auto pick's cover was held for the hand-off: the list shows with the toast.
@@ -1902,7 +1936,7 @@ struct StreamPickerView: View {
                 // W4 (Q4a): the failed source had started: the next one goes on from there.
                 next.resumeAtSec = resumeAtSec
             }
-            selected = next
+            openPlayer(next, site: "first-play")
         case let .gaveUp(reason, duringFailover):
             if duringFailover, !ledger.admitsGiveUp(.autoFailover) {
                 // W4 review r1: the walk ran out after the viewer chose something: their choice
@@ -2174,13 +2208,7 @@ struct StreamPickerView: View {
             closeFailure(ctx, rejectionSettled: false)
             var retryContext: PlaybackContext?
             var retryEngine: PlaybackEngine?
-            if failure.otherEngineEligible {
-                let engine: PlaybackEngine = failure.engine == .mpv ? .native : .mpv
-                var retry = ctx
-                retry.forcedEngine = engine
-                retry.resumeAtSec = failure.positionSec
-                retry.attempt = ctx.attempt + 1
-                retry.launchSource = .manual
+            if let (retry, engine) = PlaybackFailoverPolicy.engineRetry(for: ctx, failure: failure) {
                 retryContext = retry
                 retryEngine = engine
             }
@@ -2443,9 +2471,10 @@ struct StreamPickerView: View {
                                                attempt: current.attempt + 1, sourceFallback: walk.fallbackTried,
                                                resumeAtSec: episodeWalkResumeAtSec, requestStamp: walk.walkStamp)
             episodeWalkResumeAtSec = nil
-            closeFailure(current, rejectionSettled: true)
+            // Scope identity W5: the check comes before `closeFailure`, so a refusal leaves the
+            // failed player as it is (like the silent give-up below).
             // Not an unattended Up Next play (I15): `consecutiveAutoPlays` is the countdown's alone.
-            selected = next
+            openPlayer(next, site: "episode walk") { closeFailure(current, rejectionSettled: true) }
         case let .gaveUp(reason, _):
             episodeWalkResumeAtSec = nil
             if FirstPlayAutoPlayController.Policy.givingUpIsSilent(reason) {

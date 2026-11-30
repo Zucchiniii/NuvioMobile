@@ -493,6 +493,85 @@ final class StreamPickerUITests: XCTestCase {
         }
     }
 
+    // MARK: - Refused hand-off (scope identity W5)
+
+    /// Scope identity W5 (spec 11.4): with `-debug.handoffIdentityReject builtInOpen` every built-in
+    /// open is refused at its `Start` check, so Select on a row opens no player and the list stays.
+    /// `-default_external_player_id ""` pins the built-in route for this run (argument domain; nothing
+    /// stored). Proves the `openPlayer` wiring only; the race itself is carried by the unit tests.
+    func testRefusedHandOffOpensNothing() throws {
+        addTeardownBlock { [self] in
+            let attachment = XCTAttachment(string: printed.joined(separator: "\n"))
+            attachment.name = "picker-refused-handoff-log"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let mediaStub = DiscoveryStubServer()
+        try mediaStub.start()
+        addTeardownBlock { mediaStub.stop() }
+        let addonStub = DiscoveryStubServer(routes: [
+            (prefix: "/picker-zz-a/manifest.json", body: manifest(id: "zz.picker.a", name: "ZZ Picker A")),
+            (prefix: "/picker-zz-a/stream/movie/", body: streams([
+                ("ZZ A\\n1080p", "Dune 2021 1080p WEB-DL", "a1.mp4"),
+                ("ZZ A\\n720p", "Dune 2021 720p WEB", "a2.mp4"),
+            ], prefix: "/picker-zz-a/", media: mediaStub.origin)),
+        ])
+        try addonStub.start()
+        addTeardownBlock { addonStub.stop() }
+
+        let common = [
+            "-home_layout", "classic", "-debug.rememberLastProfile", "NO",
+            "-detail_trailer_autoplay", "NO", "-debug.trailerForceNoTrailer", "YES",
+            "-hero_trailer_autoplay", "NO", "-debug.streamAutoPlayModeOverride", "MANUAL",
+            "-debug.sourceListOpensWith", "FULL",
+        ] + Self.layoutArgs
+        addTeardownBlock { [self] in
+            XCUIApplication().terminate()
+            let cleanup = launch(common + ["-debug.addonManifestRemoveMatching", Self.stubPrefix])
+            pause(10)
+            cleanup.terminate()
+        }
+        let seed = launch(common + [
+            "-debug.addonManifestRemoveMatching", Self.stubPrefix,
+            "-debug.addonManifestUrls", "\(addonStub.origin)/picker-zz-a/manifest.json",
+        ])
+        pause(14)
+        seed.terminate()
+
+        let app = launch(common + [
+            "-debug.openDeepLink", "nuviotv://title?id=tt1160419&type=movie&name=Dune",
+            "-detail_layout", "cinematic", "-home_upcoming_row_enabled", "NO",
+            "-debug.handoffIdentityReject", "builtInOpen",
+            "-default_external_player_id", "",
+        ])
+        var detailUp = false
+        for _ in 0..<90 {
+            if element(app, "detail_hero").exists || element(app, "detail_action_play").exists { detailUp = true; break }
+            pause(0.5)
+        }
+        if !detailUp {
+            throw XCTSkip("the deep link never produced a Detail page — network or fixture, not the picker")
+        }
+        XCTAssertTrue(waitUntil(timeout: 15) { self.focusedLabel(app).hasPrefix("Play") || self.focusedLabel(app).hasPrefix("Resume") },
+                      "focus never reached Play/Resume on Detail; focused: \(focusDump(app))")
+        remote.press(.select)
+        XCTAssertTrue(element(app, "stream_picker_source_panel").waitForExistence(timeout: 20),
+                      "stream_picker_source_panel never appeared; focused: \(focusDump(app))")
+        XCTAssertTrue(waitRows(app, 2, atLeast: true, timeout: 20), "expected >= 2 rows, saw \(rows(app).count)")
+        let firstRow = rows(app).element(boundBy: 0)
+        XCTAssertTrue(waitFocus(firstRow, timeout: 5), "the first row never took focus; focused: \(focusDump(app))")
+        let firstLabel = firstRow.label
+        say("pressing the first row (\(firstLabel)) with the built-in open refused")
+        remote.press(.select)
+        pause(3)
+        let playerIds = ["player.native", "player.mpv", "player.loadingOverlay"]
+        XCTAssertNil(playerIds.first(where: { element(app, $0).exists }), "a player opened although the hand-off was refused")
+        XCTAssertTrue(element(app, "stream_picker_source_panel").exists, "the picker left after a refused hand-off")
+        let sameRow = rows(app).matching(NSPredicate(format: "label == %@", firstLabel)).firstMatch
+        XCTAssertTrue(waitFocus(sameRow, timeout: 5), "the pressed row is not focusable after the refusal; focused: \(focusDump(app))")
+        say("refused: no player, the list stays")
+    }
+
     // MARK: - Tier headers
 
     private func sectionLabels(_ app: XCUIApplication) -> Set<String> {
