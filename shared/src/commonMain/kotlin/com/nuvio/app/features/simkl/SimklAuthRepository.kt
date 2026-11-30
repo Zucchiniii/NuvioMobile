@@ -5,6 +5,9 @@ import com.nuvio.app.core.coroutines.uncaughtCoroutineLogger
 import com.nuvio.app.core.identity.CommitKind
 import com.nuvio.app.core.identity.CommitResult
 import com.nuvio.app.core.identity.IdentityGate
+import com.nuvio.app.core.identity.IdentityPhase
+import com.nuvio.app.core.identity.IdentityState
+import com.nuvio.app.core.identity.LiveView
 import com.nuvio.app.core.identity.WorkStamp
 import com.nuvio.app.features.addons.httpRequestRaw
 import com.nuvio.app.features.profiles.ProfileRepository
@@ -22,11 +25,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -109,6 +115,13 @@ object SimklAuthRepository : TrackingAuthProvider {
     private var deviceVerificationUrl: String? = null
     private var deviceExpiresAtMillis: Long? = null
 
+    /**
+     * Barrier mode (10.16.3, revision 44): the stamp and profile of the flow whose fields are
+     * stored, set by the start step and cleared with the fields. In memory only; under [authLock].
+     */
+    private var deviceFlowStamp: WorkStamp? = null
+    private var deviceFlowProfile: Int? = null
+
     // TrackingAuthProvider speaks the provider-neutral (no-argument) lifecycle; the fork's
     // per-profile auth isolation lives in the `profileId` overloads below, which stay the
     // authoritative entry points. The no-argument overrides resolve the active profile and
@@ -175,6 +188,10 @@ object SimklAuthRepository : TrackingAuthProvider {
      * `/oauth/pin/{user_code}` until the user approves it or the code expires.
      */
     fun onStartDeviceFlow(profileId: Int = ProfileRepository.activeProfileId) {
+        if (IdentityGate.barrierMode) {
+            onStartDeviceFlowBarrier(profileId)
+            return
+        }
         ensureLoaded(profileId)
         if (!hasRequiredCredentials()) {
             publish(isLoading = false, errorMessage = "Missing Simkl client ID")
@@ -192,6 +209,10 @@ object SimklAuthRepository : TrackingAuthProvider {
     }
 
     fun onCancelDeviceFlow(profileId: Int = ProfileRepository.activeProfileId) {
+        if (IdentityGate.barrierMode) {
+            onCancelDeviceFlowBarrier(profileId)
+            return
+        }
         cancelDeviceFlowInternal()
         ensureLoaded(profileId)
         publish(isLoading = false, statusMessage = null, errorMessage = null)
@@ -532,11 +553,18 @@ object SimklAuthRepository : TrackingAuthProvider {
      * this while holding [authLock] or a sync lock.
      */
     private fun <T> admitted(effectProfile: Int, flow: SimklFlowCheck, site: String, effect: () -> T): SimklAdmitted<T> =
+        admittedInView(effectProfile, flow, site) { effect() }
+
+    /**
+     * [admitted], with the step's [LiveView] handed to [effect] (the retired-flow check in load and
+     * start steps reads it). The view is valid only inside [effect].
+     */
+    private fun <T> admittedInView(effectProfile: Int, flow: SimklFlowCheck, site: String, effect: (LiveView) -> T): SimklAdmitted<T> =
         IdentityGate.withLiveView { view ->
             synchronized(authLock) {
                 val current = SimklFlowGen(flow = deviceFlowGeneration, profile = profileGeneration)
                 when (val decision = simklPublication(effectProfile, view.slot, flow.against(current, view::commits))) {
-                    SimklPublication.Apply -> SimklAdmitted.Applied(effect())
+                    SimklPublication.Apply -> SimklAdmitted.Applied(effect(view))
                     is SimklPublication.Drop -> {
                         logOnceLocked("$site|${decision.reason}") {
                             "[Simkl] $site dropped profile=$effectProfile reason=${decision.reason}"
@@ -567,12 +595,15 @@ object SimklAuthRepository : TrackingAuthProvider {
     /** today's `loadFromDisk`, plus the credential-generation bump. Inside a publication step. */
     private fun loadLocked(profileId: Int) {
         loadFromDisk(profileId)
+        // loadFromDisk cancelled the flow and cleared its fields; the stored flow identity goes with them.
+        deviceFlowStamp = null
+        deviceFlowProfile = null
         credentialGeneration += 1L
     }
 
     /** today's `invalidateCredentials` with an explicit destination and the bump. Inside a publication step. */
     private fun invalidateLocked(profileId: Int, message: String) {
-        cancelDeviceFlowInternal()
+        cancelDeviceFlowInternalLocked()
         authState = SimklAuthState()
         credentialGeneration += 1L
         persist(profileId)
@@ -716,23 +747,26 @@ object SimklAuthRepository : TrackingAuthProvider {
 
     private fun ensureLoadedBarrier(profileId: Int) {
         SimklTestHooks.pause(SimklTestHooks.BEFORE_LOAD_STEP)
-        admitted(profileId, SimklFlowCheck.NoFlow, "simklLoad") {
+        admittedInView(profileId, SimklFlowCheck.NoFlow, "simklLoad") { view ->
             SimklTestHooks.pause(SimklTestHooks.INSIDE_LOAD_STEP)
+            flowHygieneLocked(view, retiring = null)
             if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
         }
     }
 
     private fun onProfileChangedBarrier(profileId: Int) {
         SimklTestHooks.pause(SimklTestHooks.BEFORE_LOAD_STEP)
-        admitted(profileId, SimklFlowCheck.NoFlow, "simklReload") {
+        admittedInView(profileId, SimklFlowCheck.NoFlow, "simklReload") { view ->
             SimklTestHooks.pause(SimklTestHooks.INSIDE_LOAD_STEP)
+            flowHygieneLocked(view, retiring = null)
             loadLocked(profileId)
         }
     }
 
     /** The value is read inside the step that admitted it; a refusal returns the neutral default. */
     private fun snapshotBarrier(profileId: Int): SimklAuthUiState =
-        admitted(profileId, SimklFlowCheck.NoFlow, "simklSnapshot") {
+        admittedInView(profileId, SimklFlowCheck.NoFlow, "simklSnapshot") { view ->
+            flowHygieneLocked(view, retiring = null)
             if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
             SimklTestHooks.pause(SimklTestHooks.BEFORE_SNAPSHOT_RETURN)
             _uiState.value
@@ -741,13 +775,365 @@ object SimklAuthRepository : TrackingAuthProvider {
     /** The account wipe: unconditional, under [authLock] (10.16.3, the one write outside [admitted]). */
     private fun clearLocalStateBarrier() {
         synchronized(authLock) {
-            cancelDeviceFlowInternal()
+            cancelDeviceFlowInternalLocked()
             hasLoaded = false
             currentProfileId = 1
             profileGeneration += 1L
             credentialGeneration += 1L
             authState = SimklAuthState()
             publish(isLoading = false, statusMessage = null, errorMessage = null)
+        }
+    }
+
+    // --- Device flow (flow table) ---------------------------------------------
+
+    /** Before a PIN session exists, a retired flow's wait is bounded by this (10.16.3, `retireFlow`). */
+    private const val FLOW_RETIRE_PRE_SESSION_MS = 15L * 60L * 1_000L
+
+    /** today's `cancelDeviceFlowInternal`, plus the stored flow identity. Inside a step (or the wipe). */
+    /** Tests only: the stored flow job (the device-flow tests cancel or join it). */
+    internal fun deviceFlowJobForTest(): Job? = synchronized(authLock) { deviceFlowJob }
+
+    private fun cancelDeviceFlowInternalLocked() {
+        cancelDeviceFlowInternal()
+        deviceFlowStamp = null
+        deviceFlowProfile = null
+    }
+
+    /** today's `clearDeviceFlowState`, plus the stored flow identity. Inside a step. */
+    private fun clearDeviceFlowStateLocked() {
+        clearDeviceFlowState()
+        deviceFlowStamp = null
+        deviceFlowProfile = null
+    }
+
+    /** The flow job being retired, as the hygiene compares it (10.16.3, retired-flow hygiene). */
+    private class RetiringFlow(val stamp: WorkStamp, val generation: Long, val job: Job?)
+
+    /**
+     * The retired-flow hygiene (10.16.3, revisions 44–45; best-effort, P11n): `simklFlowHygiene` over
+     * the stored flow, read in this step. [retiring] is the job that retires; null for the fallback
+     * callers (load and start steps), for which the retiring flow is the stored one. Under the
+     * commit lock and [authLock] ([view] is the step's); no suspension, no credential, no storage.
+     */
+    private fun flowHygieneLocked(view: LiveView, retiring: RetiringFlow?): SimklHygiene {
+        val stored = deviceFlowStamp
+        val gateLive = view.slot != null
+        val decision = simklFlowHygiene(
+            gateLive = gateLive,
+            stored = stored != null,
+            storedStampCommits = gateLive && stored != null && view.commits(stored),
+            isRetiringJob = retiring == null || (stored == retiring.stamp && deviceFlowGeneration == retiring.generation),
+            liveIsFlowProfile = gateLive && view.slot == deviceFlowProfile && hasLoaded && currentProfileId == deviceFlowProfile,
+        )
+        if (decision == SimklHygiene.Clear) {
+            val job = deviceFlowJob
+            if (retiring == null) {
+                // The stored flow's stamp no longer commits, so none of its effects can apply; a job
+                // still running for it (not yet at its next check) is ended here.
+                job?.cancel()
+                deviceFlowJob = null
+            } else if (job === retiring.job) {
+                deviceFlowJob = null
+            }
+            clearDeviceFlowStateLocked()
+            publish(isLoading = false, statusMessage = null, errorMessage = null)
+            logOnceLocked("simklFlowHygiene|clear|${stored.hashCode()}") { "[Simkl] retired flow cleared profile=${view.slot}" }
+        }
+        return decision
+    }
+
+    private fun onStartDeviceFlowBarrier(profileId: Int) {
+        val stamp = IdentityGate.stamp()
+        SimklTestHooks.pause(SimklTestHooks.AFTER_ENTRY_CHECK)
+        if (stamp == null || !simklEntryAdmits(requested = profileId, acting = stamp.token.scope.slot)) {
+            logOnce("simklFlowStart|entry") { "[Simkl] flow start refused profile=$profileId reason=entry" }
+            return
+        }
+        val done = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklFlowStart") {
+            admittedInView(profileId, SimklFlowCheck.NoFlow, "simklFlowStart") { view ->
+                if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
+                flowHygieneLocked(view, retiring = null)
+                if (!hasRequiredCredentials()) {
+                    publish(isLoading = false, errorMessage = "Missing Simkl client ID")
+                    return@admittedInView
+                }
+                if (deviceFlowJob?.isActive == true) return@admittedInView
+                // No job is active, so any stored code, URL and expiry belong to an ended (possibly
+                // retired) flow: cleared before the loading publication, which cannot republish them.
+                clearDeviceFlowStateLocked()
+                deviceFlowGeneration += 1L
+                val flowGeneration = deviceFlowGeneration
+                val startProfileGeneration = profileGeneration
+                deviceFlowStamp = stamp
+                deviceFlowProfile = profileId
+                publish(isLoading = true, statusMessage = null, errorMessage = null)
+                SimklTestHooks.pause(SimklTestHooks.INSIDE_FLOW_START)
+                val startedAt = SimklPlatformClock.nowEpochMs()
+                deviceFlowJob = scope.launch {
+                    runDeviceFlowBarrier(profileId, flowGeneration, startProfileGeneration, flowStamp = stamp, startedAtMs = startedAt)
+                }
+            }.valueOrNull()
+        }.committedOrNull()
+        if (done == null) logOnce("simklFlowStart|refused") { "[Simkl] flow start refused profile=$profileId" }
+    }
+
+    private fun onCancelDeviceFlowBarrier(profileId: Int) {
+        val stamp = IdentityGate.stamp()
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_FLOW_CANCEL)
+        if (stamp == null || !simklEntryAdmits(requested = profileId, acting = stamp.token.scope.slot)) {
+            logOnce("simklFlowCancel|entry") { "[Simkl] flow cancel refused profile=$profileId reason=entry" }
+            return
+        }
+        val done = IdentityGate.commitBound(stamp, CommitKind.LocalWrite, "simklFlowCancel") {
+            admitted(profileId, SimklFlowCheck.NoFlow, "simklFlowCancel") {
+                if (!(hasLoaded && currentProfileId == profileId)) {
+                    logOnceLocked("simklFlowCancel|notLoaded") { "[Simkl] flow cancel refused profile=$profileId reason=notLoaded" }
+                    return@admitted false
+                }
+                cancelDeviceFlowInternalLocked()
+                publish(isLoading = false, statusMessage = null, errorMessage = null)
+                true
+            }.valueOrNull()
+        }.committedOrNull()
+        if (done == null) logOnce("simklFlowCancel|refused") { "[Simkl] flow cancel refused profile=$profileId" }
+    }
+
+    /** The PIN endpoints: `httpRequestRaw`, or the test engine when one is set. */
+    private suspend fun pinRequest(url: String, headers: Map<String, String>) =
+        SimklTestHooks.pinEngineForTest?.execute("GET", url, headers, "")
+            ?: httpRequestRaw(method = "GET", url = url, headers = headers, body = "")
+
+    /**
+     * today's `runDeviceFlow` (barrier mode, 10.16.3 flow table): every flow-state effect is one
+     * [admitted] step carrying the flow's generations and original stamp; a dropped step ends the
+     * job through [retireFlow]. Nothing is held across the delay or a request. The loading
+     * publication moved into the start step.
+     */
+    private suspend fun runDeviceFlowBarrier(
+        profileId: Int,
+        flowGeneration: Long,
+        startProfileGeneration: Long,
+        flowStamp: WorkStamp,
+        startedAtMs: Long,
+    ) {
+        val expected = SimklFlowCheck.Expected(SimklFlowGen(flowGeneration, startProfileGeneration), flowStamp)
+        var deadline = startedAtMs + FLOW_RETIRE_PRE_SESSION_MS
+
+        fun <T> flowStep(site: String, effect: () -> T): SimklAdmitted<T> {
+            SimklTestHooks.pause(SimklTestHooks.BEFORE_FLOW_EFFECT)
+            return admitted(profileId, expected, site) {
+                SimklTestHooks.pause(SimklTestHooks.AFTER_FLOW_CHECK)
+                effect()
+            }
+        }
+
+        suspend fun retire(site: String, result: SimklAdmitted<*>): Boolean {
+            val dropped = result as? SimklAdmitted.Dropped ?: return false
+            retireFlow(flowStamp, flowGeneration, profileId, deadline, site, dropped.reason)
+            return true
+        }
+
+        val headers = simklRequestHeaders()
+
+        val pinResponse = runCatching {
+            pinRequest(pinRequestUrl(), headers)
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            log.w { "Simkl PIN request failed: ${error.message}" }
+        }.getOrNull()
+
+        val session = pinResponse
+            ?.takeIf { response -> response.status in 200..299 }
+            ?.let { response ->
+                runCatching { json.decodeFromString<SimklPinRequestResponse>(response.body) }
+                    .onFailure { error -> log.w { "Invalid Simkl PIN response: ${error.message}" } }
+                    .getOrNull()
+            }
+            ?.let { parsed -> simklPinSession(parsed, SimklPlatformClock.nowEpochMs()) }
+
+        if (session == null) {
+            retire("simklFlowNoSession", flowStep("simklFlowNoSession") {
+                clearDeviceFlowStateLocked()
+                publish(
+                    isLoading = false,
+                    statusMessage = null,
+                    errorMessage = "Could not start Simkl sign in. Try again.",
+                )
+            })
+            return
+        }
+
+        val published = flowStep("simklFlowCode") {
+            deviceUserCode = session.userCode
+            deviceVerificationUrl = session.verificationUrl
+            deviceExpiresAtMillis = session.expiresAtEpochMs
+            publish(isLoading = false, statusMessage = null, errorMessage = null)
+        }
+        deadline = session.expiresAtEpochMs
+        if (retire("simklFlowCode", published)) return
+
+        var intervalSeconds = session.intervalSeconds
+        val pollUrl = pinPollUrl(session.userCode)
+
+        while (SimklPlatformClock.nowEpochMs() < session.expiresAtEpochMs) {
+            delay(intervalSeconds * 1_000L)
+            if (retire("simklFlowLoop", flowStep("simklFlowLoop") { true })) return
+
+            val poll = runCatching {
+                pinRequest(pollUrl, headers)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                log.w { "Simkl PIN poll failed: ${error.message}" }
+            }.getOrNull()
+
+            if (retire("simklFlowPoll", flowStep("simklFlowPoll") { true })) return
+
+            val outcome = when {
+                poll == null -> SimklPinPollOutcome.Pending
+                poll.status == 429 -> SimklPinPollOutcome.SlowDown
+                poll.status == 401 || poll.status == 403 -> SimklPinPollOutcome.Rejected(poll.status)
+                poll.status !in 200..299 -> SimklPinPollOutcome.Pending
+                else -> simklPinPollOutcome(
+                    runCatching { json.decodeFromString<SimklPinPollResponse>(poll.body) }
+                        .onFailure { error -> log.w { "Invalid Simkl PIN poll response: ${error.message}" } }
+                        .getOrNull(),
+                )
+            }
+
+            when (outcome) {
+                is SimklPinPollOutcome.Authorized -> {
+                    val credential = installAuthorizedToken(outcome, profileId, expected)
+                    if (credential == null) {
+                        logOnce("simklInstall|refused") { "[Simkl] install refused profile=$profileId" }
+                        retire("simklInstallRefused", flowStep("simklInstallRefused") {
+                            clearDeviceFlowStateLocked()
+                            publish(isLoading = false)
+                        })
+                        return
+                    }
+                    fetchAndStoreUserSettings(SimklAuthOperation(credential))
+                    val refreshStamp = IdentityGate.stamp()
+                    scope.launch {
+                        SimklSyncRepository.refreshStamped(
+                            intent = TrackingRefreshIntent.INVALIDATED,
+                            origin = SimklRefreshOrigin.AUTHORIZATION,
+                            requested = profileId,
+                            stamp = refreshStamp,
+                        )
+                    }
+                    return
+                }
+
+                SimklPinPollOutcome.SlowDown -> {
+                    intervalSeconds = (intervalSeconds + 1).coerceAtMost(SIMKL_PIN_MAX_INTERVAL_SECONDS)
+                }
+
+                is SimklPinPollOutcome.Rejected -> {
+                    log.w { "Simkl rejected the PIN poll credentials (HTTP ${outcome.status})" }
+                    retire("simklFlowRejected", flowStep("simklFlowRejected") {
+                        clearDeviceFlowStateLocked()
+                        publish(
+                            isLoading = false,
+                            statusMessage = null,
+                            errorMessage = "Simkl refused the connection. Check the Simkl client ID and try again.",
+                        )
+                    })
+                    return
+                }
+
+                SimklPinPollOutcome.Pending -> Unit
+            }
+        }
+
+        retire("simklFlowExpired", flowStep("simklFlowExpired") {
+            clearDeviceFlowStateLocked()
+            publish(
+                isLoading = false,
+                statusMessage = null,
+                errorMessage = "The Simkl code expired. Start again to get a new one.",
+            )
+        })
+    }
+
+    /**
+     * The install (10.16.3 flow table; today's `applyAuthorizedToken` :346–359): one bound
+     * publication step under the flow's original stamp with its flow check. Inside it: the flow
+     * cleared, the token stored and persisted to [profileId], "Connected" published, then both
+     * generation bumps (the credential's here, the snapshot's through
+     * `SimklSyncRepository.bumpGenerationForInstall`, commit → [authLock] → `saveLock` →
+     * `stateLock`). Returns the new credential, or null when the install was refused.
+     */
+    private fun installAuthorizedToken(
+        outcome: SimklPinPollOutcome.Authorized,
+        profileId: Int,
+        expected: SimklFlowCheck.Expected,
+    ): SimklCredential? {
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_FLOW_EFFECT)
+        return IdentityGate.commitBound(expected.flowStamp, CommitKind.LocalWrite, "simklInstall") {
+            admitted(profileId, expected, "simklInstall") {
+                SimklTestHooks.pause(SimklTestHooks.AFTER_FLOW_CHECK)
+                clearDeviceFlowStateLocked()
+                val nowEpochMs = SimklPlatformClock.nowEpochMs()
+                authState = SimklAuthState(
+                    accessToken = outcome.accessToken,
+                    tokenType = outcome.tokenType,
+                    tokenExpiresAtEpochMs = outcome.expiresInSeconds
+                        ?.let { seconds -> nowEpochMs + seconds * 1_000L },
+                    connectedAtEpochMs = nowEpochMs,
+                )
+                persist(profileId)
+                publish(
+                    isLoading = false,
+                    statusMessage = "Connected to Simkl",
+                    errorMessage = null,
+                )
+                credentialGeneration += 1L
+                SimklSyncRepository.bumpGenerationForInstall()
+                SimklCredential(expected.flowStamp, profileId, credentialGeneration, outcome.accessToken.trim())
+            }.valueOrNull()
+        }.committedOrNull()
+    }
+
+    /**
+     * The one exit of a flow job whose step was dropped (10.16.3, `retireFlow`; best-effort, P11n):
+     * wait with no lock held until the barrier is Open (bounded by [deadlineMs]), run the hygiene
+     * step, retry while the step finds the gate closed again; stop on `Clear`, a terminal `Leave`,
+     * cancellation of the job, or the deadline (the load and start fallback covers what remains).
+     */
+    private suspend fun retireFlow(
+        flowStamp: WorkStamp,
+        flowGeneration: Long,
+        profileId: Int,
+        deadlineMs: Long,
+        site: String,
+        reason: SimklDropReason,
+    ) {
+        logOnce("simklFlowRetire|$site|$reason") { "[Simkl] flow retired profile=$profileId site=$site reason=$reason" }
+        val retiring = RetiringFlow(flowStamp, flowGeneration, currentCoroutineContext()[Job])
+        SimklTestHooks.pause(SimklTestHooks.BEFORE_RETIRE_WAIT)
+        var lastWake: IdentityState? = null
+        while (true) {
+            val remaining = deadlineMs - SimklPlatformClock.nowEpochMs()
+            val woke = if (remaining <= 0L) {
+                null
+            } else {
+                withTimeoutOrNull(remaining) {
+                    IdentityGate.state.first { state -> state.phase is IdentityPhase.Open && state != lastWake }
+                }
+            }
+            if (woke == null) {
+                logOnce("simklFlowRetire|deadline") { "[Simkl] retired flow left at its deadline profile=$profileId" }
+                return
+            }
+            lastWake = woke
+            SimklTestHooks.pause(SimklTestHooks.AFTER_RETIRE_WAKE)
+            SimklTestHooks.pause(SimklTestHooks.BEFORE_FLOW_HYGIENE)
+            val outcome = IdentityGate.withLiveView { view ->
+                synchronized(authLock) { flowHygieneLocked(view, retiring) }
+            }
+            if (outcome == SimklHygiene.Leave(SimklHygieneLeave.GateClosed)) continue
+            return
         }
     }
 
@@ -764,7 +1150,7 @@ object SimklAuthRepository : TrackingAuthProvider {
             admitted(profileId, SimklFlowCheck.NoFlow, "simklDisconnect") {
                 if (!(hasLoaded && currentProfileId == profileId)) loadLocked(profileId)
                 SimklTestHooks.pause(SimklTestHooks.BEFORE_DISCONNECT_CLEAR)
-                cancelDeviceFlowInternal()
+                cancelDeviceFlowInternalLocked()
                 authState = SimklAuthState()
                 credentialGeneration += 1L
                 persist(profileId)

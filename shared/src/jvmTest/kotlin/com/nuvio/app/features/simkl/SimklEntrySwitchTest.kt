@@ -30,6 +30,9 @@ import kotlin.test.assertTrue
  * for A is held at `afterEntryCheck` (just after today's profile check passed); a switch to B
  * completes (auth and sync loads); released: no engine call at all for the operation (none with Y),
  * and B's sync state, snapshot file and auth payload are untouched; for disconnect, A's payload too.
+ * The same for the flow entries (part C): `onStartDeviceFlow(A)` held after its stamp and
+ * `onCancelDeviceFlow(A)` held at `beforeFlowCancel`; a switch to B completes and B starts its own
+ * flow; released: A's entry is refused, B's flow, state and payload untouched (no second PIN request).
  * Break: revision 41's capture position (the stamp taken when the operation begins, after the
  * check, with no requested-profile row): the stamp then names B and the mutations go out with Y.
  */
@@ -108,5 +111,55 @@ class SimklEntrySwitchTest {
         assertEquals(bAuth, fx.storedAuth(B), "$name: B's auth payload untouched")
         assertEquals(TOKEN_X, fx.storedAuth(A)?.accessToken, "$name: A's credential untouched")
         assertEquals(TOKEN_Y, SimklAuthRepository.beginAuthOperation(fx.stamp(), B, "test")?.credential?.accessToken, "$name: B still connected")
+    }
+
+    @Test
+    fun aFlowStartOrCancelOvertakenByASwitchLeavesBsFlow() {
+        val flowEntries: List<Triple<String, String, () -> Unit>> = listOf(
+            Triple("onStartDeviceFlow", SimklTestHooks.AFTER_ENTRY_CHECK) { SimklAuthRepository.onStartDeviceFlow(A) },
+            Triple("onCancelDeviceFlow", SimklTestHooks.BEFORE_FLOW_CANCEL) { SimklAuthRepository.onCancelDeviceFlow(A) },
+        )
+        for ((name, point, entry) in flowEntries) {
+            SimklAuthRepository.clearLocalState() // barrier mode: ends any flow job of the last case
+            fx.tearDown()
+            fx.setUp()
+            try {
+                runFlowCase(name, point, entry)
+            } finally {
+                SimklAuthRepository.clearLocalState()
+            }
+        }
+    }
+
+    private fun runFlowCase(name: String, point: String, entry: () -> Unit) {
+        val pin = SimklFlowFixture.PinFake()
+        SimklTestHooks.pinEngineForTest = pin
+        fx.connect(B, TOKEN_Y, username = "fake-user-b")
+        fx.load(A, TOKEN_X, username = "fake-user-a")
+        fx.engine.respond = { ok("{}") }
+
+        val hold = fx.holdAt(point)
+        val worker = thread(name = "simkl-entry-$name", isDaemon = true) { entry() }
+        var bUi = SimklAuthUiState()
+        var bAuth: SimklAuthState? = null
+        try {
+            hold.awaitReached()
+            fx.switchWithSync(B)
+            SimklAuthRepository.onStartDeviceFlow(B)
+            val deadline = System.currentTimeMillis() + 10_000
+            while (SimklAuthRepository.uiState.value.deviceUserCode == null && System.currentTimeMillis() < deadline) Thread.sleep(5)
+            bUi = SimklAuthRepository.uiState.value
+            bAuth = fx.storedAuth(B)
+        } finally {
+            hold.release()
+        }
+        worker.join(10_000)
+        assertTrue(!worker.isAlive, "$name: the entry returned")
+        assertEquals(SimklFlowFixture.PinFake.code(1), bUi.deviceUserCode, "$name: B's flow showed its code")
+        assertEquals(1, pin.pinRequests.get(), "$name: no PIN request for A")
+        assertEquals(bUi, SimklAuthRepository.uiState.value, "$name: B's flow and state untouched")
+        assertEquals(bAuth, fx.storedAuth(B), "$name: B's auth payload untouched")
+        assertEquals(TOKEN_X, fx.storedAuth(A)?.accessToken, "$name: A's credential untouched")
+        assertTrue(SimklAuthRepository.deviceFlowJobForTest()?.isActive == true, "$name: B's flow still runs")
     }
 }

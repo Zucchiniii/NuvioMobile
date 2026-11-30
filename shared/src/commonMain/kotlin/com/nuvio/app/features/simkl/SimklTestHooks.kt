@@ -18,6 +18,14 @@ internal object SimklTestHooks {
     @kotlin.concurrent.Volatile
     var clientIdForTest: String? = null
 
+    /**
+     * W4 C3 part C: the PIN request and poll of the barrier-mode device flow go to this engine
+     * instead of `httpRequestRaw` when it is set (the PIN endpoints never reach [SimklApi.client]).
+     * Null in production; the base flow body never reads it.
+     */
+    @kotlin.concurrent.Volatile
+    var pinEngineForTest: SimklHttpEngine? = null
+
     /** Runs [pauseForTest] at [point]; a no-op when it is null. */
     fun pause(point: String) {
         pauseForTest?.invoke(point)
@@ -26,6 +34,7 @@ internal object SimklTestHooks {
     fun resetForTest() {
         pauseForTest = null
         clientIdForTest = null
+        pinEngineForTest = null
         SimklApi.engineForTest = null
     }
 
@@ -44,6 +53,9 @@ internal object SimklTestHooks {
     const val BEFORE_LOADER_PUBLICATION = "beforeLoaderPublication"
     const val BEFORE_FLOW_HYGIENE = "beforeFlowHygiene"
     const val AFTER_RETIRE_WAKE = "afterRetireWake"
+
+    /** W4 C3 part C: a dropped flow job entering `retireFlow`, before its first wait (no lock held). */
+    const val BEFORE_RETIRE_WAIT = "beforeRetireWait"
     const val BEFORE_SNAPSHOT_RETURN = "beforeSnapshotReturn"
     const val BEFORE_SETTINGS_RETURN = "beforeSettingsReturn"
     const val BEFORE_PULL_READ = "beforePullRead"
