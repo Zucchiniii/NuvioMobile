@@ -65,4 +65,7 @@ internal object SimklTestHooks {
 
     /** W4 C3 fix round 1 (F2): `invalidateProjections` in barrier mode, before its atomic update (no lock held). */
     const val BEFORE_PROJECTION_INVALIDATION = "beforeProjectionInvalidation"
+
+    /** W4 C3 fix round 1 (F3): the snapshot loader under `saveLock`, its claim re-checked, right before the storage read. */
+    const val INSIDE_SNAPSHOT_READ = "insideSnapshotRead"
 }
