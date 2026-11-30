@@ -455,23 +455,26 @@ object SimklSyncRepository : TrackingProfileStore {
 
     /**
      * The snapshot loader in barrier mode (10.16.3, the snapshot loader; check/effect rows 7 and 8),
-     * one body (fix round 1, review B2 + B4): claim → gated, locked read → guarded publish →
-     * `finally` release.
+     * one body (fix round 1, review B2 + B4; fix round 2, review A3: the claim has an identity):
+     * claim → gated, locked read → guarded publish → `finally` release.
      * 1. **Claim**: today's claim logic in a live-view step, taken only while the gate is live on
-     *    the active profile. A closed gate (or another live slot) takes no claim and makes NO
-     *    storage call: the loader returns before step 2.
-     * 2. **Read**, under [saveLock], after re-checking (under [stateLock], inside [saveLock]) that the
-     *    claim is still this loader's (same profile, same generation). See the comment at the read.
-     * 3. **Publish** in a live-view step (it cannot land after a slot write), iff the live slot is
-     *    the profile and the generation is unchanged.
-     * 4. **Release** in `finally`: on every exit that published nothing (a refused publication, a
-     *    claim overtaken before the read, or an exception, which propagates), the claim is released
-     *    iff it is still this loader's: same profile, same generation, nothing published over it.
+     *    the active profile, and issued a unique id ([loaderClaimId]). A closed gate (or another
+     *    live slot) takes no claim and makes NO storage call: the loader returns before step 2.
+     * 2. **Read**, under [saveLock], iff the claim is still this loader's ([simklLoaderClaim],
+     *    decided under [stateLock] inside [saveLock]). The read was admitted with the gate open (at
+     *    the claim); the gate may have closed since, and the read is ordered against the wipe's
+     *    clear by [saveLock] (see the comment at the read).
+     * 3. **Publish** in a live-view step (it cannot land after a slot write), iff the claim is still
+     *    this loader's and the gate is live on its profile; otherwise the owner releases it there.
+     * 4. **Release** in `finally`, iff the claim is still this loader's (an exception, or a claim
+     *    overtaken before the read). A release clears the current id, so it happens at most once,
+     *    and a loader whose claim was released or replaced (a later claim on the same profile and
+     *    generation is another id) can neither read, publish nor release.
      * Never called under the commit lock, the auth lock or a sync lock.
      */
     private fun ensureLoadedBarrier() {
         var logDeferred = false
-        val request = IdentityGate.withLiveView { view ->
+        val claim = IdentityGate.withLiveView { view ->
             synchronized(stateLock) {
                 val active = ProfileRepository.activeProfileId
                 if (view.slot == null || view.slot != active) {
@@ -486,41 +489,42 @@ object SimklSyncRepository : TrackingProfileStore {
                         _state.value = SimklSyncUiState()
                     }
                     loadedProfileId = active
-                    profileGeneration.value to active
+                    nextLoaderClaimId += 1L
+                    loaderClaimId = nextLoaderClaimId
+                    SimklLoaderClaim(id = nextLoaderClaimId, generation = profileGeneration.value, profileId = active)
                 }
             }
         }
         if (logDeferred) log.i { "[Simkl] snapshot load deferred" }
-        val (generation, profileId) = request ?: return
-        var published = false
+        val mine = claim ?: return
+        val profileId = mine.profileId
         try {
             SimklTestHooks.pause(SimklTestHooks.INSIDE_SNAPSHOT_LOAD)
             // The read runs under saveLock (review B2). `loadPayload` is not always a pure read: on
             // tvOS it can MIGRATE a legacy defaults value or a legacy-root file into the current
             // snapshot file (`PayloadFileStore.load`). Unlocked, a loader paused between that read
             // and the migration write could, after an account wipe and the next account opening the
-            // same slot, write the old account's bytes into the new account's file. Under saveLock,
-            // against the wipe's registry clear (`TvOsProviderInstaller` → `TrackingProviderRegistry
-            // .clearLocalState()` → [clearLocalState], which takes saveLock and runs BEFORE the
-            // wipe's key and file sweep):
-            // - the clear ran first: it bumped the generation and reset the claim, so the re-check
-            //   below fails and this loader makes no storage call at all (and while the gate is
-            //   closed for the wipe no new claim is taken, step 1);
+            // same slot, write the old account's bytes into the new account's file. The read was
+            // admitted with the gate open (the claim step); it can run after the gate has closed,
+            // and is ordered against the wipe's registry clear by saveLock (`TvOsProviderInstaller`
+            // → `TrackingProviderRegistry.clearLocalState()` → [clearLocalState], which takes
+            // saveLock and runs BEFORE the wipe's key and file sweep):
+            // - the clear ran first: it bumped the generation and reset the claim, so the claim
+            //   decision below is Nothing and this loader makes no storage call at all (and while
+            //   the gate is closed for the wipe no new claim is taken, step 1);
             // - the clear runs after: it waits for the read and its migration write, and the sweep
             //   that follows it removes both the migrated file (`AppleFilePayloadStores.deleteAll`,
             //   the `SimklSync` directory under every root) and the legacy sources it was read from
             //   (the legacy roots' `SimklSync` directories and the `simkl_sync_snapshot_<n>` defaults
             //   keys, `AccountDataStores`); the publication is refused by the bumped generation.
             // Lock order: no commit lock, auth lock or stateLock is held when saveLock is taken; under
-            // saveLock only stateLock (the re-check) and storage are taken, never the commit lock.
+            // saveLock only stateLock (the decision) and storage are taken, never the commit lock.
             // The install and the credential clears (commit → authLock → saveLock) can now wait for
             // this read, as they already wait for a snapshot write (10.16.7).
             var read = false
             val payload = synchronized(saveLock) {
-                val stillClaimed = synchronized(stateLock) {
-                    loadedProfileId == profileId && profileGeneration.value == generation
-                }
-                if (stillClaimed) {
+                val action = synchronized(stateLock) { loaderClaimActionLocked(mine, SimklLoaderStage.BeforeRead, liveOnProfile = false) }
+                if (action == SimklLoaderAction.Read) {
                     read = true
                     SimklTestHooks.pause(SimklTestHooks.INSIDE_SNAPSHOT_READ)
                     SimklSyncStorage.loadPayload(profileId)
@@ -528,8 +532,8 @@ object SimklSyncRepository : TrackingProfileStore {
                     null
                 }
             }
-            // Overtaken before the read (a clear reset the claim, or the install released it): the
-            // publication would be refused; nothing was read.
+            // Not this loader's claim any more (a clear reset it, the install released it): nothing
+            // was read, and the `finally` releases nothing.
             if (!read) return
             val snapshot = payload
                 ?.trim()
@@ -542,39 +546,67 @@ object SimklSyncRepository : TrackingProfileStore {
                 ?: SimklSyncSnapshot()
             SimklTestHooks.pause(SimklTestHooks.BEFORE_LOADER_PUBLICATION)
             var logRefused = false
-            published = IdentityGate.withLiveView { view ->
+            val published = IdentityGate.withLiveView { view ->
                 synchronized(stateLock) {
-                    if (view.slot == profileId && isCurrent(generation, profileId)) {
-                        _state.update { SimklSyncUiState(snapshot = snapshot, hasLoaded = true) }
-                        true
-                    } else {
-                        // Released in the same step (row 7); the `finally` below repeats it harmlessly.
-                        releaseOwnClaimLocked(profileId, generation)
-                        logRefused = loggedRefusals.add("simklSnapshotLoad|refused|$generation")
-                        false
+                    val live = view.slot == profileId && profileId == ProfileRepository.activeProfileId
+                    when (loaderClaimActionLocked(mine, SimklLoaderStage.AtPublication, live)) {
+                        SimklLoaderAction.Publish -> {
+                            _state.update { SimklSyncUiState(snapshot = snapshot, hasLoaded = true) }
+                            true
+                        }
+                        SimklLoaderAction.Release -> {
+                            // Released in the same step (row 7); the `finally` then finds no claim of its own.
+                            releaseLoaderClaimLocked()
+                            logRefused = loggedRefusals.add("simklSnapshotLoad|refused|${mine.generation}")
+                            false
+                        }
+                        // Not this loader's claim any more: it publishes nothing and releases nothing.
+                        SimklLoaderAction.Read, SimklLoaderAction.Nothing -> {
+                            logRefused = loggedRefusals.add("simklSnapshotLoad|refused|${mine.generation}")
+                            false
+                        }
                     }
                 }
             }
+            SimklTestHooks.pause(SimklTestHooks.AFTER_LOADER_PUBLICATION)
             if (published) {
                 SimklWatchDiagnostics.logSnapshot(stage = "cache-load", snapshot = snapshot)
             } else if (logRefused) {
                 log.i { "[Simkl] snapshot load refused profile=$profileId" }
             }
         } finally {
-            if (!published) synchronized(stateLock) { releaseOwnClaimLocked(profileId, generation) }
+            synchronized(stateLock) {
+                if (loaderClaimActionLocked(mine, SimklLoaderStage.OnExit, liveOnProfile = false) == SimklLoaderAction.Release) {
+                    releaseLoaderClaimLocked()
+                }
+            }
         }
     }
 
-    /**
-     * Releases the loader's claim iff it is still that loader's: same profile, no bump since it
-     * was taken (a bump either reset the claim or, for the install, released it), nothing
-     * published over it. A later loader's claim carries a later generation and is never touched.
-     * Under [stateLock].
-     */
-    private fun releaseOwnClaimLocked(profileId: Int, generation: Long) {
-        if (loadedProfileId == profileId && profileGeneration.value == generation && !_state.value.hasLoaded) {
-            loadedProfileId = null
-        }
+    /** One loader's claim: its unique id, the snapshot generation and the profile it was taken for. */
+    private class SimklLoaderClaim(val id: Long, val generation: Long, val profileId: Int)
+
+    /** The id of the claim the loader holds now; null = none. Under [stateLock]. */
+    private var loaderClaimId: Long? = null
+
+    /** The last claim id issued (monotonic). Under [stateLock]. */
+    private var nextLoaderClaimId: Long = 0L
+
+    /** [simklLoaderClaim] on the current claim id, published flag and generation. Under [stateLock]. */
+    private fun loaderClaimActionLocked(mine: SimklLoaderClaim, stage: SimklLoaderStage, liveOnProfile: Boolean): SimklLoaderAction =
+        simklLoaderClaim(
+            stage = stage,
+            mine = mine.id,
+            current = loaderClaimId,
+            published = _state.value.hasLoaded,
+            liveOnProfile = liveOnProfile,
+            generationMoved = profileGeneration.value != mine.generation,
+        )
+
+    /** Releases the current claim (only ever called for the owner's own, by [simklLoaderClaim]). Under [stateLock]. */
+    private fun releaseLoaderClaimLocked() {
+        loadedProfileId = null
+        loaderClaimId = null
     }
 
     /**

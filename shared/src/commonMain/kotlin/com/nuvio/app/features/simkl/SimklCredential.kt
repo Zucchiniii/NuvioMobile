@@ -320,3 +320,50 @@ internal sealed interface SimklAdmitted<out T> {
         is Dropped -> null
     }
 }
+
+// -------------------------------------------------------------------------
+// 13. The snapshot loader's claim (W4 C3 fix round 2, review A3)
+// -------------------------------------------------------------------------
+
+/** Where the snapshot loader asks whether its claim is still its own. */
+internal enum class SimklLoaderStage {
+    /** Under `saveLock`, right before the storage read. */
+    BeforeRead,
+
+    /** In the live-view step that publishes the bytes read. */
+    AtPublication,
+
+    /** The loader's `finally`: every exit, published or not. */
+    OnExit,
+}
+
+/** What the loader may do with its claim at a [SimklLoaderStage]. */
+internal enum class SimklLoaderAction { Read, Publish, Release, Nothing }
+
+/**
+ * The claim rule, one decision for the whole loader. A claim is the loader's own iff the CURRENT
+ * claim id is the one it was issued ([mine], unique per claim, issued under `stateLock`), the
+ * snapshot generation has not moved since (every reset and the install bump it, so a moved
+ * generation means the claim was reset or released by someone else), and nothing has published
+ * over it ([published]). An owner reads, then publishes iff the gate is live on its profile and
+ * releases otherwise; on exit it releases iff it still owns the claim (so a claim is released at
+ * most once: a release clears the current id). A loader that does not own the claim does nothing,
+ * whatever its profile and generation: a later claim on the same profile and generation is
+ * another id.
+ */
+internal fun simklLoaderClaim(
+    stage: SimklLoaderStage,
+    mine: Long,
+    current: Long?,
+    published: Boolean,
+    liveOnProfile: Boolean,
+    generationMoved: Boolean,
+): SimklLoaderAction {
+    val owns = current == mine && !generationMoved && !published
+    if (!owns) return SimklLoaderAction.Nothing
+    return when (stage) {
+        SimklLoaderStage.BeforeRead -> SimklLoaderAction.Read
+        SimklLoaderStage.AtPublication -> if (liveOnProfile) SimklLoaderAction.Publish else SimklLoaderAction.Release
+        SimklLoaderStage.OnExit -> SimklLoaderAction.Release
+    }
+}

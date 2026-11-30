@@ -66,6 +66,9 @@ internal object SimklTestHooks {
     /** W4 C3 fix round 1 (F1): a disconnect between the step that read its credential generation and its clear step (no lock held). */
     const val BEFORE_DISCONNECT_STEP = "beforeDisconnectStep"
 
+    /** W4 C3 fix round 2 (review A3): the snapshot loader after its publication step, before its `finally` (no lock held). */
+    const val AFTER_LOADER_PUBLICATION = "afterLoaderPublication"
+
     /** W4 C3 fix round 1 (F2): `invalidateProjections` in barrier mode, before its atomic update (no lock held). */
     const val BEFORE_PROJECTION_INVALIDATION = "beforeProjectionInvalidation"
 
