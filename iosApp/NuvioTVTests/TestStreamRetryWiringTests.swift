@@ -2,11 +2,12 @@ import XCTest
 import SharedCore
 @testable import NuvioTV
 
-/// Scope identity W5 (spec 11.4; design r2 P2-9, r3 finding 4): the test stream's press token
-/// travels through the real press (`PickerHandoff.pressTestStream`, the button's whole action), the
-/// real failure copy (`PlaybackFailoverPolicy.engineRetry` / `.returnAlert`, what `routeFailure`
-/// builds the alert from) and the real retry callback (`PickerHandoff.scheduleEngineRetry`, the
-/// alert button's whole action), to the gate. Only the seams are fakes.
+/// Scope identity W5 (spec 11.4; design r2 P2-9, r3 finding 4; code review r1 #2): the test stream's
+/// press token travels through the real press (`PickerHandoff.pressTestStream`, the button's whole
+/// action), the real failure copy (`PlaybackFailoverPolicy.engineRetry` / `.returnAlert`, what
+/// `routeFailure` builds the alert from) and the real alert button (`PickerHandoff.pressEngineRetry`,
+/// its whole action), to the gate. Only the seams are fakes. `StreamPickerHandoffShapeTests` holds
+/// the view's two buttons to those two calls.
 @MainActor
 final class TestStreamRetryWiringTests: XCTestCase {
     private let t = HandoffFixtures.token(epoch: 3)
@@ -15,6 +16,8 @@ final class TestStreamRetryWiringTests: XCTestCase {
     private var refused: [PlaybackContext] = []
     private var scheduled: [(delay: TimeInterval, fire: @MainActor () -> Void)] = []
     private var currentToken: IdentityToken?
+    /// What the alert button's hooks did, in order.
+    private var events: [String] = []
 
     private func handoff(_ fake: FakeHandoffGate) -> PickerHandoff {
         PickerHandoff(
@@ -45,19 +48,33 @@ final class TestStreamRetryWiringTests: XCTestCase {
         return retry
     }
 
+    /// The alert button, as the view wires it: dismiss, take the ticket, record the action, then the
+    /// delayed retry; `kept` counts the admitted retry's `onAdmit`.
+    private func pressAlertRetry(_ handoff: PickerHandoff, _ retry: PlaybackContext,
+                                 ticketAccepts: @escaping @MainActor () -> Bool = { true },
+                                 kept: @escaping @MainActor () -> Void = {}) {
+        handoff.pressEngineRetry(
+            retry,
+            dismissAlert: { self.events.append("dismiss") },
+            takeTicket: { self.events.append("ticket"); return ticketAccepts },
+            viewerActed: { self.events.append("acted:\($0)") },
+            onAdmit: { self.events.append("admit"); kept() })
+    }
+
     func testThePressCarriesItsTokenThroughTheEngineRetry() {
         currentToken = t
         let fake = FakeHandoffGate(openToken: t)
         let handoff = handoff(fake)
         let retry = pressAndFail(handoff)
         var admitted = 0
-        handoff.scheduleEngineRetry(retry, ticketAccepts: { true }, onAdmit: { admitted += 1 })
+        pressAlertRetry(handoff, retry, kept: { admitted += 1 })
         XCTAssertTrue(assigned.isEmpty, "nothing before the delay")
         scheduled.first?.fire()
         XCTAssertEqual(assigned.count, 1)
         XCTAssertTrue(HandoffFixtures.same(assigned.first?.pressToken, t), "the retry carries the press token")
         XCTAssertEqual(assigned.first?.forcedEngine, .mpv)
         XCTAssertEqual(admitted, 1)
+        XCTAssertEqual(events, ["dismiss", "ticket", "acted:engine retry", "admit"])
         XCTAssertEqual(fake.asked.count, 2, "the press and the retry each asked the gate")
         XCTAssertTrue(fake.asked.allSatisfy { $0.token.isEqual(self.t) })
     }
@@ -65,7 +82,7 @@ final class TestStreamRetryWiringTests: XCTestCase {
     func testTheRetryWaits0_35Seconds() {
         currentToken = t
         let handoff = handoff(FakeHandoffGate(openToken: t))
-        handoff.scheduleEngineRetry(pressAndFail(handoff), ticketAccepts: { true }, onAdmit: {})
+        pressAlertRetry(handoff, pressAndFail(handoff))
         XCTAssertEqual(scheduled.map(\.delay), [0.35])
     }
 
@@ -75,11 +92,12 @@ final class TestStreamRetryWiringTests: XCTestCase {
         let handoff = handoff(fake)
         let retry = pressAndFail(handoff)
         var admitted = 0
-        handoff.scheduleEngineRetry(retry, ticketAccepts: { true }, onAdmit: { admitted += 1 })
+        pressAlertRetry(handoff, retry, kept: { admitted += 1 })
         fake.move(to: .writesClosed) // a window closed the gate during the 0.35 s
         scheduled.first?.fire()
         XCTAssertTrue(assigned.isEmpty)
         XCTAssertEqual(admitted, 0, "a refused retry keeps nothing")
+        XCTAssertEqual(events, ["dismiss", "ticket", "acted:engine retry"], "no onAdmit on a refusal")
         XCTAssertEqual(refused.count, 1)
     }
 
@@ -95,7 +113,7 @@ final class TestStreamRetryWiringTests: XCTestCase {
             return XCTFail("no plan")
         }
         assigned = []
-        handoff.scheduleEngineRetry(plan.retry, ticketAccepts: { true }, onAdmit: {})
+        pressAlertRetry(handoff, plan.retry)
         scheduled.first?.fire()
         XCTAssertEqual(assigned.count, 1)
         XCTAssertTrue(HandoffFixtures.same(assigned.first?.pressToken, t))
@@ -116,7 +134,7 @@ final class TestStreamRetryWiringTests: XCTestCase {
         let handoff = handoff(fake)
         let retry = pressAndFail(handoff)
         let askedBefore = fake.asked.count
-        handoff.scheduleEngineRetry(retry, ticketAccepts: { false }, onAdmit: {})
+        pressAlertRetry(handoff, retry, ticketAccepts: { false })
         scheduled.first?.fire()
         XCTAssertTrue(assigned.isEmpty)
         XCTAssertEqual(fake.asked.count, askedBefore)
