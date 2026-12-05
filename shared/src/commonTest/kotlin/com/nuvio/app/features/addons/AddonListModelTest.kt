@@ -1,5 +1,6 @@
 package com.nuvio.app.features.addons
 
+import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.identity.AccountKey
 import com.nuvio.app.features.profiles.NuvioProfile
 import com.nuvio.app.features.profiles.ProfileAddonContext
@@ -927,6 +928,54 @@ class AddonListModelTest {
         assertTrue(sim.pushesScheduled.isEmpty())
         assertEquals(ListResult.Drop, sim.apply(ListEvent.Dispatch(sim.ticket(), DispatchKind.Ordinary(listB))).result)
         assertTrue(AddonListRules.seedingAllowed(sim.state, AccountKey.Guest("anon")))
+    }
+
+    @Test
+    fun pushEligibilityFollowsTheAuthStateLikeUpstream() {
+        // Upstream's AddonSyncEligibilityTest (c72103eca) cases, run through AccountKey.of and the
+        // reducer: only a registered account ever sends, and only after its pull applied rows.
+        val nonAccount = listOf(
+            AuthState.Loading,
+            AuthState.Unauthenticated,
+            AuthState.Authenticated("guest-id", null, isAnonymous = true),
+        )
+        for (state in nonAccount) {
+            val sim = Sim(ListId(AccountKey.of(state), 1))
+            sim.storage[1] = listA
+            sim.serve()
+            assertTrue(sim.fetches.isEmpty(), "$state fetched")
+            assertEquals(Hydration.Local, sim.state.hydration, "$state hydration")
+            sim.apply(ListEvent.Edit(sim.ticket(), toB))
+            assertEquals(listB, sim.state.list, "$state list")
+            assertTrue(sim.pushesScheduled.isEmpty(), "$state scheduled a push")
+            assertEquals(
+                ListResult.Drop,
+                sim.apply(ListEvent.Dispatch(sim.ticket(), DispatchKind.Ordinary(listB))).result,
+                "$state dispatch",
+            )
+        }
+
+        val member = AuthState.Authenticated("member-id", "member@example.com", isAnonymous = false)
+        val sim = Sim(ListId(AccountKey.of(member), 1))
+        sim.storage[1] = listA
+        sim.serve()
+        assertEquals(1, sim.fetches.size)
+        sim.apply(ListEvent.Edit(sim.ticket(), toB))
+        assertTrue(sim.pushesScheduled.isEmpty())
+        assertEquals(
+            ListResult.Drop,
+            sim.apply(ListEvent.Dispatch(sim.ticket(), DispatchKind.Ordinary(listB))).result,
+        )
+        sim.completePull(data = PullData.Rows(listA))
+        assertEquals(Hydration.ServerApplied, sim.state.hydration)
+        assertEquals(listA, sim.state.list)
+        sim.apply(ListEvent.Edit(sim.ticket(), toB))
+        assertEquals(1, sim.pushesScheduled.size)
+        assertEquals(listB, sim.pushesScheduled.single().snapshot)
+        assertEquals(
+            ListResult.Send(listB, null),
+            sim.apply(ListEvent.Dispatch(sim.ticket(), DispatchKind.Ordinary(listB))).result,
+        )
     }
 
     @Test
