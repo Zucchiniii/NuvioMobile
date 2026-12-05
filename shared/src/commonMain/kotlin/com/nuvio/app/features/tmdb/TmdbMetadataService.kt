@@ -327,7 +327,7 @@ object TmdbMetadataService {
             .filter {
                 it.mediaType == "tv" &&
                     (it.posterPath != null || it.backdropPath != null) &&
-                    !isTalkShowGuestAppearance(it.genreIds.orEmpty(), it.character)
+                    !isTalkShowGuestAppearance(it.genreIds.orEmpty(), it.character, it.episodeCount)
             }
             .sortedByDescending { it.voteAverage ?: 0.0 }
             .mapNotNull { credit ->
@@ -1837,11 +1837,15 @@ private fun englishCreditTitlesById(credits: TmdbPersonCombinedCreditsResponse?)
 }
 
 private const val TMDB_TALK_GENRE_ID = 10767
+// Fork: a presenter is often credited as plain "Self"; 10 or more episodes means a regular, not a guest.
+private const val TALK_SHOW_REGULAR_MIN_EPISODES = 10
 private val TALK_SHOW_HOST_CHARACTER_REGEX = Regex("\\b(co-?)?host(s|ess)?\\b", RegexOption.IGNORE_CASE)
 
-internal fun isTalkShowGuestAppearance(genreIds: List<Int>, character: String?): Boolean {
+internal fun isTalkShowGuestAppearance(genreIds: List<Int>, character: String?, episodeCount: Int?): Boolean {
     if (genreIds.none { it == TMDB_TALK_GENRE_ID }) return false
-    return character?.let { TALK_SHOW_HOST_CHARACTER_REGEX.containsMatchIn(it) } != true
+    if (character?.let { TALK_SHOW_HOST_CHARACTER_REGEX.containsMatchIn(it) } == true) return false
+    if (episodeCount != null && episodeCount >= TALK_SHOW_REGULAR_MIN_EPISODES) return false
+    return true
 }
 
 internal fun containsCjkOrHangul(text: String): Boolean {
@@ -2616,6 +2620,7 @@ private data class TmdbPersonCreditCast(
     @SerialName("vote_average") val voteAverage: Double? = null,
     val popularity: Double? = null,
     @SerialName("genre_ids") val genreIds: List<Int>? = null,
+    @SerialName("episode_count") val episodeCount: Int? = null,
 )
 
 @Serializable

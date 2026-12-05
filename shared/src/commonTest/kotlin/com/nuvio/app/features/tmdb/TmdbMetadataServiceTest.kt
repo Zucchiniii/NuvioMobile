@@ -24,14 +24,25 @@ class TmdbMetadataServiceTest {
 
     @Test
     fun isTalkShowGuestAppearanceSkipsTalkShowGuestsButKeepsHostsAndOtherSeries() {
-        assertTrue(isTalkShowGuestAppearance(listOf(10767, 35), "Self - Guest"))
-        assertTrue(isTalkShowGuestAppearance(listOf(10767), "Self"))
-        assertTrue(isTalkShowGuestAppearance(listOf(10767), null))
-        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Self - Host"))
-        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Co-Host"))
-        assertFalse(isTalkShowGuestAppearance(listOf(18, 80), "Self"))
-        assertFalse(isTalkShowGuestAppearance(emptyList(), "Detective Ghost"))
-        assertTrue(isTalkShowGuestAppearance(listOf(10767), "Ghost"))
+        assertTrue(isTalkShowGuestAppearance(listOf(10767, 35), "Self - Guest", null))
+        assertTrue(isTalkShowGuestAppearance(listOf(10767), "Self", null))
+        assertTrue(isTalkShowGuestAppearance(listOf(10767), null, null))
+        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Self - Host", null))
+        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Co-Host", null))
+        assertFalse(isTalkShowGuestAppearance(listOf(18, 80), "Self", null))
+        assertFalse(isTalkShowGuestAppearance(emptyList(), "Detective Ghost", null))
+        assertTrue(isTalkShowGuestAppearance(listOf(10767), "Ghost", null))
+    }
+
+    @Test
+    fun talkShowRegularsAreKeptByEpisodeCount() {
+        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Self", 10))
+        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Self", 250))
+        assertTrue(isTalkShowGuestAppearance(listOf(10767), "Self", 9))
+        assertTrue(isTalkShowGuestAppearance(listOf(10767), "Self", null))
+        assertFalse(isTalkShowGuestAppearance(listOf(10767), null, 40))
+        assertFalse(isTalkShowGuestAppearance(listOf(18), "Self", 1))
+        assertFalse(isTalkShowGuestAppearance(listOf(10767), "Self - Host", 1))
     }
 
     @Test
