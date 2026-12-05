@@ -481,7 +481,9 @@ fun filterAddonSubtitlesForSettings(
     if (!shouldFilter) return subtitles
 
     val targets = preferredSubtitleTargetsForSettings(settings)
-    if (targets.isEmpty()) return emptyList()
+    // Upstream 6a84ee48c (first half): with no preferred language the option has nothing to filter
+    // on, so it does nothing instead of hiding every add-on subtitle.
+    if (targets.isEmpty()) return subtitles
 
     return subtitles.filter { subtitle ->
         targets.any { target ->
