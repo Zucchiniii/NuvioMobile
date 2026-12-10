@@ -278,11 +278,16 @@ final class AetherTVPlayerViewController: UIViewController {
         playerSettings = PlayerSettingsRepository.shared.uiState.value_ as? PlayerSettingsUiState
 
         if let session {
+            // Text subtitles look as Settings › Accessibility › Subtitles & Captioning sets them on this
+            // Apple TV (`installLifecycleObservers` follows changes); the app's settings place them.
+            let systemStyle = SystemCaptionStyle.read()
             let overlay = AetherSubtitleOverlayModel(
                 clock: session.clock,
                 cues: session.$cues.eraseToAnyPublisher(),
                 activeTrackID: session.$activeSubtitleID.eraseToAnyPublisher(),
-                style: playerSettings.map { AetherSubtitleStyle.input(from: $0.subtitleStyle) } ?? .default,
+                style: playerSettings.map { AetherSubtitleStyle.input(from: $0.subtitleStyle, system: systemStyle) }
+                    ?? AetherSubtitleStyle.Input(system: systemStyle,
+                                                 bottomOffset: AetherSubtitleStyle.Input.default.bottomOffset),
                 aspectMode: .fit)
             subtitleOverlay = overlay
             let host = UIHostingController(rootView: AetherSurfaceRoot(surface: session.surface, subtitles: overlay))
@@ -1560,6 +1565,16 @@ extension AetherTVPlayerViewController: AetherReturnHost {
                 self?.appBecameActive()
             }
         })
+        // The Apple TV's subtitle style changed (the user went to Settings and came back): redraw.
+        lifecycleObservers.append(center.addObserver(forName: SystemCaptionStyle.changedNotification,
+                                                     object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refreshSystemCaptionStyle() }
+        })
+    }
+
+    /// Re-reads Settings › Accessibility › Subtitles & Captioning; the overlay redraws only on a change.
+    private func refreshSystemCaptionStyle() {
+        subtitleOverlay?.setSystemStyle(SystemCaptionStyle.read())
     }
 
     func removeLifecycleObservers() {
@@ -1574,6 +1589,8 @@ extension AetherTVPlayerViewController: AetherReturnHost {
 
     private func appBecameActive() {
         guard !teardownDone, !handedOff else { return }
+        // Also here: a change made while the app was suspended may arrive without the notification.
+        refreshSystemCaptionStyle()
         returnRunner?.becameActive()
     }
 

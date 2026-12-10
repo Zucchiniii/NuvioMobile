@@ -3,62 +3,80 @@ import XCTest
 import SharedCore
 @testable import NuvioTV
 
-/// Aether (Phase 1), plan section 5: the subtitle style mapped onto the overlay's text style
+/// Aether (Phase 1), plan section 5: the Apple TV's subtitle style mapped onto the overlay's text style
 /// (`AetherSubtitleStyle`) and the overlay geometry (`AetherSubtitleLayout`).
 final class AetherSubtitleStyleTests: XCTestCase {
 
-    private func input(text: Int64 = 0xFFFF_FFFF, bg: Int64 = 0, outline: Bool = true, bold: Bool = false,
-                       sp: Int = 18, outlineARGB: Int64 = 0xFF00_0000, outlineWidth: Int = 2,
-                       bottomOffset: Int = 20) -> AetherSubtitleStyle.Input {
-        .init(base: .init(textARGB: text, backgroundARGB: bg, outlineEnabled: outline, bold: bold, fontSizeSp: sp),
-              outlineARGB: outlineARGB, outlineWidth: outlineWidth, bottomOffset: bottomOffset)
+    private func input(_ system: SystemCaptionStyle = .default, bottomOffset: Int = 20) -> AetherSubtitleStyle.Input {
+        .init(system: system, bottomOffset: bottomOffset)
+    }
+
+    private func system(text: Int64 = 0xFFFF_FFFF, bg: Int64 = 0, window: Int64 = 0x8000_0000, radius: Double = 8,
+                        size: Double = 1, edge: SystemCaptionStyle.Edge = .none,
+                        face: SystemCaptionStyle.Face = .system(weight: 0.23)) -> SystemCaptionStyle {
+        SystemCaptionStyle(textARGB: text, backgroundARGB: bg, windowARGB: window, windowCornerRadius: radius,
+                           relativeSize: size, edge: edge, face: face)
     }
 
     // MARK: Mapping
 
-    func testInputFromSharedStateCarriesEveryField() {
+    func testInputTakesTheSystemLookAndOnlyTheAppBottomOffset() {
         let s = SubtitleStyleState(textColor: 0xFFFF_FF00, backgroundColor: 0x8000_0000, outlineColor: 0xFF11_2233,
-                                   outlineEnabled: false, outlineWidth: 4, bold: true, fontSizeSp: 24,
+                                   outlineEnabled: false, outlineWidth: 4, bold: true, fontSizeSp: 30,
                                    bottomOffset: 120, stripSdh: false, useForcedSubtitles: false,
                                    showOnlyPreferredLanguages: false)
-        let i = AetherSubtitleStyle.input(from: s)
-        XCTAssertEqual(i.base, NativeSubtitleStyle.input(from: s), "the native input is reused as is")
-        XCTAssertEqual(i.outlineARGB, 0xFF11_2233)
-        XCTAssertEqual(i.outlineWidth, 4)
+        let look = system(text: 0xFF00_FFFF, size: 0.75, edge: .dropShadow)
+        let i = AetherSubtitleStyle.input(from: s, system: look)
+        XCTAssertEqual(i.system, look, "colour, size, bold and outline of the app settings are not used")
         XCTAssertEqual(i.bottomOffset, 120)
-        XCTAssertEqual(AetherSubtitleStyle.input(from: SubtitleStyleState.companion.DEFAULT), .default)
+        XCTAssertEqual(AetherSubtitleStyle.input(from: SubtitleStyleState.companion.DEFAULT, system: .default), .default)
     }
 
     func testDefaultsAt1080() {
         let s = AetherSubtitleStyle.resolve(.default, height: 1080)
-        XCTAssertEqual(s.fontPoints, 82.5, accuracy: 0.001, "55 / 720 x 1080 at 100 %")
-        XCTAssertEqual(s.outlinePoints, 4.5, accuracy: 0.001, "2 x 1.5 = 3 on the 720 scale")
+        XCTAssertEqual(s.fontPoints, 54, accuracy: 0.001, "5 % of a full-height 1080 picture at 100 %")
+        XCTAssertEqual(s.outlinePoints, 0, "Apple's default style has no edge")
+        XCTAssertNil(s.shadow)
         XCTAssertEqual(s.bottomPadding, (0.08 * 2 / 3 + 0.02) * 1080, accuracy: 0.001)
         XCTAssertEqual(s.textARGB, 0xFFFF_FFFF)
-        XCTAssertEqual(s.outlineARGB, 0xFF00_0000)
         XCTAssertFalse(s.showsBackground)
-        XCTAssertFalse(s.bold)
+        XCTAssertTrue(s.showsWindow, "the half-transparent window")
+        XCTAssertEqual(s.windowCornerRadius, 8, accuracy: 0.001)
+        XCTAssertEqual(s.face, .system(weight: 0.23))
     }
 
-    func testSizeUsesTheNativeClamp() {
-        XCTAssertEqual(AetherSubtitleStyle.fontPoints(sp: 30, height: 720), 55 * NativeSubtitleStyle.relativeSize(sp: 30) / 100,
-                       accuracy: 0.001)
-        XCTAssertEqual(AetherSubtitleStyle.fontPoints(sp: 1, height: 720), 55 * 0.65, accuracy: 0.001, "65 % floor")
-        XCTAssertEqual(AetherSubtitleStyle.fontPoints(sp: 200, height: 720), 55 * 2.22, accuracy: 0.001, "222 % ceiling")
-        XCTAssertEqual(AetherSubtitleStyle.fontPoints(sp: 18, height: 2160), 165, accuracy: 0.001, "scales with height")
+    func testSizeFollowsTheTextSizeAndThePictureHeight() {
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(size: 1.5)), height: 1080).fontPoints, 81, accuracy: 0.001)
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(size: 0.5)), height: 1080).fontPoints, 27, accuracy: 0.001)
+        XCTAssertEqual(AetherSubtitleStyle.resolve(.default, height: 1080, pictureHeight: 800).fontPoints, 40,
+                       accuracy: 0.001, "a 2.39:1 picture letterboxed to 800 pt")
+        XCTAssertEqual(AetherSubtitleStyle.resolve(.default, height: 1080, pictureHeight: 1400).fontPoints, 54,
+                       accuracy: 0.001, "a cropped (Fill) picture counts as the screen")
+        XCTAssertEqual(AetherSubtitleStyle.resolve(.default, height: 1080, pictureHeight: 0).fontPoints, 54,
+                       accuracy: 0.001, "no picture yet = the screen")
+        XCTAssertEqual(AetherSubtitleStyle.resolve(.default, height: 2160).fontPoints, 108, accuracy: 0.001)
+        XCTAssertEqual(AetherSubtitleStyle.fontPoints(relativeSize: 0, pictureHeight: 1080), 54, accuracy: 0.001,
+                       "an unset size is 100 %")
+        XCTAssertEqual(AetherSubtitleStyle.fontPoints(relativeSize: 10, pictureHeight: 1080), 216, accuracy: 0.001,
+                       "clamped to 400 %")
     }
 
-    func testOutlineColourAndWidthApply() {
-        let wide = AetherSubtitleStyle.resolve(input(outlineARGB: 0x8033_6699, outlineWidth: 5), height: 720)
-        XCTAssertEqual(wide.outlinePoints, 7, accuracy: 0.001, "Int(5 x 1.5) = 7, truncated as mpv")
-        XCTAssertEqual(AetherSubtitleStyle.resolve(input(outlineWidth: 3), height: 720).outlinePoints, 4,
-                       accuracy: 0.001)
-        XCTAssertEqual(wide.outlineOpacity, 128.0 / 255, accuracy: 0.0001, "alpha applied once to the ring")
-        XCTAssertEqual(wide.outlineARGB, 0x8033_6699)
-        XCTAssertEqual(AetherSubtitleStyle.resolve(input(outlineWidth: 0), height: 720).outlinePoints, 1,
-                       accuracy: 0.001, "mpv's minimum of 1 while the outline is on")
-        XCTAssertEqual(AetherSubtitleStyle.resolve(input(outline: false, outlineWidth: 5), height: 720).outlinePoints, 0,
-                       "off draws no outline")
+    func testEdgeStyles() {
+        let uniform = AetherSubtitleStyle.resolve(input(system(edge: .uniform)), height: 1080)
+        XCTAssertEqual(uniform.outlinePoints, 2.7, accuracy: 0.001, "5 % of 54 pt")
+        XCTAssertNil(uniform.shadow)
+        XCTAssertEqual(AetherSubtitleStyle.outlinePoints(edge: .uniform, fontPoints: 10), 1, accuracy: 0.001,
+                       "at least 1 pt")
+        XCTAssertEqual(AetherSubtitleStyle.outlinePoints(edge: .dropShadow, fontPoints: 54), 0)
+        XCTAssertEqual(AetherSubtitleStyle.edgeShadow(edge: .raised, fontPoints: 50),
+                       .init(x: -3, y: -3, radius: 3), "up and left")
+        XCTAssertEqual(AetherSubtitleStyle.edgeShadow(edge: .depressed, fontPoints: 50),
+                       .init(x: 3, y: 3, radius: 3), "down and right")
+        XCTAssertEqual(AetherSubtitleStyle.edgeShadow(edge: .dropShadow, fontPoints: 50),
+                       .init(x: 0, y: 4, radius: 3), "straight down")
+        XCTAssertNil(AetherSubtitleStyle.edgeShadow(edge: .none, fontPoints: 50))
+        XCTAssertNil(AetherSubtitleStyle.edgeShadow(edge: .uniform, fontPoints: 50))
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(edge: .none)), height: 1080).outlinePoints, 0)
     }
 
     func testOutlineOffsetsRingAtTheWidth() {
@@ -84,16 +102,39 @@ final class AetherSubtitleStyleTests: XCTestCase {
         XCTAssertEqual(s.bottomPadding, 90, "never inside the safe area")
         let raised = AetherSubtitleStyle.resolve(input(bottomOffset: 200), height: 1080, safeAreaBottom: 60)
         XCTAssertEqual(raised.bottomPadding, (base + 0.2) * 1080, accuracy: 0.001)
+        let letterboxed = AetherSubtitleStyle.resolve(input(bottomOffset: 200), height: 1080, pictureHeight: 800)
+        XCTAssertEqual(letterboxed.bottomPadding, (base + 0.2) * 1080, accuracy: 0.001,
+                       "the position follows the screen, not the picture")
     }
 
-    func testBackgroundBoxAndColours() {
-        let semi = AetherSubtitleStyle.resolve(input(bg: 0x8000_0000), height: 1080)
-        XCTAssertTrue(semi.showsBackground)
-        XCTAssertTrue(AetherSubtitleStyle.resolve(input(bg: 0xFF00_0000, outline: false), height: 1080).showsBackground)
-        XCTAssertFalse(AetherSubtitleStyle.resolve(input(bg: 0x00FF_FFFF), height: 1080).showsBackground,
+    func testBackgroundWindowAndColours() {
+        XCTAssertTrue(AetherSubtitleStyle.resolve(input(system(bg: 0x8000_0000)), height: 1080).showsBackground)
+        XCTAssertFalse(AetherSubtitleStyle.resolve(input(system(bg: 0x00FF_FFFF)), height: 1080).showsBackground,
                        "alpha 0 is no box whatever the colour")
+        XCTAssertFalse(AetherSubtitleStyle.resolve(input(system(window: 0x0000_0000)), height: 1080).showsWindow)
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(radius: 100)), height: 1080).windowCornerRadius, 27,
+                       accuracy: 0.001, "never rounder than half the font size")
+        let faded = AetherSubtitleStyle.resolve(input(system(text: 0x80FF_FF00)), height: 1080)
+        XCTAssertEqual(faded.textOpacity, 128.0 / 255, accuracy: 0.0001, "text opacity applied once to text and edge")
         XCTAssertEqual(AetherSubtitleStyle.alpha(0x80FF_FFFF), 0x80)
-        XCTAssertTrue(AetherSubtitleStyle.resolve(input(bold: true), height: 1080).bold)
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(face: .named("Courier"))), height: 1080).face,
+                       .named("Courier"))
+    }
+
+    func testFontWeightIsTheNearestSwiftUIWeight() {
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(0.23), .medium)
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(0), .regular)
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(0.4), .bold)
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(0.1), .regular)
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(0.37), .bold, "0.37 is nearer bold (0.4) than semibold (0.3)")
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(-1), .ultraLight)
+        XCTAssertEqual(AetherSubtitleStyle.fontWeight(1), .black)
+    }
+
+    func testCueRowsAreItsLines() {
+        XCTAssertEqual(AetherSubtitleLine.rows("One\nTwo"), ["One", "Two"], "each row gets its own line background")
+        XCTAssertEqual(AetherSubtitleLine.rows("Single"), ["Single"])
+        XCTAssertEqual(AetherSubtitleLine.rows("A\n\nB"), ["A", "B"])
     }
 
     // MARK: Geometry

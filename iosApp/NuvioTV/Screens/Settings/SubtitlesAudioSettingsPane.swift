@@ -13,6 +13,13 @@ struct SubtitlesAudioSettingsPane: View {
 
     var body: some View {
         SettingsSection(String(localized: "Subtitles")) {
+            if model.aetherEngine {
+                // Aether draws text subtitles in the Apple TV's own style (`SystemCaptionStyle`).
+                Text("With the Aether engine on, text subtitles look the way Apple TV Settings › Accessibility › Subtitles & Captioning › Style sets them. The rows below apply to mpv and the Apple TV player.")
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .frame(maxWidth: 1100, alignment: .leading)
+            }
             if let style = model.subtitleStyle {
                 SubtitleAppearanceControls(
                     style: style,

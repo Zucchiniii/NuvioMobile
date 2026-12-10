@@ -1,93 +1,111 @@
 import CoreGraphics
+import CoreText
 import SharedCore
 import SwiftUI
 
-/// Aether (Phase 1), plan section 5: the app's subtitle style (Settings › Subtitles, the shared
-/// `SubtitleStyleState`) mapped onto the text style `AetherSubtitleOverlay` draws. Pure, so it unit-tests
-/// without a player (`AetherSubtitleStyleTests`).
+/// The text style `AetherSubtitleOverlay` draws: the Apple TV's own subtitle style (Settings ›
+/// Accessibility › Subtitles & Captioning › Style, read by `SystemCaptionStyle`), the style the Apple TV
+/// player follows. Font, size, text colour and opacity, line background, window and edge all come from
+/// there; only the vertical position stays the app's (the shared `SubtitleStyleState.bottomOffset`). Pure,
+/// so it unit-tests without a player (`AetherSubtitleStyleTests`).
 ///
-/// It builds on `NativeSubtitleStyle` rather than copying it: the text colour, background, outline switch,
-/// bold and size come through `NativeSubtitleStyle.Input`, and the size goes through the same
-/// `NativeSubtitleStyle.relativeSize(sp:)` clamp (65…222 %). Because this overlay draws the text itself,
-/// the three values CMTextMarkup has no key for apply here too: the outline colour, the outline width and
-/// the bottom offset.
-///
-/// Mapping, for a drawing area `height` points tall (the full player view, 1080 on Apple TV):
-/// - font: mpv's base `sub-font-size` 55 on its 720-line scale, times the relative size, so 18 sp at
-///   1080 is 82.5 pt, the size the mpv route draws (mpv clamps 36…122 on that scale, which is the same
-///   65…222 % band);
-/// - outline: mpv's `sub-outline-size` (`max(1, Int(width × 1.5))` on the 720 scale, truncated as the
-///   Android and tvOS mpv routes do), 0 when the outline is off, in `outlineARGB`;
-/// - background: a box behind each cue whenever its alpha is not 0, outline on or off (the native
-///   route's per-glyph box and the Android overlay's caption background; mpv's libass only boxes with the
-///   outline off);
+/// Mapping, for a drawing area `height` points tall (the full player view, 1080 on Apple TV) showing a
+/// picture `pictureHeight` points tall:
+/// - font: 5 % of the picture height times the style's text size (the WebVTT base size, the one AVKit
+///   and Safari draw captions at), so 54 pt for a full-height 1080 picture at 100 %;
+/// - edge: uniform draws an outline ring 5 % of the font size wide (at least 1 pt); raised, depressed and
+///   drop shadow draw one black shadow, close to how Safari renders the same settings;
+/// - background: a box behind each line of text; window: a rounded box behind the whole cue, each only
+///   when its alpha is not 0;
 /// - bottom offset: the Android overlay rule (`PlayerEngine.android` `applySubtitleStyle`): a base
 ///   padding of 8 % × 2/3 of the height plus `bottomOffset / 1000` clamped to 0…0.2, the sum clamped to
-///   0…0.4, and never less than the safe-area bottom inset. (The tvOS mpv route places the line with
-///   `sub-pos` instead, about 20 pt lower at the default offset; the overlay follows the phone's own
-///   overlay rule on purpose, and the safe-area floor dominates at small offsets on both.)
+///   0…0.4, and never less than the safe-area bottom inset.
 nonisolated struct AetherSubtitleStyle: Equatable, Sendable {
-    /// The settings the overlay needs: the native input plus what only a self-drawn overlay can apply.
+    /// What the overlay needs: the system style plus the app's bottom offset.
     struct Input: Equatable, Sendable {
-        var base: NativeSubtitleStyle.Input
-        var outlineARGB: Int64
-        var outlineWidth: Int
+        var system: SystemCaptionStyle
         var bottomOffset: Int
 
-        static let `default` = Input(base: .default, outlineARGB: 0xFF00_0000, outlineWidth: 2, bottomOffset: 20)
+        static let `default` = Input(system: .default, bottomOffset: 20)
     }
 
-    /// mpv's `sub-font-size` default on its 720-line scale.
-    static let mpvBaseFontSize: Double = 55
-    /// mpv's scale: subtitle sizes are given for a 720-line window.
-    static let mpvScaleHeight: Double = 720
-    /// `MPV_SUBTITLE_OUTLINE_SIZE_SCALE` (Android) and `MPVPlayerView.subtitleOutlineSize`.
-    static let outlineWidthScale: Double = 1.5
+    /// One text shadow, in points.
+    struct Shadow: Equatable, Sendable {
+        var x: CGFloat
+        var y: CGFloat
+        var radius: CGFloat
+    }
+
+    /// The WebVTT base font size: 5 % of the picture height.
+    static let baseFontFraction: Double = 0.05
+    /// The uniform edge's width per point of font size.
+    static let outlineFraction: Double = 0.05
     /// ExoPlayer's `SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION` (0.08) × 2/3, as the Android overlay.
     static let baseBottomPaddingFraction: Double = 0.08 * 2.0 / 3.0
     static let maxOffsetFraction: Double = 0.2
     static let maxBottomPaddingFraction: Double = 0.4
 
+    /// Text colour; its alpha is the text opacity, applied once to the text and its edge together.
     var textARGB: Int64
     var backgroundARGB: Int64
-    var outlineARGB: Int64
-    var bold: Bool
+    var windowARGB: Int64
+    var windowCornerRadius: CGFloat
+    var face: SystemCaptionStyle.Face
     var fontPoints: CGFloat
-    /// 0 = no outline.
+    /// The uniform edge's width; 0 for every other edge style.
     var outlinePoints: CGFloat
+    /// Raised, depressed or drop shadow; nil otherwise.
+    var shadow: Shadow?
     /// From the bottom of the drawing area to the bottom of the lowest text cue.
     var bottomPadding: CGFloat
 
     var showsBackground: Bool { Self.alpha(backgroundARGB) != 0 }
+    var showsWindow: Bool { Self.alpha(windowARGB) != 0 }
 
-    static func input(from s: SubtitleStyleState) -> Input {
-        Input(base: NativeSubtitleStyle.input(from: s), outlineARGB: s.outlineColor,
-              outlineWidth: Int(s.outlineWidth), bottomOffset: Int(s.bottomOffset))
+    static func input(from s: SubtitleStyleState, system: SystemCaptionStyle) -> Input {
+        Input(system: system, bottomOffset: Int(s.bottomOffset))
     }
 
-    static func resolve(_ i: Input, height: CGFloat, safeAreaBottom: CGFloat = 0) -> AetherSubtitleStyle {
+    /// `pictureHeight`: the displayed video's height, clamped to `height` (a picture cropped by Fill or
+    /// Zoom counts as the screen); nil or not positive = `height`.
+    static func resolve(_ i: Input, height: CGFloat, pictureHeight: CGFloat? = nil,
+                        safeAreaBottom: CGFloat = 0) -> AetherSubtitleStyle {
         let h = max(0, Double(height))
+        let picture = pictureHeight.map { min(h, Double($0)) }.flatMap { $0 > 0 && $0.isFinite ? $0 : nil } ?? h
+        let font = fontPoints(relativeSize: i.system.relativeSize, pictureHeight: picture)
         return AetherSubtitleStyle(
-            textARGB: i.base.textARGB,
-            backgroundARGB: i.base.backgroundARGB,
-            outlineARGB: i.outlineARGB,
-            bold: i.base.bold,
-            fontPoints: CGFloat(fontPoints(sp: i.base.fontSizeSp, height: h)),
-            outlinePoints: CGFloat(outlinePoints(enabled: i.base.outlineEnabled, width: i.outlineWidth, height: h)),
+            textARGB: i.system.textARGB,
+            backgroundARGB: i.system.backgroundARGB,
+            windowARGB: i.system.windowARGB,
+            windowCornerRadius: CGFloat(min(i.system.windowCornerRadius, font / 2)),
+            face: i.system.face,
+            fontPoints: CGFloat(font),
+            outlinePoints: CGFloat(outlinePoints(edge: i.system.edge, fontPoints: font)),
+            shadow: edgeShadow(edge: i.system.edge, fontPoints: font),
             bottomPadding: max(max(0, safeAreaBottom), CGFloat(bottomPaddingFraction(bottomOffset: i.bottomOffset) * h))
         )
     }
 
-    /// Font size in points: 55 / 720 × height × the native relative size (65…222 %).
-    static func fontPoints(sp: Int, height: Double) -> Double {
-        mpvBaseFontSize / mpvScaleHeight * height * NativeSubtitleStyle.relativeSize(sp: sp) / 100
+    /// Font size in points: 5 % of the picture height times the text size.
+    static func fontPoints(relativeSize: Double, pictureHeight: Double) -> Double {
+        baseFontFraction * max(0, pictureHeight) * SystemCaptionStyle.relativeSize(relativeSize)
     }
 
-    /// Outline width in points, 0 when off: mpv's truncated `max(1, Int(width × 1.5))` on the 720 scale.
-    static func outlinePoints(enabled: Bool, width: Int, height: Double) -> Double {
-        guard enabled else { return 0 }
-        let mpvSize = Double(max(1, Int(Double(max(0, width)) * outlineWidthScale)))
-        return mpvSize / mpvScaleHeight * height
+    /// The outline ring's width: 5 % of the font size, at least 1 pt, for the uniform edge only.
+    static func outlinePoints(edge: SystemCaptionStyle.Edge, fontPoints: Double) -> Double {
+        edge == .uniform ? max(1, fontPoints * outlineFraction) : 0
+    }
+
+    /// The black shadow of the raised (up and left), depressed (down and right) and drop shadow (down)
+    /// edges, in points for a font `fontPoints` tall.
+    static func edgeShadow(edge: SystemCaptionStyle.Edge, fontPoints f: Double) -> Shadow? {
+        let offset = CGFloat(f * 0.06), blur = CGFloat(f * 0.06)
+        switch edge {
+        case .raised: return Shadow(x: -offset, y: -offset, radius: blur)
+        case .depressed: return Shadow(x: offset, y: offset, radius: blur)
+        case .dropShadow: return Shadow(x: 0, y: CGFloat(f * 0.08), radius: blur)
+        case .none, .uniform: return nil
+        }
     }
 
     /// The Android overlay's bottom padding fraction for a `bottomOffset` (0…200 on the phone).
@@ -107,6 +125,15 @@ nonisolated struct AetherSubtitleStyle: Equatable, Sendable {
         }
     }
 
+    /// The nearest SwiftUI weight to a CoreText weight (−1…1; regular 0, medium 0.23, bold 0.4).
+    static func fontWeight(_ w: Double) -> Font.Weight {
+        let table: [(Double, Font.Weight)] = [
+            (-0.8, .ultraLight), (-0.6, .thin), (-0.4, .light), (0, .regular), (0.23, .medium),
+            (0.3, .semibold), (0.4, .bold), (0.56, .heavy), (0.62, .black),
+        ]
+        return table.min { abs($0.0 - w) < abs($1.0 - w) }?.1 ?? .regular
+    }
+
     static func alpha(_ argb: Int64) -> Int64 { (argb >> 24) & 0xFF }
 
     /// A SwiftUI colour from a `SubtitleColor` ARGB long, in sRGB.
@@ -115,13 +142,22 @@ nonisolated struct AetherSubtitleStyle: Equatable, Sendable {
         return Color(.sRGB, red: c[1], green: c[2], blue: c[3], opacity: c[0])
     }
 
-    var textColor: Color { Self.color(textARGB) }
+    /// The text colour at full opacity; `textOpacity` is applied once to the text and its edge together,
+    /// so the outline copies under a see-through fill do not show through it.
+    var opaqueTextColor: Color { Self.color(textARGB | 0xFF00_0000) }
+    var textOpacity: Double { Double(Self.alpha(textARGB)) / 255 }
     var backgroundColor: Color { Self.color(backgroundARGB) }
-    var outlineColor: Color { Self.color(outlineARGB) }
-    /// The outline colour at full opacity; the ring's copies overlap, so the alpha is applied once to the
-    /// composited ring (`outlineOpacity`), not to each copy.
-    var opaqueOutlineColor: Color { Self.color(outlineARGB | 0xFF00_0000) }
-    var outlineOpacity: Double { Double(Self.alpha(outlineARGB)) / 255 }
+    var windowColor: Color { Self.color(windowARGB) }
+
+    /// The font at `fontPoints`, fixed size (no Dynamic Type).
+    var font: Font {
+        switch face {
+        case .system(let weight):
+            return .system(size: fontPoints, weight: Self.fontWeight(weight))
+        case .named(let name):
+            return Font(CTFontCreateWithName(name as CFString, fontPoints, nil))
+        }
+    }
 }
 
 /// Where the overlay draws, in the overlay's own coordinates. Pure geometry, unit-tested with the style.

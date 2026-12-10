@@ -15,7 +15,7 @@ import SwiftUI
 //         clock: session.clock,                                  // time: AetherClock.sourceSec only
 //         cues: session.$cues.eraseToAnyPublisher(),             // the engine's cue window
 //         activeTrackID: session.$activeSubtitleID.eraseToAnyPublisher(),   // which track a window is for
-//         style: AetherSubtitleStyle.input(from: settings.subtitleStyle),
+//         style: AetherSubtitleStyle.input(from: settings.subtitleStyle, system: .read()),
 //         aspectMode: .fit)
 //
 // and place the view in the player's ZStack, above the surface and below the chrome:
@@ -43,7 +43,9 @@ import SwiftUI
 //   cues only (a forced bitmap cue, or every cue of a forced track).
 // - Delay: `setDelay(sec)` with the panel's subtitle delay (same key and range as mpv). Positive shows
 //   later. Applied host-side: the cue at `sourceSec - delaySec` shows.
-// - Style: `setStyle(settings.subtitleStyle)` on every settings change (or `setStyleInput(_:)`).
+// - Style: the look is the Apple TV's (Settings › Accessibility › Subtitles & Captioning › Style):
+//   `setSystemStyle(.read())` on `SystemCaptionStyle.changedNotification`. `setStyle(settings.subtitleStyle)`
+//   on every app settings change only carries the bottom offset (or `setStyleInput(_:)` for both).
 // - Picture: `setPresentationSize(session.diagnostics.presentationSize)` when diagnostics change, and
 //   `setAspect(_:)` with the `PlayerAspectMode` in force (Fit in Phase 1; the Aspect pill is hidden on
 //   Aether), or `setAspect(_ aether: AetherAspect)` to mirror `session.aspect`. Only bitmap cues depend on
@@ -205,7 +207,17 @@ final class AetherSubtitleOverlayModel: ObservableObject {
         if changed { refresh() }
     }
 
-    func setStyle(_ state: SubtitleStyleState) { setStyleInput(AetherSubtitleStyle.input(from: state)) }
+    /// The app's subtitle settings changed: only the bottom offset is taken; the look stays the system's.
+    func setStyle(_ state: SubtitleStyleState) {
+        setStyleInput(AetherSubtitleStyle.input(from: state, system: styleInput.system))
+    }
+
+    /// The Apple TV's subtitle style changed (`SystemCaptionStyle.changedNotification`) or was re-read.
+    func setSystemStyle(_ system: SystemCaptionStyle) {
+        var input = styleInput
+        input.system = system
+        setStyleInput(input)
+    }
 
     func setStyleInput(_ input: AetherSubtitleStyle.Input) {
         if input != styleInput { styleInput = input }
@@ -267,11 +279,11 @@ struct AetherSubtitleOverlay: View {
         GeometryReader { proxy in
             let insets = proxy.safeAreaInsets
             let container = CGRect(origin: .zero, size: proxy.size)
-            let style = AetherSubtitleStyle.resolve(model.styleInput, height: proxy.size.height,
-                                                    safeAreaBottom: insets.bottom)
             let video = AetherSubtitleLayout.videoRect(container: container,
                                                        presentationSize: model.presentationSize,
                                                        mode: model.aspectMode)
+            let style = AetherSubtitleStyle.resolve(model.styleInput, height: proxy.size.height,
+                                                    pictureHeight: video.height, safeAreaBottom: insets.bottom)
             let items = AetherSubtitleOverlayItems(cues: model.activeCues)
             ZStack(alignment: .topLeading) {
                 ForEach(items.bitmaps) { bitmap in
@@ -318,39 +330,71 @@ struct AetherSubtitleOverlay: View {
     }
 }
 
-/// One text cue: an outline ring of copies under the fill, then the optional background box.
+/// One text cue in the system style: its rows, each on its own line background, inside the optional
+/// rounded window.
 struct AetherSubtitleLine: View {
+    let text: String
+    let style: AetherSubtitleStyle
+
+    /// The cue's rows: `SubtitleCueText.display` has already dropped blank lines.
+    static func rows(_ text: String) -> [String] {
+        text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(Self.rows(text).enumerated()), id: \.offset) { _, row in
+                AetherSubtitleRow(text: row, style: style)
+            }
+        }
+        .padding(.horizontal, style.showsWindow ? style.fontPoints * 0.3 : 0)
+        .padding(.vertical, style.showsWindow ? style.fontPoints * 0.1 : 0)
+        .background {
+            if style.showsWindow {
+                RoundedRectangle(cornerRadius: style.windowCornerRadius, style: .continuous)
+                    .fill(style.windowColor)
+            }
+        }
+    }
+}
+
+/// One row of text: the edge (an outline ring of copies under the fill, or a shadow), the text opacity
+/// applied once to both, then the optional line background.
+struct AetherSubtitleRow: View {
     let text: String
     let style: AetherSubtitleStyle
 
     var body: some View {
         let offsets = AetherSubtitleStyle.outlineOffsets(width: style.outlinePoints)
-        ZStack {
-            if !offsets.isEmpty {
-                ZStack {
-                    ForEach(offsets.indices, id: \.self) { k in
-                        glyphs.foregroundStyle(style.opaqueOutlineColor).offset(offsets[k])
-                    }
+        edged {
+            ZStack {
+                ForEach(offsets.indices, id: \.self) { k in
+                    glyphs.foregroundStyle(Color.black).offset(offsets[k])
                 }
-                .compositingGroup()
-                .opacity(style.outlineOpacity)
+                glyphs.foregroundStyle(style.opaqueTextColor)
             }
-            glyphs.foregroundStyle(style.textColor)
+            .compositingGroup()
         }
-        .compositingGroup()
-        .padding(.horizontal, style.showsBackground ? style.fontPoints * 0.25 : 0)
-        .padding(.vertical, style.showsBackground ? style.fontPoints * 0.06 : 0)
+        .opacity(style.textOpacity)
+        .padding(.horizontal, style.showsBackground ? style.fontPoints * 0.12 : 0)
+        .padding(.vertical, style.showsBackground ? style.fontPoints * 0.02 : 0)
         .background {
-            if style.showsBackground {
-                RoundedRectangle(cornerRadius: style.fontPoints * 0.1, style: .continuous)
-                    .fill(style.backgroundColor)
-            }
+            if style.showsBackground { Rectangle().fill(style.backgroundColor) }
+        }
+    }
+
+    @ViewBuilder
+    private func edged<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if let s = style.shadow {
+            content().shadow(color: .black, radius: s.radius, x: s.x, y: s.y)
+        } else {
+            content()
         }
     }
 
     private var glyphs: some View {
         Text(verbatim: text)
-            .font(.system(size: style.fontPoints, weight: style.bold ? .bold : .regular))
+            .font(style.font)
             .multilineTextAlignment(.center)
     }
 }
