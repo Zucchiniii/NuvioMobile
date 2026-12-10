@@ -19,9 +19,12 @@ let package = Package(
     dependencies: [
         // Pinned: Aether ships minors almost daily, and a bump is its own task with the fixture matrix
         // rerun (plan section 11).
+        // Zucchiniii fork: upstream 7.71.2 plus the fork's own engine patches on the `nuvio` branch
+        // (first: a source above 60 fps asks the panel for an even divisor, 120 fps to 60 Hz).
+        // Upstream pin was url "https://github.com/superuser404notfound/AetherEngine", exact "7.71.2".
         .package(
-            url: "https://github.com/superuser404notfound/AetherEngine",
-            exact: "7.71.2",
+            url: "https://github.com/Zucchiniii/AetherEngine",
+            branch: "nuvio",
             traits: ["TrueHDObjectAudio", "DTSXObjectAudio", "DualLayerDolbyVision"]
         ),
     ],
