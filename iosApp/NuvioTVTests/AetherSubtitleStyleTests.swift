@@ -189,4 +189,73 @@ final class AetherSubtitleStyleTests: XCTestCase {
                                                     canvasSize: .zero, videoRect: fill, container: screen)
         XCTAssertEqual(below.maxY, 1080, accuracy: 0.001)
     }
+
+    // MARK: Bitmap size
+
+    private func assertRect(_ r: CGRect, _ e: CGRect, _ message: String = "", line: UInt = #line) {
+        XCTAssertEqual(r.minX, e.minX, accuracy: 0.01, message, line: line)
+        XCTAssertEqual(r.minY, e.minY, accuracy: 0.01, message, line: line)
+        XCTAssertEqual(r.width, e.width, accuracy: 0.01, message, line: line)
+        XCTAssertEqual(r.height, e.height, accuracy: 0.01, message, line: line)
+    }
+
+    private let canvas1080 = CGSize(width: 1920, height: 1080)
+
+    func testTextSizeComesFromTheSystemStyle() {
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(size: 0.5)), height: 1080).textSize, 0.5, accuracy: 0.001)
+        XCTAssertEqual(AetherSubtitleStyle.resolve(.default, height: 1080).textSize, 1, accuracy: 0.001)
+        XCTAssertEqual(AetherSubtitleStyle.resolve(input(system(size: 0)), height: 1080).textSize, 1, accuracy: 0.001,
+                       "an unset size is 100 %")
+    }
+
+    func testBitmapsShrinkWithTheTextSizeTowardsTheirOwnLine() {
+        // Two lines of one bottom subtitle and a sign at the top, on a full 16:9 picture, at 50 %.
+        let cues = [(normalizedRect: CGRect(x: 0.3, y: 0.80, width: 0.4, height: 0.05), canvasSize: canvas1080),
+                    (normalizedRect: CGRect(x: 0.25, y: 0.86, width: 0.5, height: 0.05), canvasSize: canvas1080),
+                    (normalizedRect: CGRect(x: 0.4, y: 0.05, width: 0.2, height: 0.05), canvasSize: canvas1080)]
+        let r = AetherSubtitleLayout.bitmapRects(cues, textSize: 0.5, videoRect: screen, container: screen)
+        assertRect(r[1], CGRect(x: 720, y: 955.8, width: 480, height: 27), "the bottom line keeps its bottom edge")
+        XCTAssertEqual(r[1].maxY, 0.91 * 1080, accuracy: 0.01)
+        assertRect(r[0], CGRect(x: 768, y: 923.4, width: 384, height: 27), "the line above keeps its place relative to it")
+        assertRect(r[2], CGRect(x: 864, y: 54, width: 192, height: 27), "a top cue keeps its top edge")
+        // At 100 % on a 16:9 picture nothing moves.
+        let same = AetherSubtitleLayout.bitmapRects(cues, textSize: 1, videoRect: screen, container: screen)
+        for (i, cue) in cues.enumerated() {
+            assertRect(same[i], AetherSubtitleLayout.bitmapRect(normalizedRect: cue.normalizedRect, canvasSize: canvas1080,
+                                                                videoRect: screen, container: screen))
+        }
+    }
+
+    func testBitmapsOnAWidePictureAreAsBigAsItsText() {
+        // A 2.39:1 film letterboxed to 800 pt: text is 5 % of 800, so a disc's 16:9 canvas draws at 800/1080.
+        let scope = CGRect(x: 0, y: 140, width: 1920, height: 800)
+        XCTAssertEqual(AetherSubtitleLayout.bitmapScale(textSize: 1, canvasSize: canvas1080, videoRect: scope,
+                                                        container: screen), 800.0 / 1080, accuracy: 0.0001)
+        let cue = (normalizedRect: CGRect(x: 0.25, y: 0.9, width: 0.5, height: 0.05), canvasSize: canvas1080)
+        let r = AetherSubtitleLayout.bitmapRects([cue], textSize: 1, videoRect: scope, container: screen)[0]
+        XCTAssertEqual(r.height, 40, accuracy: 0.01, "54 authored × 800/1080")
+        XCTAssertEqual(r.width, 960 * 800 / 1080, accuracy: 0.01)
+        XCTAssertEqual(r.midX, 960, accuracy: 0.01)
+        XCTAssertEqual(r.maxY, 1026, accuracy: 0.01, "still on the disc's line")
+        XCTAssertEqual(AetherSubtitleLayout.bitmapScale(textSize: 0.5, canvasSize: canvas1080, videoRect: scope,
+                                                        container: screen), 400.0 / 1080, accuracy: 0.0001)
+        XCTAssertEqual(AetherSubtitleLayout.bitmapScale(textSize: 1, canvasSize: .zero, videoRect: scope, container: screen),
+                       1, accuracy: 0.0001, "a canvas that is the picture keeps its size")
+        XCTAssertEqual(AetherSubtitleLayout.bitmapScale(textSize: 1, canvasSize: CGSize(width: 1920, height: 800),
+                                                        videoRect: screen, container: screen),
+                       1, accuracy: 0.0001, "a canvas shorter than the picture is not grown")
+        let fill = CGRect(x: -336, y: 0, width: 2592, height: 1080)
+        XCTAssertEqual(AetherSubtitleLayout.bitmapScale(textSize: 1, canvasSize: canvas1080, videoRect: fill,
+                                                        container: screen), 1080.0 / 1458, accuracy: 0.0001,
+                       "a cropped picture counts as the screen, as it does for text")
+        XCTAssertEqual(AetherSubtitleLayout.bitmapScale(textSize: 0, canvasSize: canvas1080, videoRect: screen,
+                                                        container: screen), 1, accuracy: 0.0001, "an unset size is 100 %")
+    }
+
+    func testBitmapsGrowOnlyWhileTheyFitTheScreen() {
+        let cue = (normalizedRect: CGRect(x: 0.25, y: 0.85, width: 0.5, height: 0.1), canvasSize: canvas1080)
+        let r = AetherSubtitleLayout.bitmapRects([cue], textSize: 4, videoRect: screen, container: screen)[0]
+        assertRect(r, CGRect(x: 0, y: 810, width: 1920, height: 216), "capped at 2× where it fills the width")
+        XCTAssertTrue(AetherSubtitleLayout.bitmapRects([], textSize: 0.5, videoRect: screen, container: screen).isEmpty)
+    }
 }
